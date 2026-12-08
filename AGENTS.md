@@ -1,9 +1,5 @@
 # ConchTalk Development Guide
 
-## AI 协作偏好
-
-- 优先使用 superpowers skills（如 brainstorming、writing-plans、test-driven-development、systematic-debugging 等）来驱动开发流程
-
 ## 测试规范
 
 - **所有测试 case（包括现有的和新增的）都应尽可能在测试服务器上进行测试**
