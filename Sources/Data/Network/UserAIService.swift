@@ -65,6 +65,8 @@ nonisolated final class UserAIService: AIServiceProtocol, @unchecked Sendable {
                 maxOutputTokens: settings.resolvedMaxOutputTokens(),
                 thinkingLevel: settings.thinkingLevel
             )
+        case .gemini:
+            GeminiFormatStrategy(thinkingEffort: settings.thinkingLevel.effortValue)
         }
         return AIRequestConfig(
             format: settings.apiFormat, endpoint: endpoint, apiKey: settings.apiKey, modelName: modelName, strategy: strategy

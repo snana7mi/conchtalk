@@ -45,16 +45,21 @@ nonisolated protocol APIFormatStrategy: Hashable, Sendable {
 nonisolated extension APIFormatStrategy {
     var idleTimeout: TimeInterval { 120 }
 
+    /// 解析用户填的地址：没有写协议时按 https，去掉末尾多余的斜杠。
+    static func components(of endpoint: String) -> URLComponents? {
+        let text = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var components = URLComponents(string: text.contains("://") ? text : "https://" + text) else { return nil }
+        while components.path.hasSuffix("/") { components.path.removeLast() }
+        return components
+    }
+
     /// 用户填的可能只到 `/v1`，也可能是完整地址，还可能是切换格式之前留下的另一种接口的地址。
     /// - Parameters:
     ///   - path: 这种格式的接口路径，如 `/chat/completions`。
     ///   - accepted: 以其中之一结尾时就是完整地址，原样使用。
     static func requestURL(endpoint: String, path: String, accepted: [String]) -> URL? {
-        let text = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard var components = URLComponents(string: text.contains("://") ? text : "https://" + text) else { return nil }
+        guard var components = components(of: endpoint) else { return nil }
         var base = components.path
-        while base.hasSuffix("/") { base.removeLast() }
-
         if !accepted.contains(where: { base.lowercased().hasSuffix($0) }) {
             // 版本号已经在 `path` 里时不要重复
             let endings = ["/chat/completions", "/responses", "/messages"] + (path.hasPrefix("/v1/") ? ["/v1"] : [])

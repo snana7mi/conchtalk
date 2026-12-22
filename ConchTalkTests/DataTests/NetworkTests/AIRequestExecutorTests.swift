@@ -453,4 +453,23 @@ struct AIEndpointURLTests {
     func anthropic(endpoint: String, expected: String) {
         #expect(AnthropicFormatStrategy().requestURL(endpoint: endpoint, model: "m", streaming: true)?.absoluteString == expected)
     }
+
+    @Test("Gemini：模型名写在地址里", arguments: [
+        ("https://generativelanguage.googleapis.com", "https://generativelanguage.googleapis.com/v1beta/models/m:streamGenerateContent?alt=sse"),
+        ("https://generativelanguage.googleapis.com/v1beta/", "https://generativelanguage.googleapis.com/v1beta/models/m:streamGenerateContent?alt=sse"),
+        ("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", "https://generativelanguage.googleapis.com/v1beta/models/m:streamGenerateContent?alt=sse"),
+        ("https://generativelanguage.googleapis.com/v1beta/models/old:streamGenerateContent?alt=sse", "https://generativelanguage.googleapis.com/v1beta/models/m:streamGenerateContent?alt=sse"),
+        ("https://aiplatform.googleapis.com/v1/publishers/google", "https://aiplatform.googleapis.com/v1/publishers/google/models/m:streamGenerateContent?alt=sse"),
+        ("https://relay.example.com/v1/chat/completions", "https://relay.example.com/v1/models/m:streamGenerateContent?alt=sse"),
+        ("https://relay.example.com/v1beta?team=1", "https://relay.example.com/v1beta/models/m:streamGenerateContent?team=1&alt=sse"),
+    ])
+    func gemini(endpoint: String, expected: String) {
+        #expect(GeminiFormatStrategy().requestURL(endpoint: endpoint, model: "m", streaming: true)?.absoluteString == expected)
+    }
+
+    @Test("Gemini：非流式请求用另一个方法；模型名可以带前缀")
+    func geminiNonStreaming() {
+        let url = GeminiFormatStrategy().requestURL(endpoint: "https://generativelanguage.googleapis.com", model: "models/m", streaming: false)
+        #expect(url?.absoluteString == "https://generativelanguage.googleapis.com/v1beta/models/m:generateContent")
+    }
 }

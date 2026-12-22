@@ -33,7 +33,7 @@ ConchTalk is fully bring-your-own-service and has no ConchTalk-operated backend.
 ConchTalk currently supports two ways to work:
 
 1. **Your own AI API**
-   Configure your own endpoint, API key, and model. ConchTalk speaks three API formats natively: OpenAI-compatible Chat Completions, OpenAI Responses, and Anthropic Messages. There is no ConchTalk-hosted fallback.
+   Configure your own endpoint, API key, and model. ConchTalk speaks four API formats natively: OpenAI-compatible Chat Completions, OpenAI Responses, Anthropic Messages, and Google Gemini. There is no ConchTalk-hosted fallback.
 2. **Direct agent mode**
    If a compatible agent is already available on the remote server, ConchTalk can connect to it directly over SSH — no daemon or relay service is installed on your server. Reconnecting within 14 days resumes the previous agent session (ACP `session/resume` or `session/load`, Claude Code `--resume`, Codex `thread/resume`); clearing the context starts a fresh one. When an ACP agent reports `usage_update`, the direct-mode sheet shows how much of the agent's context window is in use. The agent's tool calls stay in the chat after each turn, in the same form as ConchTalk's own steps, and are left out of what ConchTalk's own model sees. When an agent requests tool approval via `session/request_permission` (ACP), `control_request` / `can_use_tool` (Claude Code, launched with `--permission-prompt-tool stdio`), or `item/commandExecution/requestApproval` / `item/fileChange/requestApproval` (Codex app-server, threads started with `approvalPolicy: on-request`), the app shows a permission dialog and responds with the ACP-compliant `outcome`/`optionId` (auto-denied after 300 seconds with no action).
 
@@ -90,8 +90,9 @@ None of these flows passes through a ConchTalk account, gateway, relay, or cloud
   - *OpenAI Compatible* (Chat Completions) works with most providers and local servers. When OpenAI answers that a model can only call tools in the Responses API, ConchTalk switches to it on its own.
   - *OpenAI Responses* is OpenAI's newer API, also offered by DeepSeek, xAI, OpenRouter, and others. Conversations are not stored by the provider (`store: false`).
   - *Anthropic* (Messages) is for Claude models.
+  - *Google Gemini* (generateContent) is for Gemini models, on the Gemini API (`https://generativelanguage.googleapis.com/v1beta`) or on Vertex AI with an API key (`https://aiplatform.googleapis.com/v1/publishers/google`).
 - **Max Output** (Anthropic only): the reply token budget (`max_tokens`). If a reply is cut off mid tool call, ConchTalk tells the model instead of running a half-written call.
-- **Thinking Level**: thinking / reasoning effort. Between tool calls, the model's reasoning is sent back to the provider unchanged (thinking blocks with signatures, encrypted reasoning), as the APIs require.
+- **Thinking Level**: thinking / reasoning effort. Between tool calls, the model's reasoning is sent back to the provider unchanged (signed thinking blocks, encrypted reasoning, thought signatures), as the APIs require.
 - **Max Context**: for Claude models the settings footer shows the model's context window (200K or 1M), and larger values are capped automatically.
 
 ## Built-in Tools

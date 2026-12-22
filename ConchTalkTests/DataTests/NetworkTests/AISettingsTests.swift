@@ -55,6 +55,7 @@ struct AISettingsTests {
         (APIFormat.openAI, "openai", "/v1/chat/completions"),
         (.openAIResponses, "openai-responses", "/v1/responses"),
         (.anthropic, "anthropic", "/v1/messages"),
+        (.gemini, "gemini", "/v1/models/m:streamGenerateContent"),
     ])
     func usesChosenFormat(format: APIFormat, storedValue: String, path: String) async {
         clearDefaults()

@@ -33,7 +33,7 @@ ConchTalk 完全采用用户自有服务路线，不运营任何 ConchTalk 后�
 ConchTalk 当前支持两种工作模式：
 
 1. **用户自有 AI API**
-   用户必须配置自己的 endpoint、API key 和 model。原生支持三种接口格式：OpenAI 兼容的 Chat Completions、OpenAI Responses、Anthropic Messages。不存在 ConchTalk 托管的兜底路线。
+   用户必须配置自己的 endpoint、API key 和 model。原生支持四种接口格式：OpenAI 兼容的 Chat Completions、OpenAI Responses、Anthropic Messages、Google Gemini。不存在 ConchTalk 托管的兜底路线。
 2. **直连代理模式**
    如果远程服务器上已存在兼容代理，ConchTalk 可以直接通过 SSH 与该代理通信，无需在服务器上安装任何守护进程或中继服务。14 天内重新连接会恢复上一次代理会话（ACP `session/resume` / `session/load`、Claude Code `--resume`、Codex `thread/resume`），清除上下文则开始新会话；ACP 代理上报 `usage_update` 时，直连设置面板会显示代理上下文窗口的占用情况。代理调用工具的步骤在每轮结束后仍留在聊天里，显示方式与 ConchTalk 自己的步骤相同，但不会发给 ConchTalk 自己使用的模型。
 
@@ -90,8 +90,9 @@ ConchTalk 不运营用于接收、代理或同步应用数据的后端。网络�
   - *OpenAI Compatible*（Chat Completions）：适用于大多数服务商和本地模型服务。OpenAI 提示某个模型只能在 Responses 接口里调用工具时，ConchTalk 会自动改用该接口。
   - *OpenAI Responses*：OpenAI 的新接口，DeepSeek、xAI、OpenRouter 等也提供。对话不保存在服务商那里（`store: false`）。
   - *Anthropic*（Messages）：用于 Claude 模型。
+  - *Google Gemini*（generateContent）：用于 Gemini 模型，适用于 Gemini API（`https://generativelanguage.googleapis.com/v1beta`），以及使用 API key 的 Vertex AI（`https://aiplatform.googleapis.com/v1/publishers/google`）。
 - **最大输出**（仅 Anthropic）：回复 token 预算（`max_tokens`）。如果回复在工具调用中途被截断，ConchTalk 会告知模型，而不是执行不完整的调用。
-- **思考力度**：模型思考 / 推理的力度。按各接口的要求，在工具调用之间把模型的推理内容原样带回（带签名的思考块、加密的推理内容）。
+- **思考力度**：模型思考 / 推理的力度。按各接口的要求，在工具调用之间把模型的推理内容原样带回（带签名的思考块、加密的推理内容、思考签名）。
 - **最大上下文**：Claude 模型会在设置页脚显示其上下文窗口（200K 或 1M），超出部分自动截断。
 
 ## 内置工具

@@ -2552,6 +2552,22 @@
         }
       }
     },
+    "Google Gemini: the generateContent API for Gemini models, on the Gemini API or Vertex AI." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Google Gemini：Gemini モデル用の generateContent API。Gemini API と Vertex AI で使えます。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Google Gemini：Gemini 模型的 generateContent 接口，适用于 Gemini API 和 Vertex AI。"
+          }
+        }
+      }
+    },
     "Group" : {
       "localizations" : {
         "ja" : {
