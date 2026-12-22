@@ -71,7 +71,7 @@ struct ChatNavigationTitleViewTests {
             )
         )
 
-        let expected = String(localized: "Codex working…", bundle: LanguageSettings.currentBundle)
+        let expected = String(localized: "\("Codex") working…", bundle: LanguageSettings.currentBundle)
         #expect(subtitle == expected)
     }
 
