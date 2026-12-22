@@ -211,14 +211,22 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         await recordText(of: reply, &run)
         // 先说了话时，推理跟着那条消息；否则跟着第一个调用
         var reasoning = reply.text.isEmpty ? reply.reasoning : nil
-        var prefetched: [Int: ToolGateResult] = [:]
+        var prefetched: [Int: Evaluation] = [:]
         var move = NextMove.nextCall
 
         for (index, call) in reply.toolCalls.enumerated() {
             if prefetched[index] == nil {
                 prefetched.merge(await runReadOnlyBatch(in: reply.toolCalls, from: index)) { _, new in new }
             }
-            move = try await handle(call, reasoning: reasoning, prefetched: prefetched[index], &run)
+            do {
+                move = try await handle(call, reasoning: reasoning, prefetched: prefetched[index], &run)
+            } catch {
+                // 和它一起执行的几个也要留下记录
+                for later in prefetched.keys.sorted() where later > index {
+                    if let evaluation = prefetched[later] { await recordStopped(reply.toolCalls[later], evaluation, reasoning: nil, &run) }
+                }
+                throw error
+            }
             reasoning = nil
             switch move {
             case .nextCall:
@@ -254,10 +262,11 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
     private func handle(
         _ call: ToolCall,
         reasoning: String?,
-        prefetched: ToolGateResult?,
+        prefetched: Evaluation?,
         _ run: inout Run
     ) async throws -> NextMove {
-        try Task.checkCancellation()
+        // 已经执行过的，停止时也要先记录
+        if prefetched == nil { try Task.checkCancellation() }
 
         func fail(_ output: String) async -> NextMove {
             await record(call, ToolOutcome(status: .failed), output: output, reasoning: reasoning, &run)
@@ -315,24 +324,18 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         _ call: ToolCall,
         arguments: [String: Any],
         reasoning: String?,
-        prefetched: ToolGateResult?,
+        prefetched: Evaluation?,
         _ run: inout Run
     ) async throws -> NextMove {
-        let liveOutput = LiveOutput()
-        let result = if let prefetched {
+        let evaluation = if let prefetched {
             prefetched
         } else {
-            await evaluate(tool, call, arguments: arguments, liveOutput: liveOutput)
+            await evaluate(tool, call, arguments: arguments)
         }
-
-        if Task.isCancelled, !result.neverRan {
-            // 用户在执行途中停止：记下执行到哪，下一轮模型才知道这一步可能只做了一半
-            let outcome = ToolOutcome(status: .cancelled, duration: result.outcome?.duration)
-            await record(call, outcome, output: result.output ?? liveOutput.text, reasoning: reasoning, &run)
-        }
+        if Task.isCancelled { await recordStopped(call, evaluation, reasoning: reasoning, &run) }
         try Task.checkCancellation()
 
-        switch result {
+        switch evaluation.result {
         case .executed(let execution, let hadWrite):
             if hadWrite { hadWriteOperations = true }
             let outcome = execution.outcome ?? ToolOutcome(status: execution.isSuccess ? .succeeded : .failed)
@@ -365,9 +368,9 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
     private func evaluate(
         _ tool: ToolProtocol,
         _ call: ToolCall,
-        arguments: [String: Any],
-        liveOutput: LiveOutput
-    ) async -> ToolGateResult {
+        arguments: [String: Any]
+    ) async -> Evaluation {
+        let liveOutput = LiveOutput()
         let result = await ToolSafetyGate.evaluate(
             toolCall: call,
             tool: tool,
@@ -385,8 +388,24 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
             },
             onAgentEvents: { [onAgentStreamEvents] events in onAgentStreamEvents?(events) }
         )
+        let wasStopped = Task.isCancelled
         await liveOutput.settle()
-        return result
+        return Evaluation(result: result, liveOutput: liveOutput.text, wasStopped: wasStopped)
+    }
+
+    /// 用户停止了任务：记下已经开始的调用执行到哪，下一轮模型才知道这一步可能只做了一半。
+    private func recordStopped(_ call: ToolCall, _ evaluation: Evaluation, reasoning: String?, _ run: inout Run) async {
+        let result = evaluation.result
+        guard !result.neverRan else { return }
+        // 停止之前就已经执行完的，结果是完整的
+        let outcome = evaluation.wasStopped ? nil : result.outcome
+        await record(
+            call,
+            outcome ?? ToolOutcome(status: .cancelled, duration: result.outcome?.duration),
+            output: result.output ?? evaluation.liveOutput,
+            reasoning: reasoning,
+            &run
+        )
     }
 
     private func approval(for request: ConfirmationRequest) async -> CommandApproval {
@@ -422,9 +441,10 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         await onToolStep?(.running(call))
         let start = ContinuousClock.now
         let dispatch = await SubagentDispatchHandler.handle(toolCall: call, runner: subagentRunner)
-        try Task.checkCancellation()
-        let outcome = ToolOutcome(status: dispatch.succeeded ? .succeeded : .failed, duration: start.duration(to: .now).seconds)
+        let status: ToolOutcome.Status = Task.isCancelled ? .cancelled : dispatch.succeeded ? .succeeded : .failed
+        let outcome = ToolOutcome(status: status, duration: start.duration(to: .now).seconds)
         await record(call, outcome, output: dispatch.output, reasoning: reasoning, &run)
+        try Task.checkCancellation()
         return .nextCall
     }
 
@@ -450,18 +470,19 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
 
     /// 从 `start` 开始有两个以上连续的只读调用时并行执行，返回各自的结果。
     /// 写操作、需审批和特殊工具不参与，仍按顺序执行；结果也按原来的顺序记录。
-    private func runReadOnlyBatch(in calls: [ToolCall], from start: Int) async -> [Int: ToolGateResult] {
+    private func runReadOnlyBatch(in calls: [ToolCall], from start: Int) async -> [Int: Evaluation] {
         let batch = calls.indices[start...].prefix(Self.maxParallelReadOnlyCalls).prefix { isParallelSafe(calls[$0]) }
         guard batch.count > 1 else { return [:] }
-        return await withTaskGroup(of: (Int, ToolGateResult).self) { group in
+        return await withTaskGroup(of: (Int, Evaluation).self) { group in
             for index in batch {
                 group.addTask { [self] in
                     let call = calls[index]
                     guard let tool = toolRegistry.tool(named: call.toolName),
                           let arguments = try? preparedArguments(for: call) else {
-                        return (index, .executionError("ERROR: Invalid arguments", ToolOutcome(status: .failed)))
+                        let failure = ToolGateResult.executionError("ERROR: Invalid arguments", ToolOutcome(status: .failed))
+                        return (index, Evaluation(result: failure, liveOutput: "", wasStopped: false))
                     }
-                    return (index, await evaluate(tool, call, arguments: arguments, liveOutput: LiveOutput()))
+                    return (index, await evaluate(tool, call, arguments: arguments))
                 }
             }
             return await group.reduce(into: [:]) { $0[$1.0] = $1.1 }
@@ -650,7 +671,16 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
     }
 }
 
-/// LiveOutput：执行途中最近一次的输出。用户停止时，这是唯一能留下的结果。
+/// Evaluation：一个调用执行完或被停止时的情况。
+private nonisolated struct Evaluation: Sendable {
+    let result: ToolGateResult
+    /// 执行途中最近一次的输出。用户停止时，这是唯一能留下的结果。
+    let liveOutput: String
+    /// 还在执行时用户就停止了，结果可能不完整。
+    let wasStopped: Bool
+}
+
+/// LiveOutput：收集执行途中最近一次的输出。
 private nonisolated final class LiveOutput: @unchecked Sendable {
     /// 只在主线程上写；`settle()` 之后才读。
     var text = ""

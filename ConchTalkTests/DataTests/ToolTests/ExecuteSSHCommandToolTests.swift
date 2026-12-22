@@ -173,6 +173,8 @@ struct ExecuteSSHCommandToolTests {
                 sshClient: high
             )
             #expect(Double(high.callHistory.last?.arguments["timeout"] ?? "") == 600)
+            // 断线重连的时间不能算在命令头上
+            #expect(sut.executionTimeLimit(arguments: ["timeout": 5_000]) == 600 + SSHSessionManager.reconnectAllowance)
 
             let low = MockSSHClient()
             _ = try await sut.execute(

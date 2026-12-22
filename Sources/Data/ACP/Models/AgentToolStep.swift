@@ -138,8 +138,7 @@ nonisolated extension [AgentStreamEvent] {
             messages.append(Message(
                 role: role,
                 content: content,
-                // 聊天记录按时间排序，同一时刻的几条消息要错开
-                timestamp: now.addingTimeInterval(Double(messages.count) / 1000),
+                timestamp: now,
                 toolCall: call,
                 toolOutput: output,
                 reasoningContent: reasoning,
@@ -169,6 +168,11 @@ nonisolated extension [AgentStreamEvent] {
             add(.assistant, fallback)
         } else if reasoning != nil {
             add(.assistant, "")
+        }
+        // 聊天记录按时间排序，同一时刻的几条消息要错开一点（10 微秒）。
+        // 只能往前错：紧接着可能还有断线提示，它要排在最后；也不能错太多，否则会排到用户的问题前面
+        for index in messages.indices {
+            messages[index].timestamp = now.addingTimeInterval(Double(index + 1 - messages.count) / 100_000)
         }
         return messages
     }

@@ -157,7 +157,9 @@ struct AgentTaskIntegrationTests {
     @Test("耗时命令放到后台并等到结束，只执行一次", .timeLimit(.minutes(5)))
     func runsLongCommandInBackground() async throws {
         try await withHarness { harness in
-            try await harness.writeScript("build.sh", "echo run >> \(harness.directory)/runs.log\necho compiling\nsleep 20\necho artifact READY-5512")
+            // 时长写在另一个文件里，否则模型读了脚本就知道只要 20 秒，直接在前台等也是对的
+            _ = try await harness.shell("echo 20 > \(harness.directory)/duration")
+            try await harness.writeScript("build.sh", "echo run >> \(harness.directory)/runs.log\necho compiling\nsleep $(cat \(harness.directory)/duration)\necho artifact READY-5512")
             let result = try await harness.run("Run \(harness.directory)/build.sh. It usually takes a couple of minutes. When it has finished, tell me the artifact id it prints.")
 
             #expect(result.outcome.assistantText.contains("READY-5512"))

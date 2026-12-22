@@ -50,7 +50,11 @@ nonisolated struct PollBackgroundCommandTool: ToolProtocol, @unchecked Sendable 
     }
 
     func executionTimeLimit(arguments: [String: Any]) -> TimeInterval {
-        TimeInterval(waitSeconds(arguments) + 60)
+        commandTimeout(arguments) + SSHSessionManager.reconnectAllowance
+    }
+
+    private func commandTimeout(_ arguments: [String: Any]) -> TimeInterval {
+        TimeInterval(waitSeconds(arguments) + 30)
     }
 
     private func waitSeconds(_ arguments: [String: Any]) -> Int {
@@ -81,8 +85,7 @@ nonisolated struct PollBackgroundCommandTool: ToolProtocol, @unchecked Sendable 
             tailLines: lines,
             waitSeconds: waitSeconds(arguments)
         )
-        let timeout = TimeInterval(waitSeconds(arguments) + 30)
-        let output = try await sshClient.execute(command: command, timeout: timeout, reclaimOnTimeout: true)
+        let output = try await sshClient.execute(command: command, timeout: commandTimeout(arguments), reclaimOnTimeout: true)
         return ToolExecutionResult(output: output)
     }
 }

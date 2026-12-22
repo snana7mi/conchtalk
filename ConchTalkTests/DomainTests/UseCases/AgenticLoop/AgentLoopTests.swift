@@ -26,6 +26,19 @@ struct AgentLoopTests {
         }
     }
 
+    /// 一直运行，直到被取消。
+    private nonisolated final class EndlessSubagentRunner: SubagentRunning, @unchecked Sendable {
+        let hasStarted = LockedBox(false)
+
+        func run(tasks: [SubagentTask]) async -> [SubagentResult] {
+            hasStarted.set(true)
+            try? await Task.sleep(for: .seconds(60))
+            return tasks.map {
+                SubagentResult(subagentName: $0.subagentType, task: $0.prompt, outcome: "", succeeded: false, errorSummary: "cancelled")
+            }
+        }
+    }
+
     private let ai = MockAIService()
     private let registry = MockToolRegistry()
 
@@ -217,6 +230,48 @@ struct AgentLoopTests {
         let step = try #require(useCase.recordedMessages.last)
         #expect(step.toolCall?.outcome?.status == .cancelled)
         #expect(step.toolOutput == "halfway")
+    }
+
+    @Test("几个调用一起执行时停止：每个都留下，已经完成的保留真实结果")
+    func cancelledBatch() async throws {
+        let endless = EndlessTool()
+        registry.register(endless)
+        registry.register(MockTool(name: "read_file", executeResult: ToolExecutionResult(output: "content")))
+        ai.streamingResponses = [reply(
+            call("a", "execute_ssh_command", ["command": "sleep 60"]), call("b"), call("c", "execute_ssh_command", ["command": "sleep 61"]),
+            call("d", "not_a_tool")
+        )]
+        let useCase = makeUseCase()
+        let finished = LockedBox(0)
+        useCase.onToolStep = { step in
+            if case .output(callID: "b", text: _) = step { finished.set(finished.value + 1) }
+        }
+        let task = Task { try await useCase.execute(userMessage: "go", conversationHistory: [], serverContext: "") }
+        while !endless.hasStarted.value || finished.value == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        try await Task.sleep(for: .milliseconds(50))
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+
+        let steps = useCase.recordedMessages
+        #expect(steps.map { $0.toolCall?.id } == ["a", "b", "c"])
+        #expect(steps.map { $0.toolCall?.outcome?.status } == [.cancelled, .succeeded, .cancelled])
+        #expect(steps.map(\.toolOutput) == ["halfway", "content", "halfway"])
+    }
+
+    @Test("子 agent 执行途中停止：留下这一步")
+    func cancelledSubagent() async throws {
+        let runner = EndlessSubagentRunner()
+        registry.register(MockTool(name: DispatchSubagentTool.toolName))
+        ai.streamingResponses = [reply(
+            call("a", DispatchSubagentTool.toolName, ["tasks": [["subagent_type": "explorer", "prompt": "look"]]])
+        )]
+        let useCase = makeUseCase()
+        useCase.subagentRunner = runner
+        let task = Task { try await useCase.execute(userMessage: "go", conversationHistory: [], serverContext: "") }
+        while !runner.hasStarted.value { try await Task.sleep(for: .milliseconds(5)) }
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(useCase.recordedMessages.map { $0.toolCall?.outcome?.status } == [.cancelled])
     }
 
     @Test("技能激活后提示已加载")

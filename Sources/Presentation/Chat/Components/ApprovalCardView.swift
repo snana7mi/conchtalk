@@ -51,8 +51,7 @@ struct ApprovalCardView: View {
         case .fileDiff(let lines, let summary):
             VStack(alignment: .leading, spacing: 2) {
                 Text(summary).font(.caption).foregroundStyle(.secondary)
-                DiffLinesView(lines: Array(lines.prefix(400)))
-                if lines.count > 400 { Text("… (\(lines.count - 400) more)").font(.caption2).foregroundStyle(.tertiary) }
+                DiffLinesView(lines: lines)
             }
         case .newFile(let lc, let bc):
             Label(String(localized: "Creates new file (\(lc) lines, \(bc) bytes)", bundle: LanguageSettings.currentBundle), systemImage: "doc.badge.plus")

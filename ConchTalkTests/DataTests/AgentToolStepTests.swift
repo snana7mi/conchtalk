@@ -93,6 +93,8 @@ struct AgentToolStepTests {
         #expect(messages[2].toolCall.flatMap { AgentPlanUpdate.from(toolCall: $0) }?.entries == [AgentPlanEntry(title: "fix", status: "in_progress")])
         // 聊天记录按时间排序，时间必须依次增加
         #expect(zip(messages, messages.dropFirst()).allSatisfy { $0.timestamp < $1.timestamp })
+        // 不能超过现在，否则紧接着的断线提示会排到这一轮中间
+        #expect(messages.last?.timestamp == start)
     }
 
     @Test("代理没说话时用默认的一句话收尾，说过话就不加")

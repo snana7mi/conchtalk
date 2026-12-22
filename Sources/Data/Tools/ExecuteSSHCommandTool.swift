@@ -72,9 +72,9 @@ nonisolated struct ExecuteSSHCommandTool: ToolProtocol, @unchecked Sendable {
         return CommandHardening.classifyCommand(command, isDestructive: isDestructive)
     }
 
-    /// 命令自己有时限，这里再留出发送和收尾的时间。
+    /// 命令自己有时限，从发出去之后才开始算，这里再留出重连的时间。
     func executionTimeLimit(arguments: [String: Any]) -> TimeInterval {
-        commandTimeout(arguments) + 30
+        commandTimeout(arguments) + SSHSessionManager.reconnectAllowance
     }
 
     func execute(arguments: [String: Any], sshClient: SSHClientProtocol) async throws -> ToolExecutionResult {

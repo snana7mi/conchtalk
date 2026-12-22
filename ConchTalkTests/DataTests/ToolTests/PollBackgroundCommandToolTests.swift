@@ -69,7 +69,7 @@ struct PollBackgroundCommandToolTests {
         #expect(command.contains("pid=42\n"))
         #expect(command.contains("-lt 120 ]"))
         #expect(mock.callHistory.last?.arguments["timeout"] == "150.0")
-        #expect(sut.executionTimeLimit(arguments: arguments) > 150)
+        #expect(sut.executionTimeLimit(arguments: arguments) == 150 + SSHSessionManager.reconnectAllowance)
     }
 
     @Test("pid 必须是数字")
