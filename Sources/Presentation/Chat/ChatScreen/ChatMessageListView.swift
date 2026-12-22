@@ -277,6 +277,8 @@ struct ChatMessageListView: View {
     @State private var isKeyboardVisible: Bool = false
     /// 正在查看详情的工具步骤。放在列表上，新消息让那一行滚出屏幕时详情不会跟着关闭。
     @State private var openedStep: ToolStep?
+    /// 打开聊天后是否已经滚到最新消息。
+    @State private var hasOpened = false
     /// 使用 ScrollPosition 精确控制滚动锚点，避免 defaultScrollAnchor 在键盘弹出时导致布局跳变。
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
 
@@ -288,8 +290,8 @@ struct ChatMessageListView: View {
                     ProgressView()
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
-                        .onAppear {
-                            Task { await viewModel.loadOlderMessages() }
+                        .task(id: canLoadOlder) {
+                            if canLoadOlder { await loadOlderMessages() }
                         }
                 }
                 ForEach(viewModel.displayMessages) { message in
@@ -367,6 +369,7 @@ struct ChatMessageListView: View {
                     }
                 }
             }
+            .scrollTargetLayout()
             .padding(.horizontal, Theme.screenPadding)
             .padding(.vertical, 8)
         }
@@ -417,15 +420,13 @@ struct ChatMessageListView: View {
                 // prepend 时不自动滚动，保持当前位置
                 return
             }
-            if oldCount == 0 {
-                // 首次加载：延迟一帧确保 LazyVStack 布局完成后再滚动
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(50))
-                    scrollPosition.scrollTo(edge: .bottom)
-                }
-            } else if isNearBottom {
+            // 首次加载由 openAtLatestMessage 处理
+            if oldCount > 0, isNearBottom {
                 scrollPosition.scrollTo(edge: .bottom)
             }
+        }
+        .task(id: viewModel.messages.isEmpty) {
+            if !viewModel.messages.isEmpty { await openAtLatestMessage() }
         }
         .onChange(of: viewModel.canTriggerContextBreak) { _, canTrigger in
             if !BubbleGestureReducer.gestureEnabled(
@@ -494,6 +495,29 @@ struct ChatMessageListView: View {
             }
         }
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: viewModel.directModePresentation)
+    }
+
+    /// 打开聊天时滚到最新消息。LazyVStack 边滚边算出各行的真实高度，滚一次到不了底，要多滚几次。
+    private func openAtLatestMessage() async {
+        for _ in 0..<5 {
+            try? await Task.sleep(for: .milliseconds(50))
+            guard !Task.isCancelled else { return }
+            if isDragging { break }
+            scrollPosition.scrollTo(edge: .bottom)
+        }
+        hasOpened = true
+    }
+
+    /// 刚打开时列表还在顶部，不算用户在往上翻。
+    private var canLoadOlder: Bool { hasOpened && !isNearBottom }
+
+    /// 加载更早的消息，加载后仍停在原来看到的那一条。
+    private func loadOlderMessages() async {
+        let first = viewModel.displayMessages.first?.id
+        await viewModel.loadOlderMessages()
+        if let first, viewModel.displayMessages.first?.id != first {
+            scrollPosition.scrollTo(id: first, anchor: .top)
+        }
     }
 
     private var bubbleDisplayState: BubbleGestureState {
