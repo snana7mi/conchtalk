@@ -4,7 +4,7 @@ import Foundation
 /// APIFormatStrategy：
 /// 应用内的消息统一是 Chat Completions 格式（见 `MessageBuilder`），由各实现转换成自己的格式。
 /// 重试和断线处理与格式无关，见 `AIRequestExecutor`。
-nonisolated protocol APIFormatStrategy: Sendable {
+nonisolated protocol APIFormatStrategy: Hashable, Sendable {
     /// 由用户填写的地址得到实际请求的地址。
     func requestURL(endpoint: String, model: String, streaming: Bool) -> URL?
 
@@ -34,8 +34,9 @@ nonisolated protocol APIFormatStrategy: Sendable {
     /// 解析非流式响应中的文本内容。
     func parseNonStreamingContent(from data: Data) throws -> String
 
-    /// 端点拒绝了某个参数时，返回不再发送它的副本；与参数无关的错误，或已经调整过，返回 nil。
-    func adjusted(after error: AIServiceError) -> Self?
+    /// 端点拒绝了请求的写法时，返回可能被接受的另一种，通常是不再发送某个参数。
+    /// 与写法无关的错误，或者已经换过，返回 nil。
+    func adjusted(after error: AIServiceError) -> (any APIFormatStrategy)?
 
     /// 这么久没有收到任何数据就算超时（秒）。
     var idleTimeout: TimeInterval { get }

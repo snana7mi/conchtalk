@@ -69,9 +69,14 @@ nonisolated struct OpenAIFormatStrategy: APIFormatStrategy {
 
     // MARK: - 被拒绝的参数
 
-    func adjusted(after error: AIServiceError) -> OpenAIFormatStrategy? {
-        guard case .apiError(400, let message) = error else { return nil }
+    func adjusted(after error: AIServiceError) -> (any APIFormatStrategy)? {
+        guard case .apiError(let status, let message) = error else { return nil }
         let text = message.lowercased()
+        // OpenAI 较新的模型只能在 Responses 接口里调用工具，报错时会写明改用哪个接口
+        if text.contains("v1/responses") || text.contains("responses api") {
+            return OpenAIResponsesFormatStrategy(reasoningEffort: reasoningEffort)
+        }
+        guard status == 400 else { return nil }
         guard let parameter = ["reasoning_effort", "max_tokens", "temperature"].first(where: {
             text.contains($0) && !rejectedParameters.contains($0)
         }) else { return nil }

@@ -47,7 +47,7 @@ nonisolated struct AIRequest {
     mutating func adjust(after error: any Error) -> Bool {
         guard let error = error as? AIServiceError,
               case .apiError(let status, let message) = error,
-              status == 400 || status == 422, !error.isContextOverflow else { return false }
+              [400, 404, 422].contains(status), !error.isContextOverflow else { return false }
         if let strategy = config.strategy.adjusted(after: error) {
             config.strategy = strategy
             return true
@@ -70,7 +70,7 @@ nonisolated enum ReasoningHint: Sendable {
     init?(errorMessage: String) {
         let text = errorMessage.lowercased()
         // Gemini 的签名、OpenAI 的加密推理：换了模型或账号就失效，去掉后可以重新开始
-        if ["bound to a different conversation", "thought signature", "thought_signature", "encrypted_content", "encrypted content", "'reasoning' item", "required following item"]
+        if ["bound to a different conversation", "thought signature", "thought_signature", "encrypted_content", "encrypted content", "'reasoning' item", "required following item", "items are not persisted"]
             .contains(where: { text.contains($0) }) {
             self = .remove
             return

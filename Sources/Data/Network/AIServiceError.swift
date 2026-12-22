@@ -82,15 +82,20 @@ nonisolated extension AIServiceError {
     }
 
     private static let statusCodes: [(keyword: String, statusCode: Int)] = [
-        ("overloaded", 529), ("rate_limit", 429), ("quota", 402), ("billing", 402), ("credit", 402),
-        ("invalid", 400), ("authentication", 401), ("permission", 403), ("not_found", 404), ("timeout", 504),
+        ("overloaded", 529), ("rate_limit", 429), ("slow_down", 429), ("quota", 402), ("billing", 402), ("credit", 402),
+        ("spend_limit", 402), ("usage_limit", 402), ("invalid", 400), ("context_length", 400),
+        ("authentication", 401), ("permission", 403), ("not_found", 404), ("timeout", 504),
     ]
 
     /// 各家都把说明放在 `error` 里，只是有的是对象，有的直接是文本。
     private static func message(in object: [String: Any]) -> String? {
         let error = object["error"]
-        let candidates = [(error as? [String: Any])?["message"], error, object["message"], object["detail"]]
-        return candidates.lazy.compactMap { $0 as? String }.first { !$0.isEmpty }
+        let details = error as? [String: Any] ?? object
+        let candidates = [details["message"], error, object["message"], object["detail"]]
+        guard let message = candidates.lazy.compactMap({ $0 as? String }).first(where: { !$0.isEmpty }) else { return nil }
+        // OpenAI 的说明里不一定写出是哪个参数，例如只说不支持 'none'
+        guard let parameter = details["param"] as? String, !parameter.isEmpty, !message.contains(parameter) else { return message }
+        return "\(message) [param: \(parameter)]"
     }
 }
 

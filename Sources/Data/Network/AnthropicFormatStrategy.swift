@@ -77,7 +77,7 @@ nonisolated struct AnthropicFormatStrategy: APIFormatStrategy {
 
     /// 思考配置与模型不匹配时换另一种：adaptive（"adaptive thinking is not supported"）与
     /// manual（"thinking.type.enabled is not supported"）互换，只换一次。
-    func adjusted(after error: AIServiceError) -> AnthropicFormatStrategy? {
+    func adjusted(after error: AIServiceError) -> (any APIFormatStrategy)? {
         guard case .apiError(400, let message) = error,
               thinkingLevel != .modelDefault, thinkingModeOverride == nil,
               let mode = AnthropicModelCapabilities.thinkingModeFallback(from: message) else { return nil }

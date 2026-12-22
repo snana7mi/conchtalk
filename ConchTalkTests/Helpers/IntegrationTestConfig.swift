@@ -30,7 +30,7 @@ nonisolated struct IntegrationTestConfig: Sendable, Codable {
     let aiBaseURL: String
     let aiModel: String
     let aiAPIKey: String
-    /// `openai`（默认）或 `anthropic`，对应 `APIFormat` 的原始值。
+    /// `APIFormat` 的原始值，例如 `openai`（默认）、`openai-responses`、`anthropic`。
     let aiAPIFormat: String?
 
     // MARK: - 加载

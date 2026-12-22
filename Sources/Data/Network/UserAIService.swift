@@ -57,6 +57,8 @@ nonisolated final class UserAIService: AIServiceProtocol, @unchecked Sendable {
         let strategy: any APIFormatStrategy = switch settings.apiFormat {
         case .openAI:
             OpenAIFormatStrategy(reasoningEffort: settings.thinkingLevel.effortValue)
+        case .openAIResponses:
+            OpenAIResponsesFormatStrategy(reasoningEffort: settings.thinkingLevel.effortValue)
         case .anthropic:
             AnthropicFormatStrategy(
                 automaticPromptCaching: AnthropicFormatStrategy.supportsAutomaticPromptCaching(endpointURL: endpoint),

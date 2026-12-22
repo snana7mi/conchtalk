@@ -15,7 +15,7 @@ ConchTalk 是一个运行在 iOS 上的 AI 个人助手应用，通过 SSH 连�
 - **UI**: SwiftUI
 - **持久化**: SwiftData
 - **SSH**: Citadel 0.12.1（基于 SwiftNIO SSH；临时以本地包 vendored 于 `Vendor/`，swift-nio-ssh 打了 GHSA-998x-vgvp-xwpc 补丁，恢复上游步骤见 `Vendor/README.md`）
-- **AI 接入**: 用户自有 API（OpenAI Compatible / Anthropic）+ ACP Direct Mode
+- **AI 接入**: 用户自有 API（OpenAI Compatible / OpenAI Responses / Anthropic）+ ACP Direct Mode
 - **构建**: Xcode project（`PBXFileSystemSynchronizedRootGroup`，Sources/ 下文件自动包含）
 - **部署目标**: iOS 26+
 
@@ -265,8 +265,8 @@ SettingsView
 普通 AI 请求:
 UserAIService.currentConfig()
   → 强制读取用户配置的 endpoint/API key/model
-  → APIFormatStrategy                             [按接口格式生成请求、解析响应]
-  → AIRequestExecutor                             [设备直连用户选择的 AI 服务商，按 RetryPolicy 重试]
+  → APIFormatStrategy                             [按接口格式生成请求、解析响应；端点拒绝某个参数时给出替代写法]
+  → AIRequestExecutor                             [设备直连用户选择的 AI 服务商，按 RetryPolicy 重试，用 StrategyMemory 记住被拒绝过的写法]
 
 不存在 ConchTalk 托管 endpoint、登录 token、订阅权限或平台兜底路线。
 ```

@@ -7,6 +7,12 @@ nonisolated struct AIRequestExecutor: Sendable {
     let session: URLSession
     var retryPolicy = RetryPolicy()
     var backgroundPolicy = RetryPolicy.background
+    private let memory = StrategyMemory()
+
+    init(session: URLSession, retryPolicy: RetryPolicy = RetryPolicy()) {
+        self.session = session
+        self.retryPolicy = retryPolicy
+    }
 
     /// 发送流式请求，把回复逐段交给 `continuation`，以 `.done` 或 `.error` 结束。
     func stream(
@@ -15,7 +21,7 @@ nonisolated struct AIRequestExecutor: Sendable {
         to continuation: AsyncStream<StreamingDelta>.Continuation
     ) async {
         do {
-            try await perform(request, policy: retryPolicy, onRetry: { continuation.yield(.retrying) }) { request, isLastChance in
+            try await perform(request, isStreaming: true, onRetry: { continuation.yield(.retrying) }) { request, isLastChance in
                 try await receive(request, toolDefinitions: toolDefinitions, acceptsPartial: isLastChance, continuation: continuation)
             }
             continuation.yield(.done)
@@ -26,7 +32,7 @@ nonisolated struct AIRequestExecutor: Sendable {
 
     /// 发送非流式请求，返回回复的文本。用于记忆提取、压缩摘要等后台工作。
     func complete(_ request: AIRequest, maxTokens: Int) async throws -> String {
-        try await perform(request, policy: backgroundPolicy) { request, _ in
+        try await perform(request, isStreaming: false) { request, _ in
             let config = request.config
             let body = try config.strategy.buildNonStreamingRequestBody(
                 messages: request.messages(request.options),
@@ -48,15 +54,19 @@ nonisolated struct AIRequestExecutor: Sendable {
     /// - Parameter attempt: `isLastChance` 为 true 时，回复不完整也不会再重试了。
     private func perform<Output>(
         _ request: AIRequest,
-        policy: RetryPolicy,
+        isStreaming: Bool,
         onRetry: () -> Void = {},
         attempt: (AIRequest, _ isLastChance: Bool) async throws -> Output
     ) async throws -> Output {
+        let original = request.config
         var request = request
-        var retries = RetryProgress(policy: policy)
+        request.config.strategy = memory.strategy(for: original, isStreaming: isStreaming)
+        var retries = RetryProgress(policy: isStreaming ? retryPolicy : backgroundPolicy)
         while true {
             do {
-                return try await attempt(request, !retries.canRetry(.incomplete))
+                let output = try await attempt(request, !retries.canRetry(.incomplete))
+                memory.remember(request.config.strategy, for: original, isStreaming: isStreaming)
+                return output
             } catch {
                 try Task.checkCancellation()
                 let failure = error as? RequestFailure ?? RequestFailure(error, hadResponse: false)

@@ -340,7 +340,7 @@ struct ThinkingFallbackTests {
     func anthropicFallback() throws {
         let error = AIServiceError.apiError(statusCode: 400, message: "adaptive thinking is not supported on this model")
         let strategy = AnthropicFormatStrategy(thinkingLevel: .high)
-        let fallback = try #require(strategy.adjusted(after: error))
+        let fallback = try #require(strategy.adjusted(after: error) as? AnthropicFormatStrategy)
         #expect(fallback.thinkingModeOverride == .manual)
         // 同一模式不重复切换
         #expect(fallback.adjusted(after: error) == nil)

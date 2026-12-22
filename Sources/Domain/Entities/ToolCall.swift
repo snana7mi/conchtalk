@@ -74,7 +74,7 @@ nonisolated extension ToolCall {
 /// 换一种协议、端点或模型就会失效，所以记下来源，只在来源相同时发回。
 nonisolated struct ProviderReplay: Sendable, Equatable {
     /// 产生这段输出的协议、端点和模型。
-    struct Source: Sendable, Equatable {
+    struct Source: Sendable, Hashable {
         let format: String
         let endpoint: String
         let model: String
@@ -86,6 +86,16 @@ nonisolated struct ProviderReplay: Sendable, Equatable {
 
     var items: [[String: Any]] {
         (try? JSONSerialization.jsonObject(with: itemsJSON)) as? [[String: Any]] ?? []
+    }
+
+    init(source: Source, itemsJSON: Data) {
+        self.source = source
+        self.itemsJSON = itemsJSON
+    }
+
+    init?(source: Source, items: [[String: Any]]) {
+        guard let json = try? JSONSerialization.data(withJSONObject: items, options: [.sortedKeys]) else { return nil }
+        self.init(source: source, itemsJSON: json)
     }
 }
 

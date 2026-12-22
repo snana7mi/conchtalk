@@ -51,6 +51,36 @@ struct AISettingsTests {
         #expect(UserDefaults.standard.object(forKey: "aiAPIKey") == nil)
     }
 
+    @Test("每种接口格式保存后，请求发到对应的接口", arguments: [
+        (APIFormat.openAI, "openai", "/v1/chat/completions"),
+        (.openAIResponses, "openai-responses", "/v1/responses"),
+        (.anthropic, "anthropic", "/v1/messages"),
+    ])
+    func usesChosenFormat(format: APIFormat, storedValue: String, path: String) async {
+        clearDefaults()
+        defer { clearDefaults() }
+        let keychain = MockKeychainService()
+        AISettings(
+            apiKey: "k",
+            endpointURL: "https://api.example.com/v1",
+            modelName: "m",
+            maxContextTokensK: 64,
+            apiFormat: format,
+            permissionLevel: .standard
+        ).save(keychainService: keychain)
+        #expect(UserDefaults.standard.string(forKey: "aiAPIFormat") == storedValue)
+
+        let api = ScriptedAPI([.http(status: 401, body: "{}")])
+        let service = UserAIService(
+            keychainService: keychain,
+            toolRegistry: ToolRegistry(tools: []),
+            skillRegistry: SkillRegistry(preloaded: []),
+            executor: AIRequestExecutor(session: api.session)
+        )
+        for await _ in service.sendMessageStreaming("hi", conversationHistory: [], serverContext: "") {}
+        #expect(api.paths == [path])
+    }
+
     @Test("上下文窗口可独立读取且使用 token 单位")
     func loadsMaxContextTokensWithoutFullSettings() {
         clearDefaults()

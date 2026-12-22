@@ -376,6 +376,17 @@ struct AIServiceErrorParsingTests {
         }
     }
 
+    @Test("说明里没有写出参数名时补上")
+    func parameterName() {
+        func message(_ body: String) -> String? {
+            guard case .apiError(_, let message) = AIServiceError(statusCode: 400, body: Data(body.utf8)) else { return nil }
+            return message
+        }
+        #expect(message(#"{"error":{"message":"'none' is not supported","param":"reasoning.effort"}}"#) == "'none' is not supported [param: reasoning.effort]")
+        #expect(message(#"{"error":{"message":"Unknown parameter: 'x'","param":"x"}}"#) == "Unknown parameter: 'x'")
+        #expect(message(#"{"error":{"message":"Bad request","param":null}}"#) == "Bad request")
+    }
+
     @Test("网页和空正文不显示原文", arguments: ["<html><body>502 Bad Gateway</body></html>", ""])
     func htmlBody(body: String) {
         guard case .apiError(502, let message) = AIServiceError(statusCode: 502, body: Data(body.utf8)) else { return }
@@ -420,6 +431,16 @@ struct AIEndpointURLTests {
     ])
     func chatCompletions(endpoint: String, expected: String) {
         #expect(OpenAIFormatStrategy().requestURL(endpoint: endpoint, model: "m", streaming: true)?.absoluteString == expected)
+    }
+
+    @Test("Responses：补全接口路径", arguments: [
+        ("https://api.openai.com/v1", "https://api.openai.com/v1/responses"),
+        ("https://api.openai.com/v1/responses", "https://api.openai.com/v1/responses"),
+        ("https://api.openai.com/v1/chat/completions", "https://api.openai.com/v1/responses"),
+        ("https://api.deepseek.com", "https://api.deepseek.com/responses"),
+    ])
+    func responses(endpoint: String, expected: String) {
+        #expect(OpenAIResponsesFormatStrategy().requestURL(endpoint: endpoint, model: "m", streaming: true)?.absoluteString == expected)
     }
 
     @Test("Anthropic：补全接口路径", arguments: [

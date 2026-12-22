@@ -13,7 +13,7 @@ nonisolated final class ScriptedAPI: Sendable {
 
     private let id = UUID().uuidString
     private let replies: LockedBox<[Reply]>
-    private let bodies = LockedBox<[Data]>([])
+    private let received = LockedBox<[(path: String, body: Data)]>([])
 
     init(_ replies: [Reply]) {
         self.replies = LockedBox(replies)
@@ -29,11 +29,14 @@ nonisolated final class ScriptedAPI: Sendable {
 
     /// 收到的请求正文，按先后顺序。
     var requests: [[String: Any]] {
-        bodies.value.map { (try? JSONSerialization.jsonObject(with: $0)) as? [String: Any] ?? [:] }
+        received.value.map { (try? JSONSerialization.jsonObject(with: $0.body)) as? [String: Any] ?? [:] }
     }
 
-    fileprivate func answer(_ body: Data) -> Reply {
-        bodies.withValue { $0.append(body) }
+    /// 收到的请求的路径，按先后顺序。
+    var paths: [String] { received.value.map(\.path) }
+
+    fileprivate func answer(path: String, body: Data) -> Reply {
+        received.withValue { $0.append((path, body)) }
         return replies.withValue { $0.isEmpty ? .http(status: 500, body: "script exhausted") : $0.removeFirst() }
     }
 
@@ -57,7 +60,7 @@ private nonisolated final class StubProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didFailWithError: URLError(.badURL))
             return
         }
-        switch script.answer(body) {
+        switch script.answer(path: url.path, body: body) {
         case .failure(let code):
             client?.urlProtocol(self, didFailWithError: URLError(code))
         case .http(let status, let headers, let text, let cutOff):
