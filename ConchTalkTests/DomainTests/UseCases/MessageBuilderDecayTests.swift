@@ -62,6 +62,21 @@ struct MessageBuilderDecayTests {
         #expect(MessageBuilder.build(from: settled)[2]["content"] as? String == before)
     }
 
+    @Test("旧版本里被拒绝的调用没有保存结果，隔多少轮都不能说成执行过", arguments: [1, 4, 6, 12])
+    func deniedCallFromEarlierVersion(turnsAfter: Int) {
+        var history = [
+            TestFixtures.makeMessage(role: .user, content: "Delete it"),
+            Message(role: .system, content: "已拒绝", toolCall: TestFixtures.makeToolCall(), systemMessageType: .commandDenied),
+        ]
+        for turn in 0..<turnsAfter {
+            history.append(TestFixtures.makeMessage(role: .assistant, content: "a\(turn)"))
+            if turn < turnsAfter - 1 { history.append(TestFixtures.makeMessage(role: .user, content: "q\(turn)")) }
+        }
+        let text = ToolResultText.text(for: ToolResultContextPolicy.settled(history)[1])
+        #expect(text.contains("The user denied this call, so it was not run."))
+        #expect(!text.contains("succeeded"))
+    }
+
     @Test("旧版本的拒绝提示保留 2 轮，之后移除")
     func deniedNotice() {
         func isKept(turnsAfter: Int) -> Bool {

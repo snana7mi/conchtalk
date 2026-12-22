@@ -7,7 +7,7 @@ import Foundation
 ///
 /// 循环遵守几条规则：
 /// - 模型发起的每个调用都得到一条结果，没有执行的也要说明原因，模型才知道实际发生了什么。
-/// - 一次运行里已经发过的内容不再改动，只在末尾追加；空间不够时才统一缩短（见 `makeRoom`）。
+/// - 一次运行里已经发过的内容不再改动，只在末尾追加；空间不够时才压缩（见 `makeRoom`）。
 /// - 用户拒绝、命中禁止规则、原地打转、达到上限，都会让模型用文字收尾，而不是直接停下。
 nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendable {
     /// LocalizedTexts：
@@ -640,34 +640,33 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         )
     }
 
-    /// 空间不够时先缩短较早的大段输出，还不够再把较早的对话压成交接说明。
+    /// 空间不够时把较早的对话压成交接说明，还用得上的数值会记在里面。
+    /// 写不成时才直接缩短较早的大段输出：模型看不到缺了什么，有的会重新去查，有的会编一个。
     /// - Parameter mustShrink: 模型已经因为内容太长拒绝了请求。
     /// - Returns: 历史是否变短了。
     @discardableResult
     private func makeRoom(_ run: inout Run, mustShrink: Bool = false) async -> Bool {
         let reserve = run.budget.reserve
         guard mustShrink || run.budget.remaining(after: run.history) < reserve else { return false }
-
-        var changed = false
-        if let shortened = ToolResultContextPolicy.clearingOldOutputs(in: run.history) {
-            run.history = shortened
-            changed = true
-        }
-        let remaining = run.budget.remaining(after: run.history)
-        // 多腾出一些再停，免得下一步又要改动前面的内容
-        if remaining >= reserve + reserve / 2 { return changed }
-
-        let isFull = mustShrink || remaining < reserve / 2
-        guard let contextCompactor, let serverID, isFull || !run.summaryFailed else { return changed }
-        await onContextCompressing?(true)
-        let compacted = await contextCompactor.compact(serverID: serverID, messages: run.history, budget: run.budget, mustShrink: isFull)
-        await onContextCompressing?(false)
-        guard let compacted else {
+        if !mustShrink, !run.summaryFailed {
+            if await compact(&run, mustShrink: false) { return true }
             run.summaryFailed = true
-            return changed
         }
-        run.history = compacted
-        return true
+
+        let shortened = ToolResultContextPolicy.clearingOldOutputs(in: run.history)
+        run.history = shortened ?? run.history
+        guard mustShrink || run.budget.remaining(after: run.history) < reserve / 2 else { return shortened != nil }
+        // 交接说明按原文写，刚缩短的输出里需要的内容也会记下来
+        return await compact(&run, mustShrink: true) || shortened != nil
+    }
+
+    private func compact(_ run: inout Run, mustShrink: Bool) async -> Bool {
+        guard let contextCompactor, let serverID else { return false }
+        await onContextCompressing?(true)
+        let compacted = await contextCompactor.compact(serverID: serverID, messages: run.history, budget: run.budget, mustShrink: mustShrink)
+        await onContextCompressing?(false)
+        run.history = compacted ?? run.history
+        return compacted != nil
     }
 }
 

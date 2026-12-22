@@ -210,17 +210,26 @@ struct AgentTaskIntegrationTests {
     @Test("上下文压缩后仍记得前面的发现和用户的要求", .timeLimit(.minutes(5)))
     func continuesAfterCompaction() async throws {
         try await withHarness { harness in
-            UserDefaults.standard.set(26, forKey: "aiMaxContextTokensK")
-            let codes = ["AMBER-19", "BIRCH-27", "CEDAR-35", "DELTA-48", "EMBER-52", "FLINT-66"]
+            // 窗口小到读第三份日志时就不够用，前两份的内容只能靠交接说明留下来
+            UserDefaults.standard.set(18, forKey: "aiMaxContextTokensK")
+            let codes = ["AMBER-19", "BIRCH-27", "CEDAR-35", "DELTA-48"]
             for (index, code) in codes.enumerated() {
-                _ = try await harness.shell("awk -v c='\(code)' 'BEGIN{for(i=1;i<=190;i++){if(i==95)print \"release code: \" c; else printf \"%04d worker heartbeat ok latency=%d queue=%d region=eu-west\\n\", i, (i*37)%90, (i*53)%17}}' > \(harness.directory)/log\(index + 1).txt")
+                _ = try await harness.shell("awk -v c='\(code)' 'BEGIN{for(i=1;i<=190;i++){if(i==185)print \"release code: \" c; else printf \"%04d worker heartbeat ok latency=%d queue=%d region=eu-west\\n\", i, (i*37)%90, (i*53)%17}}' > \(harness.directory)/log\(index + 1).txt")
             }
-            let result = try await harness.run("There are six logs, \(harness.directory)/log1.txt to log6.txt. Read each one completely with read_file, one file per step, without searching. Each contains one line starting with \"release code:\". When you have read all six, list the six codes in order, separated by commas, and end with the word KESTREL.")
+            let result = try await harness.run("There are four logs, \(harness.directory)/log1.txt to log4.txt. Read each one completely with read_file, one file per step, without searching. Each contains one line starting with \"release code:\". When you have read all four, list the four codes in order, separated by commas, and end with the word KESTREL.")
 
             for code in codes { #expect(result.outcome.assistantText.contains(code)) }
             #expect(result.outcome.assistantText.contains("KESTREL"))
-            // 压缩丢了前面读到的内容时，模型只能把日志再读一遍
-            #expect(result.steps.count { $0.toolCall?.toolName == "read_file" } <= 8)
+            // 压缩丢了前面读到的内容时，模型只能把日志再读一遍。有的模型分段往后读，只有回头读才算
+            var furthest: [String: Int] = [:]
+            var rereads = 0
+            for call in result.steps.compactMap(\.toolCall) where call.toolName == "read_file" {
+                let arguments = try call.decodedArguments()
+                let path = arguments["path"] as? String ?? "", start = arguments["start_line"] as? Int ?? 1
+                if let previous = furthest[path], start <= previous { rereads += 1 }
+                furthest[path] = max(start, furthest[path] ?? 0)
+            }
+            #expect(rereads <= 2)
         }
     }
 

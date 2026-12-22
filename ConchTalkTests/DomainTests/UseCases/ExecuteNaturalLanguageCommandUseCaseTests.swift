@@ -773,16 +773,19 @@ struct ExecuteNaturalLanguageCommandUseCaseTests {
         #expect(messages.last?.content == "done")
     }
 
-    @Test("空间不够时先缩短旧输出，够用就不压缩")
-    func loopShortensOldOutputsFirst() async throws {
-        // 窗口 40_000，要留出 10_000：第 16 轮左右空间不够，缩短 8 条旧输出就能腾出约 14_000
+    @Test("空间不够时先写交接说明，不会悄悄缩短旧输出；写不成才缩短，而且不反复去写", arguments: [true, false])
+    func loopWritesNoteBeforeShortening(canSummarize: Bool) async throws {
+        // 窗口 40_000，要留出 10_000：第 16 轮左右空间不够。缩短 8 条旧输出就能腾出约 14_000，但那样会丢掉里面的内容
         let (useCase, aiService) = makeCompactingUseCase(
             toolOutputChars: 7_900, maxContextTokens: 40_000, rounds: 18)
+        if !canSummarize { aiService.simpleMessageResult = " " }
         _ = try await useCase.execute(userMessage: "do heavy work", conversationHistory: [], serverContext: "ctx")
 
-        #expect(!aiService.didCall("sendSimpleMessage"))
-        let last = try #require(aiService.callHistory.last?.history)
-        #expect(last.contains { $0.resultForModel?.hasPrefix("[Older mock_tool output shortened") == true })
+        let requests = aiService.callHistory.filter { $0.method == "sendToolResultStreaming" }.compactMap(\.history)
+        #expect(requests.contains { $0.contains { $0.systemMessageType == .aiContext } } == canSummarize)
+        #expect(requests.contains { $0.contains { $0.resultForModel?.hasPrefix("[Older mock_tool output shortened") == true } } == !canSummarize)
+        let notes = aiService.callHistory.count { $0.message?.contains("Write the handoff note") == true }
+        #expect(notes == 1)
     }
 
     @Test("低于阈值时循环内不触发压缩")

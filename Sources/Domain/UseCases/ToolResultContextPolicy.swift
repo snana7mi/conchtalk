@@ -4,7 +4,7 @@ import Foundation
 /// ToolResultContextPolicy：
 /// 1. 单条输出超过上限时保留头尾（错误信息和汇总通常在结尾）。
 /// 2. 新一轮开始时，把很久以前的结果缩短一次（`settled`）。
-/// 3. 运行途中只有在空间不够时才再缩短（`clearingOldOutputs`），平时不改已经发过的内容。
+/// 3. 运行途中只有空间不够、又写不成交接说明时才再缩短（`clearingOldOutputs`），平时不改已经发过的内容。
 nonisolated enum ToolResultContextPolicy {
     /// 单条工具输出发给模型的字符上限。
     static let maxToolOutputChars = 32_000
@@ -40,7 +40,7 @@ nonisolated enum ToolResultContextPolicy {
     static func clearedStub(toolName: String, output: String) -> String {
         let head = String(output.prefix(clearedHeadChars))
         let tail = String(output.suffix(clearedTailChars))
-        return "[Older \(toolName) output shortened to save space: \(output.count) characters, only the start and end are kept.]\n"
+        return "[Older \(toolName) output shortened to save space: \(output.count) characters, only the start and end are kept. If you need the rest, look it up again; never guess it.]\n"
             + head + "\n…\n" + tail
     }
 
@@ -119,7 +119,8 @@ nonisolated enum ToolResultContextPolicy {
 
     private static func isFailure(_ message: Message) -> Bool {
         if let outcome = message.toolCall?.outcome { return outcome.isFailure }
-        // 旧版本没有保存结束方式，只能从输出里猜
+        // 旧版本没有保存结束方式，只能从消息类型和输出里判断
+        if message.systemMessageType == .commandDenied { return true }
         let output = (message.toolOutput ?? "").lowercased()
         return ["error:", "failed:", "command not found", "no such file", "permission denied", "connection refused", "blocked:"]
             .contains { output.contains($0) }
@@ -127,7 +128,9 @@ nonisolated enum ToolResultContextPolicy {
 
     /// 失败的旧结果只留退出码和第一行输出。
     private static func failureStub(_ message: Message, _ call: ToolCall) -> String {
-        let firstLine = (message.toolOutput ?? "").prefix { $0 != "\n" }.prefix(300)
+        var output = message.toolOutput ?? ""
+        if output.isEmpty, message.systemMessageType == .commandDenied { output = ToolResultText.denied }
+        let firstLine = output.prefix { $0 != "\n" }.prefix(300)
         let details = [call.outcome.flatMap(ToolResultText.summary), String(firstLine)].compactMap { $0 }.filter { !$0.isEmpty }
         return "[Earlier \(call.toolName) call failed; output omitted.] " + details.joined(separator: ": ")
     }
