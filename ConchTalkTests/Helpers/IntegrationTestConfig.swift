@@ -30,6 +30,8 @@ nonisolated struct IntegrationTestConfig: Sendable, Codable {
     let aiBaseURL: String
     let aiModel: String
     let aiAPIKey: String
+    /// `openai`（默认）或 `anthropic`，对应 `APIFormat` 的原始值。
+    let aiAPIFormat: String?
 
     // MARK: - 加载
 
@@ -106,7 +108,8 @@ nonisolated struct IntegrationTestConfig: Sendable, Codable {
             password: password,
             aiBaseURL: aiBaseURL,
             aiModel: aiModel,
-            aiAPIKey: aiAPIKey
+            aiAPIKey: aiAPIKey,
+            aiAPIFormat: env["CT_TEST_AI_API_FORMAT"]
         )
     }
 
@@ -152,7 +155,7 @@ nonisolated struct IntegrationTestConfig: Sendable, Codable {
         let defaults = UserDefaults.standard
         defaults.set(aiBaseURL, forKey: "aiEndpointURL")
         defaults.set(aiModel, forKey: "aiModelName")
-        defaults.set("openai", forKey: "aiAPIFormat")
+        defaults.set(aiAPIFormat ?? "openai", forKey: "aiAPIFormat")
 
         // 写入 API Key 到 MockKeychainService
         try? keychainService.saveAPIKey(aiAPIKey)

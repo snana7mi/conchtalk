@@ -19,7 +19,13 @@ enum HealthCheckProber {
             if case .password = server.authMethod {
                 password = try keychain.getPassword(forServer: server.id)
             }
-            try await sshManager.ensureConnected(to: server, password: password, keychainService: keychain)
+            // 后台唤醒时没有界面可以确认指纹，等下去会一直占着任务，直到系统终止 App
+            try await sshManager.ensureConnected(
+                to: server,
+                password: password,
+                keychainService: keychain,
+                canConfirmHostKey: false
+            )
             guard let client = sshManager.getClient(for: server.id) else {
                 throw SSHError.notConnected
             }

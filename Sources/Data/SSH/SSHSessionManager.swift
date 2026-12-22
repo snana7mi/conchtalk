@@ -83,8 +83,14 @@ final class SSHSessionManager {
     ///   - server: 目标服务器配置。
     ///   - password: 密码认证凭据（密码登录时使用）。
     ///   - keychainService: 用于读取私钥与口令的安全存储服务。
+    ///   - canConfirmHostKey: 能否弹出主机密钥确认。后台任务传 `false`，遇到未信任的密钥直接失败。
     /// - Throws: 凭据缺失、凭据读取失败或底层连接失败时抛出。
-    func ensureConnected(to server: Server, password: String?, keychainService: KeychainServiceProtocol) async throws {
+    func ensureConnected(
+        to server: Server,
+        password: String?,
+        keychainService: KeychainServiceProtocol,
+        canConfirmHostKey: Bool = true
+    ) async throws {
         // 快速路径
         if let client = clients[server.id], await client.isConnected {
             activeConnectionIDs.insert(server.id)
@@ -106,7 +112,12 @@ final class SSHSessionManager {
             await performDisconnect(from: server.id)
         }
 
-        try await connect(to: server, password: password, keychainService: keychainService)
+        try await connect(
+            to: server,
+            password: password,
+            keychainService: keychainService,
+            canConfirmHostKey: canConfirmHostKey
+        )
     }
 
     /// 为指定服务器建立 SSH 连接并登记运行时状态。
@@ -114,8 +125,14 @@ final class SSHSessionManager {
     ///   - server: 目标服务器配置。
     ///   - password: 密码认证凭据（密码登录时使用）。
     ///   - keychainService: 用于读取私钥与口令的安全存储服务。
+    ///   - canConfirmHostKey: 能否弹出主机密钥确认，见 `ensureConnected`。
     /// - Throws: 凭据缺失、凭据读取失败或底层连接失败时抛出。
-    func connect(to server: Server, password: String?, keychainService: KeychainServiceProtocol) async throws {
+    func connect(
+        to server: Server,
+        password: String?,
+        keychainService: KeychainServiceProtocol,
+        canConfirmHostKey: Bool = true
+    ) async throws {
         var sshKeyData: Data? = nil
         var keyPassphrase: String? = nil
 
@@ -127,11 +144,14 @@ final class SSHSessionManager {
             keyPassphrase = try keychainService.getKeyPassphrase(forKeyID: keyID)
         }
 
-        let client = NIOSSHClient(knownHostsStore: knownHostsStore, hostKeyPrompter: hostKeyPrompter)
+        let client = NIOSSHClient(
+            knownHostsStore: knownHostsStore,
+            hostKeyPrompter: canConfirmHostKey ? hostKeyPrompter : nil
+        )
         await client.setServerID(server.id)
         await client.setOnDisconnected { [weak self] serverID in
             Task { @MainActor [weak self] in
-                self?.handleKeepAliveDisconnection(serverID: serverID)
+                self?.handleUnexpectedDisconnection(serverID: serverID)
             }
         }
         try await client.connect(to: server, password: password, sshKeyData: sshKeyData, keyPassphrase: keyPassphrase)
@@ -178,7 +198,9 @@ final class SSHSessionManager {
     }
 
     /// 公开 API：加锁后断连。锁获取失败 → 直接返回，不做无锁清理。
+    /// 主动断开后不再自动重连，正在进行的退避重连也一并停止。
     func disconnect(from serverID: UUID) async {
+        clearReconnectState(for: serverID)
         let lock = lockForServer(serverID)
         do {
             try await lock.lock()
@@ -423,17 +445,21 @@ final class SSHSessionManager {
         await detectAgentsInBackground(for: serverID, client: client)
     }
 
-    // MARK: - Keepalive 断线处理
+    // MARK: - 意外断线处理
 
-    /// Keepalive 检测到断线时立即更新 UI 状态（移除绿色光晕），不做清理或重连。
+    /// 连接意外断开时立即更新 UI 状态（移除绿色光晕），并在后台退避重连。
     /// 清理由后续的 health check（ChatView 内）或 findDisconnectedServers（前台恢复）负责。
-    private func handleKeepAliveDisconnection(serverID: UUID) {
+    private func handleUnexpectedDisconnection(serverID: UUID) {
         activeConnectionIDs.remove(serverID)
 
-        // 触发退避重连（后台 Task）
+        // 密码登录的服务器必须带上密码，否则每次重连都会认证失败
         if let params = lastConnectionParams[serverID] {
             Task { [weak self] in
-                await self?.reconnectWithBackoff(server: params.server, keychainService: params.keychainService)
+                await self?.reconnectWithBackoff(
+                    server: params.server,
+                    password: params.password,
+                    keychainService: params.keychainService
+                )
             }
         }
     }

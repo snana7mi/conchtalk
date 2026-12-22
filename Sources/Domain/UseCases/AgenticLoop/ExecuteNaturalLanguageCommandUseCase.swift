@@ -190,6 +190,10 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
             self.aiService.sendMessageStreaming(userMessage, conversationHistory: history, serverContext: serverContext, serverID: self.serverID, permissionLevel: self.permissionLevel, serverName: self.serverName, serverCapabilities: capabilities)
         }
 
+        // 第一次请求由 sendMessageStreaming 附上用户这条消息；之后的请求只带 history，
+        // 不补上的话，模型执行完第一个工具就看不到用户问的是什么。
+        history.append(Message(role: .user, content: userMessage))
+
         // Agentic loop
         var iteration = 0
         while iteration < maxIterations {

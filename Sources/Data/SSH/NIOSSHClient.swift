@@ -95,26 +95,18 @@ actor NIOSSHClient: SSHClientProtocol {
             authMethod = try Self.parsePrivateKey(keyString: keyString, username: server.username, passphrase: keyPassphrase)
         }
 
-        // 首次连接展示指纹并等待确认；没有确认器时失败关闭，不自动信任。
-        let hostKeyValidator = await knownHostsStore.makeValidator(
-            host: server.host,
-            port: server.port,
-            prompter: hostKeyPrompter
-        )
-
         do {
-            let sshClient = try await SSHClient.connect(
-                host: server.host,
-                port: server.port,
-                authenticationMethod: authMethod,
-                hostKeyValidator: hostKeyValidator,
-                reconnect: .never
-            )
+            let sshClient = try await openConnection(to: server, authMethod: authMethod)
             self.client = sshClient
             self._isConnected = true
+            watchForClose(of: sshClient)
             startKeepAlive()
         } catch let error as SSHError {
             // 直接传播已知 SSH 错误（如 hostKeyMismatch）
+            self._isConnected = false
+            throw error
+        } catch let error as CancellationError {
+            // 等待确认时被取消，不是连接失败
             self._isConnected = false
             throw error
         } catch {
@@ -122,6 +114,43 @@ actor NIOSSHClient: SSHClientProtocol {
             throw Self.classifyConnectionError(error)
         }
     }
+
+    /// 建立底层连接。主机密钥还没被信任时，先断开，等用户确认并写入后再重新握手。
+    ///
+    /// 不能在握手里等用户：Citadel 的登录超时固定为 10 秒，服务端也有登录时限，
+    /// 而且用户切到别的 App 核对指纹时，系统会挂起这条连接。
+    /// 重新握手只认刚写入的指纹，服务器中途换了密钥会再次询问。
+    /// 没有确认器时直接失败，不自动信任。
+    private func openConnection(to server: Server, authMethod: SSHAuthenticationMethod) async throws -> SSHClient {
+        let validator = await knownHostsStore.makeValidator(host: server.host, port: server.port)
+        var confirmations = 0
+        while true {
+            do {
+                return try await SSHClient.connect(
+                    host: server.host,
+                    port: server.port,
+                    authenticationMethod: authMethod,
+                    hostKeyValidator: validator,
+                    reconnect: .never
+                )
+            } catch let error as SSHError {
+                guard let fingerprint = error.unconfirmedHostKey,
+                      let hostKeyPrompter,
+                      confirmations < Self.maxHostKeyConfirmations else { throw error }
+                confirmations += 1
+                try await HostKeyVerifier.verify(
+                    store: knownHostsStore,
+                    prompter: hostKeyPrompter,
+                    host: server.host,
+                    port: server.port,
+                    fingerprint: fingerprint
+                )
+            }
+        }
+    }
+
+    /// 一次连接里最多确认几次主机密钥。同一地址后面有多台机器时，每次握手的密钥可能不同。
+    private static let maxHostKeyConfirmations = 3
 
     // MARK: - Error Classification
 
@@ -180,11 +209,26 @@ actor NIOSSHClient: SSHClientProtocol {
     /// - Side Effects: 取消保活、关闭底层连接、清空 `client`、重置 `_isConnected`。
     func disconnect() async {
         cancelKeepAlive()
-        if let client {
-            try? await client.close()
-        }
+        // 先清掉引用再关闭：主动断开不能被当成意外断线，否则会触发自动重连
+        let closing = client
         self.client = nil
         self._isConnected = false
+        try? await closing?.close()
+    }
+
+    /// 连接一关闭就更新状态。保活要连续失败三次（一分半以上）才能发现，只用来兜底半开连接。
+    private func watchForClose(of sshClient: SSHClient) {
+        let closing = ObjectIdentifier(sshClient)
+        sshClient.onDisconnect { [weak self] in
+            Task { await self?.connectionDidClose(closing) }
+        }
+    }
+
+    /// 只处理当前连接的关闭；主动断开或已经换成新连接时忽略。
+    private func connectionDidClose(_ closed: ObjectIdentifier) {
+        guard let client, ObjectIdentifier(client) == closed else { return }
+        print("[SSH] Connection closed by the server or the network")
+        markDisconnected()
     }
 
     // MARK: - Execute (with timeout)
@@ -267,8 +311,8 @@ actor NIOSSHClient: SSHClientProtocol {
     private func forceCloseAfterHang() async {
         guard let client else { return }
         print("[SSH] Execute hang detected after timeout grace period, force closing connection")
-        try? await client.close()
         markDisconnected()
+        try? await client.close()
     }
 
     /// 在指定 SSHClient 上执行命令（纯函数，不依赖 actor 状态）。
@@ -668,6 +712,15 @@ enum SSHError: LocalizedError, Equatable {
     case hostKeyRejected(host: String, stored: String?, received: String)
     /// 没有确认器，未知主机密钥不会被写入。
     case hostKeyConfirmationRequired(host: String, fingerprint: String)
+
+    /// 握手时收到、但还没得到用户信任的主机密钥指纹。
+    nonisolated var unconfirmedHostKey: String? {
+        switch self {
+        case .hostKeyConfirmationRequired(_, let fingerprint): fingerprint
+        case .hostKeyMismatch(_, _, let received): received
+        default: nil
+        }
+    }
 
     /// 适用于 UI 展示的本地化错误文案。
     var errorDescription: String? {

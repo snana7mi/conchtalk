@@ -329,13 +329,13 @@ struct ConchTalkApp: App {
         .sheet(item: Binding(
             get: { hostKeyPrompt },
             set: { newValue in
-                if newValue == nil {
-                    container.hostKeyPromptCenter.answer(.reject)
+                if newValue == nil, let hostKeyPrompt {
+                    container.hostKeyPromptCenter.answer(.reject, for: hostKeyPrompt.id)
                 }
             }
         )) { prompt in
             HostKeyConfirmationSheet(prompt: prompt) { decision in
-                container.hostKeyPromptCenter.answer(decision)
+                container.hostKeyPromptCenter.answer(decision, for: prompt.id)
             }
         }
         .modelContainer(container.modelContainer)

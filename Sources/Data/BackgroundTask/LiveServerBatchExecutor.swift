@@ -37,10 +37,13 @@ final class LiveServerBatchExecutor: ServerBatchExecuting {
             if case .password = server.authMethod {
                 password = try keychain.getPassword(forServer: server.id)
             }
+            // 批量页是弹窗，根界面的指纹确认弹不到它上面，等确认会一直转圈。
+            // 直接报告这台需要先单独连接一次，由用户确认指纹
             try await sshManager.ensureConnected(
                 to: server,
                 password: password,
-                keychainService: keychain
+                keychainService: keychain,
+                canConfirmHostKey: false
             )
         } catch {
             return ServerBatchServerResult(

@@ -1,9 +1,8 @@
-/// 文件说明：RemoteCommandSupervisor，把远端命令放进独立进程组，超时后只结束该组。
+/// 文件说明：RemoteCommandSupervisor，给远端命令加超时，到时只结束该命令启动的进程。
 import Foundation
 
 /// RemoteCommandSupervisor：
-/// 生成远端包装脚本：优先 `setsid` 记录会话首领 PID，到时 `kill` 进程组。
-/// SSH 连接保持不动；只有包装脚本自己退出后，执行通道才会结束。
+/// 生成远端包装脚本：命令结束就立即返回；到时则结束它启动的全部进程，SSH 连接保持不动。
 nonisolated enum RemoteCommandSupervisor {
     /// 工具层允许的最短超时（秒）。
     static let minimumTimeout: TimeInterval = 1
@@ -27,52 +26,64 @@ nonisolated enum RemoteCommandSupervisor {
         "/tmp/conchtalk-\(token).pid"
     }
 
-    /// 包装用户命令。超时后结束其进程组，并用标记 + 退出码通知调用方。
+    /// 包装用户命令。超时后结束它启动的全部进程，并用标记 + 退出码通知调用方。
     /// - Parameters:
     ///   - command: 原始命令。
     ///   - pidFile: PID 文件绝对路径。
     ///   - timeout: 期望超时；会先夹紧。
+    /// - Note: 固定交给 `sh` 执行。sshd 用的是登录 shell，可能是 zsh 或 fish，语法不通用。
     static func wrap(command: String, pidFile: String, timeout: TimeInterval) -> String {
         let seconds = max(1, Int(clamp(timeout).rounded(.up)))
-        let pid = shellEscape(pidFile)
-        let flag = shellEscape(pidFile + ".timedout")
-        let cmd = shellEscape(command)
-        // 无 setsid 时只杀记录到的 PID，避免 `-PGID` 误伤当前 SSH 会话。
-        return """
-        pid=\(pid)
-        flag=\(flag)
+        return "exec sh -c \(shellEscape(script)) conchtalk \(shellEscape(command)) \(shellEscape(pidFile)) \(seconds)"
+    }
+
+    /// `$1` 命令、`$2` PID 文件、`$3` 秒数。
+    ///
+    /// 计时进程必须把输出接到 /dev/null：SSH 要等所有持有输出通道的进程退出才算命令结束，
+    /// 否则每条命令都会等满超时。命令先结束时由 trap 顺带结束 `sleep`，不在服务器上留进程；
+    /// 计时到点后忽略 TERM，保证后面的 KILL 一定执行。
+    ///
+    /// 没有可用的 `setsid` 时（macOS、BusyBox）不能杀 `-PGID`，那会误伤当前 SSH 会话，
+    /// 改为按父子关系找出命令启动的全部进程。
+    private static let script = """
+        pid=$2
+        flag=$2.timedout
         rm -f "$pid" "$flag"
-        use_group=0
         if command -v setsid >/dev/null 2>&1 && setsid --wait true >/dev/null 2>&1; then
           use_group=1
-          setsid --wait sh -c 'printf %s "$$" > "$1"; exec sh -c "$2"' sh "$pid" \(cmd) &
+          setsid --wait sh -c 'printf %s "$$" > "$1"; exec sh -c "$2"' sh "$pid" "$1" &
         else
-          sh -c 'printf %s "$$" > "$1"; exec sh -c "$2"' sh "$pid" \(cmd) &
+          use_group=0
+          sh -c 'printf %s "$$" > "$1"; exec sh -c "$2"' sh "$pid" "$1" &
         fi
         leader=$!
         (
-          sleep \(seconds)
+          timer=
+          trap '[ -z "$timer" ] || kill "$timer" 2>/dev/null; exit 0' TERM
+          sleep "$3" &
+          timer=$!
+          wait "$timer"
+          trap '' TERM
           echo 1 > "$flag"
-          target=$(tr -cd '0-9' < "$pid" 2>/dev/null || true)
-          if [ -n "$target" ]; then
-            if [ "$use_group" -eq 1 ]; then
-              kill -TERM "-$target" 2>/dev/null || kill -TERM "$target" 2>/dev/null || true
-              sleep 1
-              kill -KILL "-$target" 2>/dev/null || kill -KILL "$target" 2>/dev/null || true
-            else
-              kill -TERM "$target" 2>/dev/null || true
-              sleep 1
-              kill -KILL "$target" 2>/dev/null || true
-            fi
+          target=$(tr -cd '0-9' < "$pid" 2>/dev/null)
+          if [ -z "$target" ]; then
+            targets=$leader
+          elif [ "$use_group" -eq 1 ]; then
+            targets=-$target
           else
-            kill -TERM "$leader" 2>/dev/null || true
+            targets=$({ ps -axo pid=,ppid= 2>/dev/null || ps -o pid,ppid; } | awk -v root="$target" '
+              { parent[$1] = $2 }
+              END { for (p in parent) { q = p; n = 0; while (q != root && (q in parent) && n++ < 64) q = parent[q]; if (q == root) print p } }')
+            targets=${targets:-$target}
           fi
-        ) &
+          kill -TERM $targets
+          sleep 1
+          kill -KILL $targets
+        ) < /dev/null > /dev/null 2>&1 &
         watcher=$!
-        wait "$leader"
-        rc=$?
-        kill "$watcher" 2>/dev/null || true
-        wait "$watcher" 2>/dev/null || true
+        { wait "$leader"; rc=$?; } 2>/dev/null
+        kill "$watcher" 2>/dev/null
+        wait "$watcher" 2>/dev/null
         if [ -f "$flag" ]; then
           rm -f "$pid" "$flag"
           echo '\(timeoutMarker)' >&2
@@ -81,7 +92,6 @@ nonisolated enum RemoteCommandSupervisor {
         rm -f "$pid" "$flag"
         exit "$rc"
         """
-    }
 
     /// 仅当退出码与标记同时出现时，才把结果当成监督超时。
     static func isTimeoutResult(exitCode: Int, stdout: String, stderr: String) -> Bool {

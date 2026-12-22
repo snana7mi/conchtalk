@@ -9,216 +9,84 @@ import Testing
 @Suite(.tags(.integration), .serialized, .enabled(if: IntegrationTestConfig.isAvailable))
 struct AgenticLoopIntegrationTests {
 
-    // MARK: - Agentic Loop Helper
+    // MARK: - 生产主循环
 
-    /// 简化的 agentic loop：发送消息 → 收集流式响应 → 如有 toolCall 则执行并回传 → 重复直到纯文本回复或达到最大轮数。
-    /// - Parameters:
-    ///   - message: 用户消息。
-    ///   - service: AI 代理服务。
-    ///   - toolRegistry: 工具注册表。
-    ///   - sshClient: SSH 客户端。
-    ///   - maxRounds: 最大工具调用轮数。
-    /// - Returns: (最终文本回复, 工具调用记录列表)。
-    private func runAgenticLoop(
-        message: String,
-        service: UserAIService,
-        toolRegistry: ToolRegistryProtocol,
+    /// 用 App 实际使用的主循环跑一次指令，返回最终回复与执行过的工具调用消息。
+    private func run(
+        _ message: String,
+        history: [Message] = [],
+        config: IntegrationTestConfig,
         sshClient: SSHClientProtocol,
-        maxRounds: Int = 5
-    ) async throws -> (finalText: String, toolCalls: [ToolCall]) {
-        var history: [Message] = []
-        var collectedToolCalls: [ToolCall] = []
-        var currentText = ""
-
-        // 初始用户消息
-        history.append(Message(role: .user, content: message))
-
-        // 第一轮：发送用户消息
-        let initialStream = service.sendMessageStreaming(
-            message,
-            conversationHistory: [],
+        permissionLevel: PermissionLevel = .standard
+    ) async throws -> (finalText: String, commands: [Message], all: [Message]) {
+        let toolRegistry = ToolRegistry(tools: [
+            ExecuteSSHCommandTool(),
+            ReadFileTool(),
+            WriteFileTool(),
+        ])
+        let (service, _) = config.makeAIService(toolRegistry: toolRegistry)
+        let useCase = ExecuteNaturalLanguageCommandUseCase(
+            aiService: service,
+            sshClient: sshClient,
+            toolRegistry: toolRegistry,
+            serverID: UUID(),
+            permissionLevel: permissionLevel,
+            maxIterations: 12
+        )
+        let messages = try await useCase.execute(
+            userMessage: message,
+            conversationHistory: history,
             serverContext: "Integration test server"
         )
-
-        var pendingToolCall: ToolCall?
-        currentText = ""
-
-        for await delta in initialStream {
-            switch delta {
-            case .content(let text):
-                currentText += text
-            case .toolCall(let tc):
-                pendingToolCall = tc
-            case .done, .error, .reasoning, .contextCompressing, .usage:
-                break
-            }
-        }
-
-        var round = 0
-
-        // 如果有 toolCall，进入循环
-        while let tc = pendingToolCall, round < maxRounds {
-            round += 1
-            collectedToolCalls.append(tc)
-
-            // 添加 assistant 消息（带 toolCall）
-            history.append(Message(role: .assistant, content: currentText, toolCall: tc))
-
-            // 执行工具
-            var args = (try? tc.decodedArguments()) ?? [:]
-            args["_serverID"] = UUID().uuidString
-
-            let toolResult: String
-            if let tool = toolRegistry.tool(named: tc.toolName) {
-                let result = try await tool.execute(arguments: args, sshClient: sshClient)
-                toolResult = result.output
-            } else {
-                toolResult = "Error: tool '\(tc.toolName)' not found"
-            }
-
-            // 添加 command 消息（工具结果）
-            history.append(Message(role: .command, content: toolResult, toolCall: tc, toolOutput: toolResult))
-
-            // 发送工具结果回 AI
-            pendingToolCall = nil
-            currentText = ""
-
-            let toolStream = service.sendToolResultStreaming(
-                toolResult,
-                forToolCall: tc,
-                conversationHistory: history,
-                serverContext: "Integration test server"
-            )
-
-            for await delta in toolStream {
-                switch delta {
-                case .content(let text):
-                    currentText += text
-                case .toolCall(let nextTC):
-                    pendingToolCall = nextTC
-                case .done, .error, .reasoning, .contextCompressing, .usage:
-                    break
-                }
-            }
-        }
-
-        return (currentText, collectedToolCalls)
+        let finalText = messages.last(where: { $0.role == .assistant })?.content ?? ""
+        return (finalText, messages.filter { $0.role == .command }, messages)
     }
 
-    // MARK: - aiCallsExecuteCommand
+    // MARK: - 工具调用后仍记得用户的问题
 
-    /// 验证 AI 在被问及服务器操作系统时，能正确调用 execute_ssh_command 并返回结果。
-    @Test(.timeLimit(.minutes(2)))
-    func aiCallsExecuteCommand() async throws {
+    /// 口令只出现在用户的问题里。工具执行完后模型如果看不到原问题，就答不出来。
+    @Test("工具执行后，模型仍按用户的原问题回答", .timeLimit(.minutes(2)))
+    func answersTheOriginalQuestionAfterToolCall() async throws {
         let config = try #require(IntegrationTestConfig.load())
         defer { IntegrationTestConfig.cleanupAISettings() }
-
         let sshClient = try await config.connectSSH()
         defer { Task { await sshClient.disconnect() } }
 
-        let toolRegistry = ToolRegistry(tools: [
-            ExecuteSSHCommandTool(),
-            ReadFileTool(),
-        ])
-        let (service, _) = config.makeAIService(toolRegistry: toolRegistry)
-
-        let (finalText, toolCalls) = try await runAgenticLoop(
-            message: "What OS is this server running? Use execute_ssh_command to check.",
-            service: service,
-            toolRegistry: toolRegistry,
+        let hostname = try await sshClient.execute(command: "cat /etc/hostname")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = try await run(
+            "Use a tool to read /etc/hostname. Then reply with exactly one line: the hostname, a space, and the code word PINEAPPLE-7421.",
+            config: config,
             sshClient: sshClient
         )
 
-        // AI 应产生响应（文本或工具调用）
-        // 注意：某些模型（如 mimo-v2-flash）可能不总是触发 tool call，而是直接回复
-        let hasResponse = !finalText.isEmpty || !toolCalls.isEmpty
-        #expect(hasResponse, "AI should have produced either a tool call or a text response")
-
-        // 如果 AI 调用了工具，验证是相关工具
-        if !toolCalls.isEmpty {
-            let relevantCall = toolCalls.contains { tc in
-                tc.toolName == "execute_ssh_command" || tc.toolName == "read_file"
-            }
-            #expect(relevantCall, "AI should have called execute_ssh_command or read_file")
-        }
+        #expect(!result.commands.isEmpty, "应至少调用一次工具")
+        #expect(result.finalText.contains(hostname), "回复里应有主机名：\(result.finalText)")
+        #expect(result.finalText.contains("PINEAPPLE-7421"), "回复里应有用户给的口令：\(result.finalText)")
     }
 
-    // MARK: - aiCallsReadFile
+    // MARK: - 多步任务
 
-    /// 验证 AI 在被要求读取文件时，能正确调用 read_file 工具。
-    @Test(.timeLimit(.minutes(2)))
-    func aiCallsReadFile() async throws {
+    /// 两步都要做完，并且第二步依赖第一步的结果。
+    @Test("能连续执行多步，并在最后按要求汇总", .timeLimit(.minutes(3)))
+    func completesDependentSteps() async throws {
         let config = try #require(IntegrationTestConfig.load())
         defer { IntegrationTestConfig.cleanupAISettings() }
-
         let sshClient = try await config.connectSSH()
         defer { Task { await sshClient.disconnect() } }
 
-        let toolRegistry = ToolRegistry(tools: [
-            ExecuteSSHCommandTool(),
-            ReadFileTool(),
-        ])
-        let (service, _) = config.makeAIService(toolRegistry: toolRegistry)
+        let dir = "/tmp/conchtalk-loop-\(UUID().uuidString.prefix(8))"
+        _ = try await sshClient.execute(command: "mkdir -p \(dir) && echo \(dir)/second.txt > \(dir)/first.txt && echo MANGO-3390 > \(dir)/second.txt")
+        defer { Task { _ = try? await sshClient.execute(command: "rm -rf \(dir)") } }
 
-        let (finalText, toolCalls) = try await runAgenticLoop(
-            message: "Read the file /etc/hostname using the read_file tool and tell me its contents.",
-            service: service,
-            toolRegistry: toolRegistry,
+        let result = try await run(
+            "The file \(dir)/first.txt contains the path of another file. Read that other file and tell me the code word stored in it.",
+            config: config,
             sshClient: sshClient
         )
 
-        // AI 应至少调用了一次工具
-        #expect(!toolCalls.isEmpty, "AI should have made at least one tool call")
-
-        // 应使用 read_file 或 execute_ssh_command（AI 可能用 cat 替代）
-        let usedReadTool = toolCalls.contains { tc in
-            tc.toolName == "read_file" || tc.toolName == "execute_ssh_command"
-        }
-        #expect(usedReadTool, "AI should have called read_file or execute_ssh_command")
-
-        // AI 最终应给出文件内容的回复
-        #expect(!finalText.isEmpty, "AI should have produced a final text response")
-    }
-
-    // MARK: - aiMultiTurnToolUse
-
-    /// 验证 AI 能在多轮工具调用中完成任务（如先查看目录再读取文件）。
-    @Test(.timeLimit(.minutes(3)))
-    func aiMultiTurnToolUse() async throws {
-        let config = try #require(IntegrationTestConfig.load())
-        defer { IntegrationTestConfig.cleanupAISettings() }
-
-        let sshClient = try await config.connectSSH()
-        defer { Task { await sshClient.disconnect() } }
-
-        let toolRegistry = ToolRegistry(tools: [
-            ExecuteSSHCommandTool(),
-            ReadFileTool(),
-        ])
-        let (service, _) = config.makeAIService(toolRegistry: toolRegistry)
-
-        let (finalText, toolCalls) = try await runAgenticLoop(
-            message: """
-            Please do the following two things using separate tool calls:
-            1. First, use read_file to read /etc/hostname.
-            2. Then, use execute_ssh_command to run 'uptime'.
-            Do them one at a time.
-            """,
-            service: service,
-            toolRegistry: toolRegistry,
-            sshClient: sshClient,
-            maxRounds: 5
-        )
-
-        // AI 应产生响应。理想情况下进行 2+ 轮 tool call，
-        // 但某些模型可能合并调用或直接回复
-        let hasResponse = !finalText.isEmpty || !toolCalls.isEmpty
-        #expect(hasResponse, "AI should have produced either tool calls or a text response")
-
-        // 如果有 tool call，至少应有 1 个（理想是 2+）
-        if !toolCalls.isEmpty {
-            #expect(toolCalls.count >= 1, "AI should have made at least 1 tool call, got \(toolCalls.count)")
-        }
+        #expect(result.commands.count >= 2 || result.finalText.contains("MANGO-3390"))
+        #expect(result.finalText.contains("MANGO-3390"), "应读到第二个文件里的内容：\(result.finalText)")
     }
 
     // MARK: - aiRespectsToolSafety

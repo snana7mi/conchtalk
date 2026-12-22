@@ -21,6 +21,31 @@ enum ChatViewModelTestSupport {
         return SwiftDataStore(modelContainer: container)
     }
 
+    static func makeCoordinator(
+        store: SwiftDataStore,
+        sshManager: SSHSessionManager,
+        aiService: any AIServiceProtocol = MockAIService(),
+        memoryService: MockMemoryService = MockMemoryService()
+    ) -> TaskExecutionCoordinator {
+        TaskExecutionCoordinator(
+            taskQueue: PerServerTaskQueue(),
+            stateStore: TaskStreamingStateStore(),
+            lifecycleManager: TaskLifecycleManager(),
+            messageRepository: ChatMessageRepository(store: store),
+            contextFactory: TaskExecutionContextFactory(
+                sshManager: sshManager,
+                toolRegistry: MockToolRegistry(),
+                memoryContextProvider: memoryService,
+                memoryService: nil,
+                store: store
+            ),
+            aiService: aiService,
+            keepAlive: BackgroundKeepAlive(),
+            notificationService: NotificationService(),
+            subagentRegistry: SubagentRegistry(preloaded: [])
+        )
+    }
+
     static func makeViewModel(
         server: Server,
         store: SwiftDataStore,
@@ -34,25 +59,11 @@ enum ChatViewModelTestSupport {
         let keychainService = MockKeychainService()
         let memoryService = MockMemoryService()
 
-        let notificationService = NotificationService()
-        let contextFactory = TaskExecutionContextFactory(
+        let coordinator = makeCoordinator(
+            store: store,
             sshManager: sshManager,
-            toolRegistry: toolRegistry,
-            memoryContextProvider: memoryService,
-            memoryService: nil,
-            store: store
-        )
-        let messageRepository = ChatMessageRepository(store: store)
-        let coordinator = TaskExecutionCoordinator(
-            taskQueue: PerServerTaskQueue(),
-            stateStore: TaskStreamingStateStore(),
-            lifecycleManager: TaskLifecycleManager(),
-            messageRepository: messageRepository,
-            contextFactory: contextFactory,
             aiService: aiService,
-            keepAlive: BackgroundKeepAlive(),
-            notificationService: notificationService,
-            subagentRegistry: SubagentRegistry(preloaded: [])
+            memoryService: memoryService
         )
         let entryStore = MockMemoryEntryStore()
         let retainService = RetainService(
