@@ -49,6 +49,27 @@ struct AIRequestExecutorTests {
         return (deltas, failure, api.requests)
     }
 
+    // MARK: - 历史里的调用 ID
+
+    @Test("只有 Chat Completions 原样发回以前轮次的调用 ID", arguments: APIFormat.allCases)
+    func callIDsFromEarlierTurns(format: APIFormat) async throws {
+        // 直接连 Mistral 时，别的写法会让整个请求被拒绝
+        var step = TestFixtures.makeToolCall(id: "a1B2c3D4e", toolName: "read_file", arguments: ["path": "/a"])
+        step.responseID = "1"
+        let history = [
+            Message(role: .user, content: "go"),
+            Message(role: .command, content: "", toolCall: step, toolOutput: "ok"),
+            Message(role: .assistant, content: "Done."),
+            Message(role: .user, content: "next"),
+        ]
+        let config = AIRequestConfig(format: format, endpoint: "https://api.mistral.ai/v1", apiKey: "test", modelName: "m", strategy: OpenAIFormatStrategy())
+        let request = AIRequest(config: config, options: MessageBuilderOptions(config: config)) { MessageBuilder.build(from: history, options: $0) }
+        let sent = try #require(await run([Self.hello], request: request).requests.first?["messages"] as? [[String: Any]])
+        let callID = try #require((sent[1]["tool_calls"] as? [[String: Any]])?.first?["id"] as? String)
+        #expect(sent[2]["tool_call_id"] as? String == callID)
+        #expect((callID == "a1B2c3D4e") == (format == .openAI))
+    }
+
     // MARK: - 重试
 
     @Test("服务商暂时处理不了时重试", arguments: [408, 429, 500, 502, 503, 529])

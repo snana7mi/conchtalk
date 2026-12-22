@@ -8,5 +8,6 @@ nonisolated extension MessageBuilderOptions {
         // DeepSeek 开启思考时，历史里每条带工具调用的消息都要有 reasoning_content，空的也行；其他服务商有的会因为它报错
         includeReasoningOnToolCallMessages = (config.endpoint + " " + config.modelName).lowercased().contains("deepseek")
         replaySource = config.replaySource
+        keepsProviderCallIDs = config.format == .openAI
     }
 }

@@ -15,6 +15,14 @@ nonisolated struct MessageBuilderOptions: Sendable {
     var lastTurnIsOpen: Bool = true
     /// 只有来自这个协议和端点的原始输出才会附上（私有键 `MessageBuilder.providerItemsKey`）。
     var replaySource: ProviderReplay.Source? = nil
+    /// 已经结束的轮次也原样发回服务商给的调用 ID。
+    /// 有的服务商只认自己的写法：Mistral 必须正好 9 位字母数字，第三方托管的 Kimi K2 必须是 `functions.名字:序号`。
+    var keepsProviderCallIDs = false
+
+    /// 已经结束的轮次里，这个 ID 能不能原样发回。OpenAI 最多收 40 个字符。
+    fileprivate func keeps(_ callID: String) -> Bool {
+        keepsProviderCallIDs && (1...40).contains(callID.count)
+    }
 }
 
 /// MessageBuilder：
@@ -35,7 +43,7 @@ nonisolated enum MessageBuilder {
     /// 转换消息历史为 OpenAI 协议格式。
     static func build(from history: [Message], options: MessageBuilderOptions = MessageBuilderOptions()) -> [[String: Any]] {
         let messages = history.filter(isVisibleToModel)
-        // 思考块、签名和服务商给的调用 ID 只在当前这一轮里有用
+        // 思考块和签名只在当前这一轮里有用，服务商给的调用 ID 见 `keepsProviderCallIDs`
         let openTurnStart = options.lastTurnIsOpen
             ? (messages.lastIndex { $0.role == .user }.map { $0 + 1 } ?? 0)
             : messages.count
@@ -158,9 +166,10 @@ private nonisolated struct ModelReply {
             return [assistant]
         }
 
-        // 已经结束的轮次换成自己生成的 ID：各家对格式和重复的要求不同，换了服务商也能用
+        // 已经结束的轮次默认换成自己生成的 ID：各家对格式和重复的要求不同，换了服务商也能用
         let ids = calls.map { message, call in
-            isOpenTurn ? call.id : "call_" + message.id.uuidString.replacingOccurrences(of: "-", with: "").prefix(24)
+            isOpenTurn || options.keeps(call.id)
+                ? call.id : "call_" + message.id.uuidString.replacingOccurrences(of: "-", with: "").prefix(24)
         }
         assistant["tool_calls"] = zip(calls, ids).map { entry, id in
             [

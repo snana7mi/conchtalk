@@ -75,6 +75,23 @@ struct MessageBuilderReplyTests {
         }
     }
 
+    @Test("可以让已经结束的轮次原样发回服务商给的 ID，调用和结果用同一个", arguments: [
+        ("a1B2c3D4e", true),                                      // Mistral：正好 9 位
+        ("functions.read_file:0", true),                          // Kimi K2
+        ("call_00_0123456789abcdefghijklmnopqrstuv", true),       // 40 个字符
+        ("chatcmpl-tool-0123456789abcdef0123456789abcdef", false), // 超过 OpenAI 的上限
+        ("", false),
+    ])
+    func providerCallIDs(id: String, isKept: Bool) throws {
+        let built = MessageBuilder.build(
+            from: [Message(role: .user, content: "go"), call(id, reply: "1"), Message(role: .user, content: "next")],
+            options: MessageBuilderOptions(keepsProviderCallIDs: true)
+        )
+        let sent = try #require((built[1]["tool_calls"] as? [[String: Any]])?.first?["id"] as? String)
+        #expect(built[2]["tool_call_id"] as? String == sent)
+        if isKept { #expect(sent == id) } else { #expect(sent.wholeMatch(of: /call_[0-9A-F]{24}/) != nil) }
+    }
+
     @Test("换了协议、端点或模型以后不再发回原始输出")
     func replaySourceMismatch() {
         let source = ProviderReplay.Source(format: "f", endpoint: "e", model: "m")
