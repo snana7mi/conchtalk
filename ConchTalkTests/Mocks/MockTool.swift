@@ -20,10 +20,28 @@ final class MockTool: ToolProtocol, @unchecked Sendable {
 
     // MARK: - 调用记录
 
-    private(set) var executeCalled = 0
-    private(set) var executeStreamingCalled = 0
-    private(set) var validateSafetyCalled = 0
-    private(set) var lastArguments: [String: Any]?
+    private struct Record {
+        var executeCalled = 0
+        var executeStreamingCalled = 0
+        var validateSafetyCalled = 0
+        var lastArguments: [String: Any]?
+    }
+
+    /// 只读调用会并行执行，记录要加锁。
+    private let lock = NSLock()
+    private var record = Record()
+
+    var executeCalled: Int { lock.withLock { record.executeCalled } }
+    var executeStreamingCalled: Int { lock.withLock { record.executeStreamingCalled } }
+    var validateSafetyCalled: Int { lock.withLock { record.validateSafetyCalled } }
+    var lastArguments: [String: Any]? { lock.withLock { record.lastArguments } }
+
+    private func note(_ counter: WritableKeyPath<Record, Int>, _ arguments: [String: Any]) {
+        lock.withLock {
+            record[keyPath: counter] += 1
+            record.lastArguments = arguments
+        }
+    }
 
     // MARK: - 初始化
 
@@ -44,14 +62,12 @@ final class MockTool: ToolProtocol, @unchecked Sendable {
     // MARK: - ToolProtocol
 
     func validateSafety(arguments: [String: Any]) -> SafetyLevel {
-        validateSafetyCalled += 1
-        lastArguments = arguments
+        note(\.validateSafetyCalled, arguments)
         return safetyLevel
     }
 
     func execute(arguments: [String: Any], sshClient: SSHClientProtocol) async throws -> ToolExecutionResult {
-        executeCalled += 1
-        lastArguments = arguments
+        note(\.executeCalled, arguments)
         if let error = executeError { throw error }
         return executeResult
     }
@@ -61,8 +77,7 @@ final class MockTool: ToolProtocol, @unchecked Sendable {
     }
 
     func executeStreaming(arguments: [String: Any], sshClient: SSHClientProtocol) async throws -> AsyncThrowingStream<String, Error>? {
-        executeStreamingCalled += 1
-        lastArguments = arguments
+        note(\.executeStreamingCalled, arguments)
         guard _supportsStreaming else { return nil }
         let output = streamingOutput
         let error = streamingError
@@ -83,10 +98,7 @@ final class MockTool: ToolProtocol, @unchecked Sendable {
     // MARK: - 辅助方法
 
     func reset() {
-        executeCalled = 0
-        executeStreamingCalled = 0
-        validateSafetyCalled = 0
-        lastArguments = nil
+        lock.withLock { record = Record() }
         executeError = nil
     }
 }
