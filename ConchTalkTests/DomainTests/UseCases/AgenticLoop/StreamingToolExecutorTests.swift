@@ -208,10 +208,9 @@ struct StreamingToolExecutorTests {
         #expect(result.output.hasSuffix("a"))
     }
 
-    @Test("非流式超大输出有界（实体层 8K 截断先行生效，执行器 cap 为第二道防线）")
+    @Test("非流式超大输出有界（结果实体先截断，执行器上限为第二道防线）")
     func nonStreamingLargeOutputCapped() async throws {
-        // 事实核查：ToolExecutionResult.init 自带 8000 字符硬截断（头 2000 + 尾 6000 + 省略标记），
-        // 任何工具返回值在构造时即被截断，非流式路径的 600KB 输入到不了执行器层的 256KB cap。
+        // ToolExecutionResult.init 会先截断，600KB 的输入到不了执行器层的 256KB cap。
         // 本用例锁定的不变量：非流式超大输出最终有界、带截断痕迹、尾部保留。
         let mockTool = MockTool()
         mockTool._supportsStreaming = false

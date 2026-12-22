@@ -207,8 +207,9 @@ struct ToolSafetyGateTests {
             onAgentEvents: { _ in }
         )
 
-        if case .executionError(let msg) = result {
+        if case .executionError(let msg, let outcome) = result {
             #expect(msg.contains("ERROR:"))
+            #expect(outcome.status == .failed)
         } else {
             Issue.record("Expected .executionError, got \(result)")
         }

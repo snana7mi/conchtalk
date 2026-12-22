@@ -41,25 +41,29 @@ nonisolated struct WebFetchTool: ToolProtocol, @unchecked Sendable {
     private static let maxResponseSize = 5 * 1024 * 1024 // 5MB
     private static let maxOutputChars = 100_000
 
-    var supportsStreaming: Bool { true }
-
     /// 纯读取操作（抓取网页内容），无破坏性副作用，自动执行。
     func validateSafety(arguments: [String: Any]) -> SafetyLevel {
         .safe
     }
 
-    func execute(arguments: [String: Any], sshClient: SSHClientProtocol) async throws -> ToolExecutionResult {
-        guard let stream = try await executeStreaming(arguments: arguments, sshClient: sshClient) else {
-            throw ToolError.invalidArguments("Failed to create stream")
-        }
-        var result = ""
-        for try await chunk in stream {
-            result = chunk
-        }
-        return ToolExecutionResult(output: result)
+    /// 抓取失败会换 User-Agent 再试一次，之后还要转换格式。
+    func executionTimeLimit(arguments: [String: Any]) -> TimeInterval {
+        2 * requestTimeout(arguments) + 60
     }
 
-    func executeStreaming(arguments: [String: Any], sshClient: SSHClientProtocol) async throws -> AsyncThrowingStream<String, Error>? {
+    private func requestTimeout(_ arguments: [String: Any]) -> TimeInterval {
+        min(max(ToolArguments.timeInterval(arguments["timeout"]) ?? 30, 1), 120)
+    }
+
+    func execute(arguments: [String: Any], sshClient: SSHClientProtocol) async throws -> ToolExecutionResult {
+        try await execute(arguments: arguments, sshClient: sshClient, onOutput: { _ in })
+    }
+
+    func execute(
+        arguments: [String: Any],
+        sshClient: SSHClientProtocol,
+        onOutput: @escaping @Sendable (String) async -> Void
+    ) async throws -> ToolExecutionResult {
         guard let url = arguments["url"] as? String else {
             throw ToolError.missingParameter("url")
         }
@@ -91,105 +95,75 @@ nonisolated struct WebFetchTool: ToolProtocol, @unchecked Sendable {
             throw ToolError.invalidArguments("format must be one of: text, markdown, html")
         }
 
-        let timeout = min(max((arguments["timeout"] as? Int) ?? 30, 1), 120)
+        let timeout = Int(requestTimeout(arguments))
+        let safeURL = shellEscape(url)
 
-        return AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    func progress(_ step: String) {
-                        continuation.yield("[progress] \(step)")
-                    }
+        // ── 1. 检测服务器上可用的转换工具 ──
+        await onOutput("Detecting conversion tools...")
+        let converter = try await detectConverter(sshClient: sshClient)
+        try Task.checkCancellation()
 
-                    let safeURL = shellEscape(url)
+        // ── 2. 抓取页面到临时文件 + 获取元信息 ──
+        await onOutput("Fetching \(url)...")
+        let (tmpFile, httpCode, contentType) = try await fetchToTempFile(
+            url: safeURL, timeout: timeout, sshClient: sshClient
+        )
+        try Task.checkCancellation()
 
-                    // ── 1. 检测服务器上可用的转换工具 ──
-                    progress("Detecting conversion tools...")
-                    let converter = try await detectConverter(sshClient: sshClient)
-                    try Task.checkCancellation()
-
-                    // ── 2. 抓取页面到临时文件 + 获取元信息 ──
-                    progress("Fetching \(url)...")
-                    let (tmpFile, httpCode, contentType) = try await fetchToTempFile(
-                        url: safeURL, timeout: timeout, sshClient: sshClient
-                    )
-                    try Task.checkCancellation()
-
-                    // ── 3. Cloudflare 403 重试（换 User-Agent） ──
-                    var finalCode = httpCode
-                    if httpCode == 403 {
-                        progress("Retrying with alternative User-Agent...")
-                        let retryResult = try await fetchToTempFile(
-                            url: safeURL, timeout: timeout,
-                            userAgent: "conchtalk", tmpFilePath: tmpFile,
-                            sshClient: sshClient
-                        )
-                        finalCode = retryResult.httpCode
-                    }
-                    try Task.checkCancellation()
-
-                    // ── 4. HTTP 错误处理 ──
-                    if finalCode >= 400 || finalCode == 0 {
-                        try await cleanupTempFile(tmpFile, sshClient: sshClient)
-                        let errorJSON = formatError(
-                            url: url, httpCode: finalCode,
-                            message: finalCode == 0
-                                ? "Request failed (server may lack internet access or curl is not installed)"
-                                : "Request failed with HTTP \(finalCode)"
-                        )
-                        continuation.yield(errorJSON)
-                        continuation.finish()
-                        return
-                    }
-
-                    // ── 5. 判断是否为 HTML 并按格式转换 ──
-                    let isHTML = contentType.contains("text/html")
-                        || contentType.contains("application/xhtml")
-
-                    progress("Processing content...")
-                    let content: String
-                    switch format {
-                    case "html":
-                        content = try await readTempFile(tmpFile, sshClient: sshClient)
-
-                    case "markdown" where isHTML:
-                        progress("Converting HTML to markdown...")
-                        content = try await convertFromTempFile(
-                            tmpFile, to: .markdown, using: converter, sshClient: sshClient
-                        )
-
-                    case "text" where isHTML:
-                        progress("Extracting text from HTML...")
-                        content = try await convertFromTempFile(
-                            tmpFile, to: .text, using: converter, sshClient: sshClient
-                        )
-
-                    default:
-                        // 非 HTML 内容（JSON / 纯文本等），直接返回
-                        content = try await readTempFile(tmpFile, sshClient: sshClient)
-                    }
-                    try Task.checkCancellation()
-
-                    // ── 6. 清理临时文件 ──
-                    try await cleanupTempFile(tmpFile, sshClient: sshClient)
-
-                    // ── 7. 截断过长输出 ──
-                    let truncated = content.count > Self.maxOutputChars
-                    let finalContent = truncated
-                        ? String(content.prefix(Self.maxOutputChars)) + "\n\n[Content truncated at \(Self.maxOutputChars) characters]"
-                        : content
-
-                    // ── 8. 组装结果 ──
-                    let header = "URL: \(url)\nContent-Type: \(contentType)\nFormat: \(format)\(truncated ? "\nTruncated: true" : "")\n---\n"
-                    continuation.yield(header + finalContent)
-                    continuation.finish()
-                } catch is CancellationError {
-                    continuation.finish(throwing: CancellationError())
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-            continuation.onTermination = { _ in task.cancel() }
+        // ── 3. Cloudflare 403 重试（换 User-Agent） ──
+        var finalCode = httpCode
+        if httpCode == 403 {
+            await onOutput("Retrying with alternative User-Agent...")
+            let retryResult = try await fetchToTempFile(
+                url: safeURL, timeout: timeout,
+                userAgent: "conchtalk", tmpFilePath: tmpFile,
+                sshClient: sshClient
+            )
+            finalCode = retryResult.httpCode
         }
+        try Task.checkCancellation()
+
+        // ── 4. HTTP 错误处理 ──
+        if finalCode >= 400 || finalCode == 0 {
+            try await cleanupTempFile(tmpFile, sshClient: sshClient)
+            return ToolExecutionResult(
+                output: formatError(
+                    url: url, httpCode: finalCode,
+                    message: finalCode == 0
+                        ? "Request failed (server may lack internet access or curl is not installed)"
+                        : "Request failed with HTTP \(finalCode)"
+                ),
+                isSuccess: false
+            )
+        }
+
+        // ── 5. 判断是否为 HTML 并按格式转换 ──
+        let isHTML = contentType.contains("text/html")
+            || contentType.contains("application/xhtml")
+
+        await onOutput("Processing content...")
+        let content: String
+        switch format {
+        case "markdown" where isHTML:
+            content = try await convertFromTempFile(tmpFile, to: .markdown, using: converter, sshClient: sshClient)
+        case "text" where isHTML:
+            content = try await convertFromTempFile(tmpFile, to: .text, using: converter, sshClient: sshClient)
+        default:
+            // 原样返回 HTML，以及 JSON / 纯文本等非 HTML 内容
+            content = try await readTempFile(tmpFile, sshClient: sshClient)
+        }
+        try Task.checkCancellation()
+
+        // ── 6. 清理临时文件 ──
+        try await cleanupTempFile(tmpFile, sshClient: sshClient)
+
+        // ── 7. 截断过长输出并组装结果 ──
+        let truncated = content.count > Self.maxOutputChars
+        let finalContent = truncated
+            ? String(content.prefix(Self.maxOutputChars)) + "\n\n[Content truncated at \(Self.maxOutputChars) characters]"
+            : content
+        let header = "URL: \(url)\nContent-Type: \(contentType)\nFormat: \(format)\(truncated ? "\nTruncated: true" : "")\n---\n"
+        return ToolExecutionResult(output: header + finalContent)
     }
 
     // MARK: - Fetch

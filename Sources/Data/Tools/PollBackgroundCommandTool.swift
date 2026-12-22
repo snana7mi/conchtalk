@@ -9,7 +9,7 @@ nonisolated struct PollBackgroundCommandTool: ToolProtocol, @unchecked Sendable 
     let description = """
         Poll a command started with execute_ssh_command background=true. \
         Pass the log_path (and pid when you have it) from that result. \
-        Returns whether the pid is still running and the tail of the log. \
+        Returns whether it is still running, its exit code once it has finished, and the tail of the log. \
         This does not start a new iOS background task. While the agent task is still in flight, \
         the existing Live Activity shows this step from the explanation.
         """

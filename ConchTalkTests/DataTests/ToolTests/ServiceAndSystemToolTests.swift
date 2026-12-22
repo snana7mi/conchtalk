@@ -167,9 +167,29 @@ struct UploadFileToolTests {
         #expect(sut.validateSafety(arguments: args) == .needsConfirmation)
     }
 
-    @Test("supportsStreaming 为 true")
-    func supportsStreaming() {
-        #expect(sut.supportsStreaming == true)
+    @Test("进度只用于实时显示，不混进最终结果")
+    func progressStaysOutOfTheResult() async throws {
+        let mockClient = MockSSHClient()
+        mockClient.sftpFileSizeResult = 5
+        let attachment = FileAttachment(fileName: "a.txt", fileSize: 5, mimeType: "text/plain", data: Data("hello".utf8))
+        let progress = LockedBox<[String]>([])
+
+        let result = try await sut.execute(
+            arguments: ["filename": "a.txt", "remote_path": "/tmp/a.txt", "_attachments": [attachment]],
+            sshClient: mockClient
+        ) { text in progress.set(progress.value + [text]) }
+
+        #expect(progress.value.last?.contains("100%") == true)
+        #expect(result.output.hasPrefix("Uploaded 'a.txt' to /tmp/a.txt successfully (5 bytes"))
+    }
+
+    @Test("上传时限随文件大小增加")
+    func timeLimitGrowsWithFileSize() {
+        let small = FileAttachment(fileName: "s", fileSize: 1, mimeType: "", data: Data(count: 1))
+        let large = FileAttachment(fileName: "l", fileSize: 0, mimeType: "", data: Data(count: 32 * 1024 * 1000))
+        let attachments = [small, large]
+        #expect(sut.executionTimeLimit(arguments: ["filename": "s", "_attachments": attachments]) == 120)
+        #expect(sut.executionTimeLimit(arguments: ["filename": "l", "_attachments": attachments]) == 1000)
     }
 
     @Test("无附件时返回 isSuccess=false 的错误提示")

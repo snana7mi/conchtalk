@@ -28,55 +28,34 @@ struct ToolExecutionResultTests {
 
     @Test("短输出不截断")
     func shortOutputNotTruncated() {
-        let output = String(repeating: "x", count: 8_000)
-        let result = ToolExecutionResult(output: output)
-        #expect(result.output == output)
-        #expect(result.output.count == 8_000)
+        let output = String(repeating: "x", count: ToolExecutionResult.maxOutputLength)
+        #expect(ToolExecutionResult(output: output).output == output)
     }
 
-    @Test("超限输出使用 head+tail 截断")
+    @Test("超限输出保留开头和结尾，并注明省略了多少")
     func longOutputTruncatedWithHeadAndTail() {
-        // 构造 10_000 字符的输出：前 3000 个 "H"，中间 4000 个 "M"，后 3000 个 "T"
-        let head = String(repeating: "H", count: 3_000)
-        let middle = String(repeating: "M", count: 4_000)
-        let tail = String(repeating: "T", count: 3_000)
-        let output = head + middle + tail
-        #expect(output.count == 10_000)
+        let head = String(repeating: "H", count: ToolExecutionResult.headLength)
+        let tail = String(repeating: "T", count: ToolExecutionResult.tailLength)
+        let result = ToolExecutionResult(output: head + String(repeating: "M", count: 1_234) + tail)
 
-        let result = ToolExecutionResult(output: output)
-
-        // 截断后应保留前 2000 字符（全是 H）
-        #expect(result.output.hasPrefix(String(repeating: "H", count: 2_000)))
-        // 截断后应保留后 6000 字符（1000 个 M + 3000 个 H 的尾部？不对，让我重新算）
-        // 后 6000 个字符 = output 的 [4000..<10000] = 4000 个 M 的后 1000 个 + 3000 个 T... 不对
-        // output = HHH...H(3000) + MMM...M(4000) + TTT...T(3000)
-        // suffix(6000) = output[4000..<10000] = M(1000) + T(3000)... 不对，4000+3000=7000
-        // suffix(6000) 从 index 4000 开始 = M*1000 不对
-        // 10000 - 6000 = 4000, 所以从 index 4000 开始
-        // index 0-2999: H, 3000-6999: M, 7000-9999: T
-        // index 4000-9999 = M*3000 + T*3000
-        #expect(result.output.hasSuffix(String(repeating: "T", count: 3_000)))
-
-        // 包含省略标记
-        #expect(result.output.contains("chars omitted"))
-        #expect(result.output.contains("10000 total"))
-    }
-
-    @Test("截断后总长度小于原始输出")
-    func truncatedOutputIsShorter() {
-        let output = String(repeating: "A", count: 20_000)
-        let result = ToolExecutionResult(output: output)
-
-        // head(2000) + separator + tail(6000) 应远小于 20000
-        #expect(result.output.count < 10_000)
-        #expect(result.output.count > 8_000) // 至少 head + tail = 8000
+        let total = head.count + 1_234 + tail.count
+        #expect(result.output == head + "\n\n... [1234 chars omitted, \(total) total] ...\n\n" + tail)
     }
 
     @Test("恰好超限一个字符也触发截断")
     func boundaryTruncation() {
-        let output = String(repeating: "B", count: 8_001)
-        let result = ToolExecutionResult(output: output)
-        #expect(result.output.contains("chars omitted"))
+        let result = ToolExecutionResult(output: String(repeating: "B", count: ToolExecutionResult.maxOutputLength + 1))
+        #expect(result.output.contains("[1 chars omitted"))
+    }
+
+    /// 执行器清理输出后会重建结果。那时再截断一次，省略的字数会变成标记自己的长度。
+    @Test("补上结束方式时不会重复截断")
+    func finishingDoesNotTruncateAgain() {
+        let truncated = ToolExecutionResult(output: String(repeating: "x", count: 100_000))
+        let finished = truncated.finished(output: truncated.output, outcome: ToolOutcome(status: .succeeded))
+        #expect(finished.output == truncated.output)
+        #expect(finished.output.contains("[84000 chars omitted, 100000 total]"))
+        #expect(finished.outcome?.status == .succeeded)
     }
 
     @Test("截断保留头部内容完整性")

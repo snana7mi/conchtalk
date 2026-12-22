@@ -125,7 +125,7 @@ struct CommandHardeningTests {
     }
 }
 
-private let wrapperNotAutoSafe = [
+private nonisolated let wrapperNotAutoSafe = [
     "env ls",
     "env FOO=1 ls -la",
     "env rm -rf /tmp/build",
@@ -145,7 +145,7 @@ private let wrapperNotAutoSafe = [
     "dash -c 'ls'",
 ]
 
-private let destructiveAllowlisted = [
+private nonisolated let destructiveAllowlisted = [
     "find . -delete",
     "find . -execdir rm {} +",
     "find . -ok echo {} \\;",
@@ -171,7 +171,7 @@ private let destructiveAllowlisted = [
     "git diff --output=out.patch",
 ]
 
-private let readOnlyAllowlisted = [
+private nonisolated let readOnlyAllowlisted = [
     "ls -la",
     "cat /etc/hosts",
     "ps aux",
@@ -203,7 +203,7 @@ private let readOnlyAllowlisted = [
     "cat /etc/hosts | grep localhost",
 ]
 
-private let forbiddenRm = [
+private nonisolated let forbiddenRm = [
     "rm -rf /",
     "rm -fr /",
     "rm -rf /.",
@@ -251,7 +251,7 @@ private let forbiddenRm = [
     "python -c \"import os; os.system('rm -rf /')\"",
 ]
 
-private let allowedRm = [
+private nonisolated let allowedRm = [
     "rm -rf /tmp/build",
     "rm   -rf   /tmp/build",
     "rm -rf /tmp/build/",

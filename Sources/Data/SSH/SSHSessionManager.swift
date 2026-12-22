@@ -242,6 +242,26 @@ final class SSHSessionManager {
         return clients[serverID]
     }
 
+    /// 取当前可用的连接。刚断开或正在自动重连时先等它恢复。
+    /// - Throws: 没有连接、重连失败或等待超时时抛出 `SSHError.notConnected`。
+    func liveClient(for serverID: UUID, waitingUpTo limit: Duration = .seconds(30)) async throws -> NIOSSHClient {
+        let start = ContinuousClock.now
+        while true {
+            if let client = clients[serverID], await client.isConnected { return client }
+            // 断线通知是异步的，重连可能还没登记，先等一小会儿再下结论
+            let waited = start.duration(to: .now)
+            guard waited < (isReconnecting[serverID] == true ? limit : .seconds(1)) else {
+                throw SSHError.notConnected
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    /// 是否有连接，或正在自动重连。
+    func hasClientOrIsReconnecting(for serverID: UUID) -> Bool {
+        clients[serverID] != nil || isReconnecting[serverID] == true
+    }
+
     /// 检查指定服务器是否有活跃的 SSH 连接。
     func isConnected(serverID: UUID) async -> Bool {
         guard let client = clients[serverID] else { return false }

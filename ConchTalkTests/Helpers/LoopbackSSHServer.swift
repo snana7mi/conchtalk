@@ -1,4 +1,4 @@
-/// 文件说明：LoopbackSSHServer，测试用的本机 SSH 服务端，可观察连接数并更换主机密钥。
+/// 文件说明：LoopbackSSHServer，测试用的本机 SSH 服务端，可执行命令、观察连接数并更换主机密钥。
 import Crypto
 import Foundation
 import NIOCore
@@ -8,7 +8,8 @@ import os
 @testable import ConchTalk
 
 /// LoopbackSSHServer：
-/// 只监听 127.0.0.1 的随机端口，接受任意密码，让测试不依赖外部服务器就能跑完整的 SSH 握手。
+/// 只监听 127.0.0.1 的随机端口，接受任意密码，收到的命令交给本机 /bin/sh 执行，
+/// 让测试不依赖外部服务器就能跑完整的 SSH 流程。
 nonisolated final class LoopbackSSHServer: Sendable {
     private struct State {
         var hostKey = Curve25519.Signing.PrivateKey()
@@ -45,7 +46,9 @@ nonisolated final class LoopbackSSHServer: Sendable {
                             userAuthDelegate: AcceptAnyPassword()
                         )),
                         allocator: channel.allocator,
-                        inboundChildChannelInitializer: nil
+                        inboundChildChannelInitializer: { child, _ in
+                            child.pipeline.addHandler(ShellExecHandler())
+                        }
                     ))
                 }
             }
@@ -91,5 +94,54 @@ nonisolated private struct AcceptAnyPassword: NIOSSHServerUserAuthenticationDele
         responsePromise: EventLoopPromise<NIOSSHUserAuthenticationOutcome>
     ) {
         responsePromise.succeed(.success)
+    }
+}
+
+/// 执行客户端发来的命令。与 OpenSSH 一样：进程一退出就发退出码，
+/// 但要等所有占着输出的进程都结束才关闭通道。
+nonisolated private final class ShellExecHandler: ChannelInboundHandler, Sendable {
+    typealias InboundIn = SSHChannelData
+
+    func handlerAdded(context: ChannelHandlerContext) {
+        context.channel.setOption(ChannelOptions.allowRemoteHalfClosure, value: true).whenFailure { _ in }
+    }
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        guard let request = event as? SSHChannelRequestEvent.ExecRequest else {
+            return context.fireUserInboundEventTriggered(event)
+        }
+        let channel = context.channel
+        do {
+            try Self.run(request.command, on: channel)
+            channel.triggerUserOutboundEvent(ChannelSuccessEvent(), promise: nil)
+        } catch {
+            channel.triggerUserOutboundEvent(ChannelFailureEvent(), promise: nil)
+        }
+    }
+
+    private static func run(_ command: String, on channel: any Channel) throws {
+        let stdout = try makePipe()
+        let stderr = try makePipe()
+        let pid = try spawnShell(command, stdout: stdout.write, stderr: stderr.write)
+        close(stdout.write)
+        close(stderr.write)
+
+        let finished = DispatchGroup()
+        let queue = DispatchQueue(label: "loopback-exec", attributes: .concurrent)
+        queue.async(group: finished) { forward(stdout.read, as: .channel, to: channel) }
+        queue.async(group: finished) { forward(stderr.read, as: .stdErr, to: channel) }
+        queue.async(group: finished) {
+            let status = SSHChannelRequestEvent.ExitStatus(exitStatus: Int(waitForExit(of: pid)))
+            channel.triggerUserOutboundEvent(status, promise: nil)
+        }
+        finished.notify(queue: queue) { channel.close(promise: nil) }
+    }
+
+    private static func forward(_ descriptor: Int32, as type: SSHChannelData.DataType, to channel: any Channel) {
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        while case let data = handle.availableData, !data.isEmpty {
+            let chunk = SSHChannelData(type: type, data: .byteBuffer(ByteBuffer(bytes: data)))
+            channel.writeAndFlush(chunk, promise: nil)
+        }
     }
 }

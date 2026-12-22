@@ -14,6 +14,9 @@ import os
 actor NIOSSHClient: SSHClientProtocol {
     private var client: SSHClient?
     private var _isConnected = false
+
+    /// 连接刚断、断线回调还没送达时，以底层连接的状态为准。
+    private var isAlive: Bool { _isConnected && client?.isConnected != false }
     private var keepAliveTask: Task<Void, Never>?
     private let knownHostsStore: KnownHostsStore
     private let hostKeyPrompter: (any HostKeyPrompting)?
@@ -36,7 +39,7 @@ actor NIOSSHClient: SSHClientProtocol {
     }
 
     nonisolated var isConnected: Bool {
-        get async { await _isConnected }
+        get async { await isAlive }
     }
 
     nonisolated var serverCapabilities: ServerCapabilities {
@@ -303,6 +306,9 @@ actor NIOSSHClient: SSHClientProtocol {
         }
     }
 
+    /// 命令失败时，错误信息里最多附带多少字符的输出。
+    private static let failureReasonLimit = 500
+
     /// 超时宽限期（秒）：超时取消后执行子任务仍未退出则判定连接挂死。
     private static let hangGraceSeconds: TimeInterval = 5
 
@@ -351,7 +357,12 @@ actor NIOSSHClient: SSHClientProtocol {
             }
             // Non-zero exit code — command failed but connection is fine
             print("[SSH] Command failed (exit \(error.exitCode)): \(command)")
-            throw SSHError.commandFailed("Exit code: \(error.exitCode)")
+            // 带上错误输出的结尾，否则调用方只知道失败，不知道原因
+            let reason = (stderrStr.isEmpty ? stdoutStr : stderrStr)
+                .trimmingCharacters(in: .whitespacesAndNewlines).suffix(Self.failureReasonLimit)
+            throw SSHError.commandFailed(
+                reason.isEmpty ? "Exit code: \(error.exitCode)" : "Exit code: \(error.exitCode). \(reason)"
+            )
         }
 
         let stdoutStr = String(data: Data(buffer: stdout), encoding: .utf8) ?? ""
@@ -368,6 +379,124 @@ actor NIOSSHClient: SSHClientProtocol {
             return stdoutStr + "\n[stderr]\n" + stderrStr
         }
         return stdoutStr
+    }
+
+    // MARK: - Run (exit code + partial output)
+
+    /// 执行命令，返回输出、结束方式和耗时。见 `SSHClientProtocol.run`。
+    func run(
+        command: String,
+        timeout: TimeInterval,
+        onOutput: @escaping @Sendable (String) async -> Void
+    ) async throws -> RemoteCommandResult {
+        guard isAlive, let client else { throw SSHError.notConnected }
+
+        let pidFile = RemoteCommandSupervisor.pidFilePath(token: UUID().uuidString)
+        let start = ContinuousClock.now
+        let running: SSHClient.RunningCommand
+        do {
+            running = try await client.startCommand(
+                RemoteCommandSupervisor.wrap(command: command, pidFile: pidFile, timeout: timeout)
+            )
+        } catch CitadelError.channelCreationFailed {
+            // 服务器 15 秒没有回应打开通道的请求：连接已经不可用，关掉它，让自动重连接手。
+            await forceCloseAfterHang()
+            throw SSHError.notConnected
+        } catch where !client.isConnected {
+            throw SSHError.notConnected
+        }
+
+        let output = OSAllocatedUnfairLock(initialState: CommandOutputBuffer())
+        do {
+            var ending = try await withThrowingTaskGroup(of: RemoteCommandResult.Ending?.self) { group in
+                group.addTask {
+                    try await Self.readUntilClosed(running, into: output, onOutput: onOutput)
+                }
+                // 远端脚本会先到时结束命令，这里只防服务器一直没有回应。
+                group.addTask {
+                    try await Task.sleep(for: .seconds(timeout + Self.hangGraceSeconds))
+                    return .timedOut(stopped: false)
+                }
+                defer { group.cancelAll() }
+                return try await group.next() ?? nil
+            } ?? (client.isConnected ? .exited(nil) : .connectionLost)
+            running.close()
+
+            var text = output.withLock { $0.text }
+            if case .exited(let code?) = ending,
+               RemoteCommandSupervisor.isTimeoutResult(exitCode: code, stdout: "", stderr: text) {
+                ending = .timedOut(stopped: true)
+                text = RemoteCommandSupervisor.removingTimeoutMarker(from: text)
+            } else if ending == .timedOut(stopped: false) {
+                closeIfUnresponsive()
+            }
+            return RemoteCommandResult(output: text, ending: ending, duration: start.duration(to: .now).seconds)
+        } catch {
+            running.close()
+            guard error is CancellationError else { throw error }
+            // 用户停止了任务：关闭通道不会结束服务器上的进程，要另发一条命令。
+            Task.detached { _ = try? await client.executeCommand(RemoteCommandSupervisor.stop(pidFile: pidFile)) }
+            throw error
+        }
+    }
+
+    /// 读取输出直到通道关闭。服务器没有报告命令怎么结束时返回 nil。
+    nonisolated private static func readUntilClosed(
+        _ running: SSHClient.RunningCommand,
+        into output: OSAllocatedUnfairLock<CommandOutputBuffer>,
+        onOutput: @escaping @Sendable (String) async -> Void
+    ) async throws -> RemoteCommandResult.Ending? {
+        var ending: RemoteCommandResult.Ending?
+        var lastReport = ContinuousClock.now - .seconds(1)
+        var closing: Task<Void, Never>?
+        defer { closing?.cancel() }
+
+        do {
+            for try await event in running.events {
+                switch event {
+                case .stdout(let buffer), .stderr(let buffer):
+                    output.withLock { $0.append(buffer.readableBytesView) }
+                    guard lastReport.duration(to: .now) >= .milliseconds(150) else { continue }
+                    await onOutput(output.withLock { $0.recentText })
+                    lastReport = .now
+                case .exitStatus(let code):
+                    ending = .exited(code)
+                    closing = closeWhenQuiet(running, output: output)
+                case .exitSignal(let name):
+                    ending = .killed(signal: name)
+                    closing = closeWhenQuiet(running, output: output)
+                }
+            }
+        } catch CitadelError.channelFailure {
+            throw SSHError.commandFailed("The server refused to run the command.")
+        } catch {
+            // 通道异常关闭，与没有报告退出码是同一回事
+        }
+        try Task.checkCancellation()
+        return ending
+    }
+
+    /// 命令已经退出，但它留下的后台进程可能还占着输出通道，服务器会一直不关闭通道。
+    /// 连续 1 秒没有新输出就主动关闭；输出较多、网络较慢时会继续等。
+    nonisolated private static func closeWhenQuiet(
+        _ running: SSHClient.RunningCommand,
+        output: OSAllocatedUnfairLock<CommandOutputBuffer>
+    ) -> Task<Void, Never> {
+        Task {
+            var seen = -1
+            while true {
+                let count = output.withLock { $0.byteCount }
+                if count == seen { break }
+                seen = count
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+            running.close()
+        }
+    }
+
+    /// 到时后服务器仍没有回应：发一条空命令确认连接是否还通，不通就关掉重连。
+    private func closeIfUnresponsive() {
+        Task { [weak self] in _ = try? await self?.execute(command: "true", timeout: 5) }
     }
 
     // MARK: - Streaming Execute

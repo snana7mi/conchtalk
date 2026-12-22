@@ -11,26 +11,23 @@ actor LastActivityTracker {
 /// StreamingToolExecutor：
 /// 执行工具（流式/非流式），管理 idle 超时（30s）和总超时（3600s），
 /// 清理 ANSI 转义序列，增量解析 ACP 事件，节流 UI 回调（150ms）。
-enum StreamingToolExecutor {
+nonisolated enum StreamingToolExecutor {
 
     /// 流式执行的兜底安全超时（秒）。
-    nonisolated private static let streamingTimeout: TimeInterval = 3600
+    private static let streamingTimeout: TimeInterval = 3600
 
     /// 累积输出上限（字节）：超限丢弃头部、保留尾部（最新输出对模型与用户最有价值）。
-    nonisolated private static let maxAccumulatedBytes = 256 * 1024
+    private static let maxAccumulatedBytes = 256 * 1024
 
     /// 截断标记（英文，进入模型上下文，遵循「给 AI 的文案用英文」约定）。
-    nonisolated private static let truncationMarker =
+    private static let truncationMarker =
         "[Output truncated: earlier output dropped, kept most recent portion]\n"
 
     /// 对累积文本应用上限：超限时保留尾部约 cap/4 个字符（字符近似，避免逐字节切 UTF-8）。
-    nonisolated private static func capAccumulated(_ text: String) -> (text: String, didTruncate: Bool) {
+    private static func capAccumulated(_ text: String) -> (text: String, didTruncate: Bool) {
         guard text.utf8.count > maxAccumulatedBytes else { return (text, false) }
         return (String(text.suffix(maxAccumulatedBytes / 4)), true)
     }
-
-    /// 非流式工具执行的超时（秒），防止无限阻塞。
-    private static let nonStreamingToolTimeout: TimeInterval = 120
 
     /// 流式空闲超时：连续无数据（含心跳）超过此时间判定卡死。
     private static let streamingIdleTimeout: Duration = .seconds(30)
@@ -46,7 +43,7 @@ enum StreamingToolExecutor {
     ///   - sshClient: SSH 客户端，供工具执行远端命令。
     ///   - onOutput: 实时输出回调（累积文本）。
     ///   - onAgentEvents: ACP 编码代理流式事件批量回调。
-    /// - Returns: 工具执行结果。
+    /// - Returns: 工具执行结果，`outcome` 一定有值。
     /// - Throws: 工具执行失败或超时时抛出。
     static func execute(
         tool: ToolProtocol,
@@ -56,34 +53,44 @@ enum StreamingToolExecutor {
         onAgentEvents: @MainActor @escaping @Sendable ([AgentStreamEvent]) -> Void
     ) async throws -> ToolExecutionResult {
         try Task.checkCancellation()
+        let start = ContinuousClock.now
+        let result: ToolExecutionResult
         if tool.supportsStreaming,
            let stream = try await tool.executeStreaming(arguments: arguments, sshClient: sshClient) {
-            return try await consumeStreamingWithTimeout(stream, onOutput: onOutput, onAgentEvents: onAgentEvents)
+            result = try await consumeStreamingWithTimeout(stream, onOutput: onOutput, onAgentEvents: onAgentEvents)
         } else {
-            // 非流式工具带超时保护，防止无限阻塞
-            return try await withThrowingTaskGroup(of: ToolExecutionResult.self) { group in
-                group.addTask {
-                    let result = try await tool.execute(arguments: arguments, sshClient: sshClient)
-                    // 与流式路径共用同一 cap：所有工具（含 ExecuteSSHCommandTool）落库输出被单点保护
-                    let stripped = result.output.strippingANSIEscapes()
-                    let capped = Self.capAccumulated(stripped)
-                    let finalOutput = capped.didTruncate
-                        ? Self.truncationMarker + capped.text
-                        : capped.text
-                    let cleaned = ToolExecutionResult(output: finalOutput, isSuccess: result.isSuccess)
-                    await onOutput(cleaned.output)
-                    return cleaned
+            result = try await executeWithTimeLimit(tool: tool, arguments: arguments, sshClient: sshClient, onOutput: onOutput)
+        }
+        var outcome = result.outcome ?? ToolOutcome(status: result.isSuccess ? .succeeded : .failed)
+        if outcome.duration == nil { outcome.duration = start.duration(to: .now).seconds }
+        let output = result.output.strippingANSIEscapes()
+        await onOutput(output)
+        return result.finished(output: output, outcome: outcome)
+    }
+
+    /// 在工具自己声明的时限内执行，防止无限阻塞。
+    private static func executeWithTimeLimit(
+        tool: ToolProtocol,
+        arguments: [String: Any],
+        sshClient: SSHClientProtocol,
+        onOutput: @MainActor @escaping @Sendable (String) -> Void
+    ) async throws -> ToolExecutionResult {
+        let timeLimit = tool.executionTimeLimit(arguments: arguments)
+        return try await withThrowingTaskGroup(of: ToolExecutionResult.self) { group in
+            group.addTask {
+                try await tool.execute(arguments: arguments, sshClient: sshClient) { partial in
+                    await onOutput(partial.strippingANSIEscapes().resolvingCarriageReturns())
                 }
-                group.addTask {
-                    try await Task.sleep(for: .seconds(nonStreamingToolTimeout))
-                    throw SSHError.timeout
-                }
-                guard let result = try await group.next() else {
-                    throw SSHError.commandFailed("No result")
-                }
-                group.cancelAll()
-                return result
             }
+            group.addTask {
+                try await Task.sleep(for: .seconds(timeLimit))
+                throw SSHError.timeout
+            }
+            guard let result = try await group.next() else {
+                throw SSHError.commandFailed("No result")
+            }
+            group.cancelAll()
+            return result
         }
     }
 
@@ -134,11 +141,7 @@ enum StreamingToolExecutor {
                 if !pendingEvents.isEmpty {
                     await onAgentEvents(pendingEvents)
                 }
-                let finalOutput = didTruncate
-                    ? Self.truncationMarker + accumulated
-                    : accumulated
-                await onOutput(finalOutput)
-                return ToolExecutionResult(output: finalOutput)
+                return ToolExecutionResult(output: didTruncate ? Self.truncationMarker + accumulated : accumulated)
             }
 
             // 任务 2：空闲超时守卫（每 5s 检查一次最后活跃时间）

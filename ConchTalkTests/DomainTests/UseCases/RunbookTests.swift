@@ -27,8 +27,6 @@ struct RunbookTests {
 
     @Test("上下文断点之前的请求不会进入手册")
     func ignoresMessagesBeforeContextBreak() throws {
-        var cleared = TestFixtures.makeMessage(role: .system, content: "break", systemMessageType: .contextBreak)
-        _ = cleared
         let draft = try RunbookExtractor.extract(messages: [
             TestFixtures.makeMessage(role: .user, content: "旧请求"),
             TestFixtures.makeMessage(role: .assistant, content: "旧结果"),
@@ -172,12 +170,12 @@ struct RunbookTests {
         beta.host = "beta.example.com"
         let otherAlpha = TestFixtures.makeServer(name: "alpha")
 
-        let exact = try #require(try RunbookIntentResolver.resolve(
+        let exact = try RunbookIntentResolver.resolve(
             runbookID: runbook.id.uuidString,
             serverName: "alpha",
             runbooks: [runbook],
             servers: [alpha, beta]
-        ).get())
+        ).get()
         #expect(exact.server.id == alpha.id)
 
         let byHost = try RunbookIntentResolver.resolve(

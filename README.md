@@ -94,7 +94,7 @@ ConchTalk ships with a core tool registry for remote task execution. Depending o
 
 Core tools include:
 
-- `execute_ssh_command` (optional `timeout` 1–600s, default 30; `background: true` detaches with nohup and a log file)
+- `execute_ssh_command` (optional `timeout` 1–600s, default 30; `background: true` detaches the command and writes a log file)
 - `poll_background_command` (tail the log of a background command and report whether its pid is still running)
 - `read_file`
 - `write_file`

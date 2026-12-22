@@ -127,10 +127,10 @@ private final class ScriptedBatchExecutor: ServerBatchExecuting, @unchecked Send
     }
 
     func run(server: Server, prompt: String) async -> ServerBatchServerResult {
-        lock.lock()
-        recordedServers.append(server.id)
-        recordedPrompts.append(prompt)
-        lock.unlock()
+        lock.withLock {
+            recordedServers.append(server.id)
+            recordedPrompts.append(prompt)
+        }
         let failed = failures.contains(server.id)
         return ServerBatchServerResult(
             serverID: server.id,

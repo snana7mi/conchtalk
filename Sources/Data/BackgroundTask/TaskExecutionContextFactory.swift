@@ -38,9 +38,10 @@ struct TaskExecutionContextFactory {
         self.approvalPreviewBuilder = approvalPreviewBuilder
     }
 
-    /// 获取指定服务器的 SSH 客户端。
+    /// 任务执行用的 SSH 客户端。执行途中断线重连后会自动换用新连接。
     func getClient(for serverID: UUID) -> (any SSHClientProtocol)? {
-        sshManager.getClient(for: serverID)
+        guard sshManager.hasClientOrIsReconnecting(for: serverID) else { return nil }
+        return ReconnectingSSHClient(manager: sshManager, serverID: serverID)
     }
 
     // MARK: - Context Construction

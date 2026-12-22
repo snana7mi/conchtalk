@@ -454,7 +454,7 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
                         output: modelOutput, toolCall: toolCall, history: &history, serverContext: serverContext, serverCapabilities: capabilities
                     )
 
-                case .executionError(let errorOutput):
+                case .executionError(let errorOutput, _):
                     print("[Tool] \(toolCall.toolName) execution error: \(errorOutput)")
                     let errorMsg = Message(role: .command, content: toolCall.explanation, toolCall: toolCall, toolOutput: errorOutput, reasoningContent: roundReasoning)
                     newMessages.append(errorMsg)
@@ -620,7 +620,7 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
                 group.addTask { [self] in
                     guard let tool = self.toolRegistry.tool(named: call.toolName),
                           let arguments = try? self.preparedArguments(for: call) else {
-                        return (call.id, .executionError("ERROR: Invalid arguments"))
+                        return (call.id, .executionError("ERROR: Invalid arguments", ToolOutcome(status: .failed)))
                     }
                     let result = await ToolSafetyGate.evaluate(
                         toolCall: call,

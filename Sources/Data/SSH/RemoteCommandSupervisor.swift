@@ -37,6 +37,35 @@ nonisolated enum RemoteCommandSupervisor {
         return "exec sh -c \(shellEscape(script)) conchtalk \(shellEscape(command)) \(shellEscape(pidFile)) \(seconds)"
     }
 
+    /// 结束一条还在执行的命令，用户中途停止时用。命令已经结束、PID 文件已删除时什么也不做。
+    static func stop(pidFile: String) -> String {
+        "exec sh -c \(shellEscape(stopScript)) conchtalk \(shellEscape(pidFile))"
+    }
+
+    /// `$1` PID 文件。刚发出的命令可能还没写好 PID 文件，所以先等一秒。
+    private static let stopScript = """
+        [ -s "$1" ] || sleep 1
+        target=$(tr -cd '0-9' < "$1" 2>/dev/null)
+        [ -n "$target" ] || exit 0
+        if kill -0 "-$target" 2>/dev/null; then
+          targets=-$target
+        else
+          \(findProcessTree)
+        fi
+        kill -TERM $targets 2>/dev/null
+        sleep 1
+        kill -KILL $targets 2>/dev/null
+        exit 0
+        """
+
+    /// 按父子关系找出 `$target` 启动的全部进程，结果放进 `$targets`。
+    private static let findProcessTree = """
+        targets=$({ ps -axo pid=,ppid= 2>/dev/null || ps -o pid,ppid; } | awk -v root="$target" '
+          { parent[$1] = $2 }
+          END { for (p in parent) { q = p; n = 0; while (q != root && (q in parent) && n++ < 64) q = parent[q]; if (q == root) print p } }')
+        targets=${targets:-$target}
+        """
+
     /// `$1` 命令、`$2` PID 文件、`$3` 秒数。
     ///
     /// 计时进程必须把输出接到 /dev/null：SSH 要等所有持有输出通道的进程退出才算命令结束，
@@ -71,10 +100,7 @@ nonisolated enum RemoteCommandSupervisor {
           elif [ "$use_group" -eq 1 ]; then
             targets=-$target
           else
-            targets=$({ ps -axo pid=,ppid= 2>/dev/null || ps -o pid,ppid; } | awk -v root="$target" '
-              { parent[$1] = $2 }
-              END { for (p in parent) { q = p; n = 0; while (q != root && (q in parent) && n++ < 64) q = parent[q]; if (q == root) print p } }')
-            targets=${targets:-$target}
+            \(findProcessTree)
           fi
           kill -TERM $targets
           sleep 1
@@ -92,6 +118,12 @@ nonisolated enum RemoteCommandSupervisor {
         rm -f "$pid" "$flag"
         exit "$rc"
         """
+
+    /// 从输出里去掉超时标记，它只用来通知 App。
+    static func removingTimeoutMarker(from output: String) -> String {
+        output.replacingOccurrences(of: timeoutMarker + "\n", with: "")
+            .replacingOccurrences(of: timeoutMarker, with: "")
+    }
 
     /// 仅当退出码与标记同时出现时，才把结果当成监督超时。
     static func isTimeoutResult(exitCode: Int, stdout: String, stderr: String) -> Bool {
