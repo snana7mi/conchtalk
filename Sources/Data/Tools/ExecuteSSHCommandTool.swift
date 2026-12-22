@@ -7,15 +7,16 @@ import Foundation
 nonisolated struct ExecuteSSHCommandTool: ToolProtocol, @unchecked Sendable {
     let name = "execute_ssh_command"
     let description = """
-        Execute a shell command on the remote server. \
+        Execute a shell command on the remote server, with bash when it is installed and sh otherwise. \
+        The result gives the exit code, the duration, and stdout and stderr together, so do not add echo $?, 2>&1 or 2>/dev/null. A redirection always asks the user for approval. \
         For file operations, prefer specialized tools: \
         read_file for reading, write_file for writing, edit_file for editing, \
         grep/glob for searching. \
         Set is_destructive to true for write/modify/delete/restart operations, \
         false for read-only commands (ls, cat, ps, df, etc.). \
         Optional timeout is seconds, clamped to 1...600 (default 30). On timeout the remote process group is killed and the SSH connection stays up. \
-        Set background to true for a long-running command: it is detached from the session, output goes to a log file, and the call returns immediately. \
-        Then use poll_background_command to tail that log. While this agent task is still running, the existing Live Activity shows the current step.
+        Set background to true for a command that may take over a minute: it is detached from the session, output goes to a log file, and the call returns immediately. \
+        Then follow it with poll_background_command.
         """
 
     let parametersSchema: [String: Any] = [

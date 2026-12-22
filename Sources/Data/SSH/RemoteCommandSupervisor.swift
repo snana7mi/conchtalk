@@ -31,11 +31,22 @@ nonisolated enum RemoteCommandSupervisor {
     ///   - command: 原始命令。
     ///   - pidFile: PID 文件绝对路径。
     ///   - timeout: 期望超时；会先夹紧。
-    /// - Note: 固定交给 `sh` 执行。sshd 用的是登录 shell，可能是 zsh 或 fish，语法不通用。
+    /// - Note: 包装脚本固定交给 `sh` 执行：sshd 用的是登录 shell，可能是 zsh 或 fish，语法不通用。
+    ///   命令和脚本用环境变量传递，不放进进程参数，否则 `pgrep -f`、`ps | grep` 会找到包装进程自己。
     static func wrap(command: String, pidFile: String, timeout: TimeInterval) -> String {
         let seconds = max(1, Int(clamp(timeout).rounded(.up)))
-        return "exec sh -c \(shellEscape(script)) conchtalk \(shellEscape(command)) \(shellEscape(pidFile)) \(seconds)"
+        let variables = "\(commandVariable)=\(shellEscape(command)) \(scriptVariable)=\(shellEscape(script))"
+        return "exec env \(variables) sh -c 'eval \"$\(scriptVariable)\"' conchtalk \(shellEscape(pidFile)) \(seconds)"
     }
+
+    private static let commandVariable = "CONCHTALK_COMMAND"
+    private static let scriptVariable = "CONCHTALK_SCRIPT"
+
+    /// 换成实际执行用户命令的 shell。模型写的多半是 bash 语法，所以有 bash 就用 bash；
+    /// 不读 `.bashrc`，登录 shell 已经读过，再读一次又慢又可能混进多余的输出。
+    static let execUserShell = """
+        if command -v bash >/dev/null 2>&1; then exec bash --norc -c "$1"; else exec sh -c "$1"; fi
+        """
 
     /// 结束一条还在执行的命令，用户中途停止时用。命令已经结束、PID 文件已删除时什么也不做。
     static func stop(pidFile: String) -> String {
@@ -66,7 +77,7 @@ nonisolated enum RemoteCommandSupervisor {
         targets=${targets:-$target}
         """
 
-    /// `$1` 命令、`$2` PID 文件、`$3` 秒数。
+    /// `$1` PID 文件、`$2` 秒数，命令在环境变量里，执行前先从环境里删掉。
     ///
     /// 计时进程必须把输出接到 /dev/null：SSH 要等所有持有输出通道的进程退出才算命令结束，
     /// 否则每条命令都会等满超时。命令先结束时由 trap 顺带结束 `sleep`，不在服务器上留进程；
@@ -75,21 +86,23 @@ nonisolated enum RemoteCommandSupervisor {
     /// 没有可用的 `setsid` 时（macOS、BusyBox）不能杀 `-PGID`，那会误伤当前 SSH 会话，
     /// 改为按父子关系找出命令启动的全部进程。
     private static let script = """
-        pid=$2
-        flag=$2.timedout
+        pid=$1
+        flag=$1.timedout
         rm -f "$pid" "$flag"
+        start='printf %s "$$" > "$2"; \(execUserShell)'
+        run='eval "unset \(commandVariable) \(scriptVariable); $\(commandVariable)"'
         if command -v setsid >/dev/null 2>&1 && setsid --wait true >/dev/null 2>&1; then
           use_group=1
-          setsid --wait sh -c 'printf %s "$$" > "$1"; exec sh -c "$2"' sh "$pid" "$1" &
+          setsid --wait sh -c "$start" sh "$run" "$pid" &
         else
           use_group=0
-          sh -c 'printf %s "$$" > "$1"; exec sh -c "$2"' sh "$pid" "$1" &
+          sh -c "$start" sh "$run" "$pid" &
         fi
         leader=$!
         (
           timer=
           trap '[ -z "$timer" ] || kill "$timer" 2>/dev/null; exit 0' TERM
-          sleep "$3" &
+          sleep "$2" &
           timer=$!
           wait "$timer"
           trap '' TERM

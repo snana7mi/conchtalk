@@ -197,8 +197,6 @@ final class TaskLifecycleManager {
             finalState.pendingAgentConnection = false
             finalState.preferredAgentType = nil
             finalState.agentCwd = nil
-            finalState.agentDirectories = nil
-            finalState.agentHomePath = nil
             observer(finalState)
         }
 

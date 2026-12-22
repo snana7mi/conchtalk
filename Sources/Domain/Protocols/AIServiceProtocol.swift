@@ -1,13 +1,5 @@
-/// 文件说明：AIServiceProtocol，定义 AI 对话服务接口与响应模型。
+/// 文件说明：AIServiceProtocol，定义 AI 对话服务接口。
 import Foundation
-
-/// AIResponse：表示一次 AI 调用的标准化结果。
-enum AIResponse: Sendable {
-    /// 最终文本回复，可附带推理链内容。
-    case text(String, reasoning: String?)
-    /// 模型请求调用工具，可附带推理链内容。
-    case toolCall(ToolCall, reasoning: String?)
-}
 
 /// AIServiceProtocol：
 /// 约束 AI 服务层能力，覆盖流式增量输出与上下文占用估算。
@@ -55,6 +47,9 @@ nonisolated protocol AIServiceProtocol: Sendable {
     /// - Throws: 网络或解析异常。
     func sendSimpleMessage(_ prompt: String) async throws -> String
 
+    /// 同上，可以指定回复最多用多少 token。
+    func sendSimpleMessage(_ prompt: String, maxTokens: Int) async throws -> String
+
     /// 估算一次对话请求中系统提示词与工具 schema 的固定 token 开销。
     /// 上下文压缩用它计算真实可用历史预算。
     func estimateRequestOverheadTokens(
@@ -68,6 +63,10 @@ nonisolated protocol AIServiceProtocol: Sendable {
 // MARK: - 便捷重载（不含 serverID，默认 nil）
 
 extension AIServiceProtocol {
+    func sendSimpleMessage(_ prompt: String, maxTokens: Int) async throws -> String {
+        try await sendSimpleMessage(prompt)
+    }
+
     func estimateRequestOverheadTokens(
         serverContext: String,
         permissionLevel: PermissionLevel,

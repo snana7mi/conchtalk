@@ -54,15 +54,15 @@ struct StreamingDeltaTests {
         }
     }
 
-    // MARK: - contextCompressing
+    // MARK: - isOutput
 
-    @Test("contextCompressing case：上下文压缩标志，可通过模式匹配识别")
-    func contextCompressingCase() {
-        let delta = StreamingDelta.contextCompressing
-        guard case .contextCompressing = delta else {
-            #expect(Bool(false), "Expected .contextCompressing case")
-            return
-        }
+    @Test("只有模型产生的内容算输出，重试、用量和结束标志不算")
+    func outputCases() {
+        #expect(StreamingDelta.content("a").isOutput)
+        #expect(StreamingDelta.reasoning("a").isOutput)
+        #expect(StreamingDelta.toolCall(TestFixtures.makeToolCall()).isOutput)
+        #expect(!StreamingDelta.retrying.isOutput)
+        #expect(!StreamingDelta.done.isOutput)
     }
 
     // MARK: - error

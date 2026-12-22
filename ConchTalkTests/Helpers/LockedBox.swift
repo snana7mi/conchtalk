@@ -5,7 +5,7 @@ final class LockedBox<Value>: @unchecked Sendable {
     private let lock = NSLock()
     nonisolated(unsafe) private var storage: Value
 
-    init(_ value: Value) {
+    nonisolated init(_ value: Value) {
         self.storage = value
     }
 

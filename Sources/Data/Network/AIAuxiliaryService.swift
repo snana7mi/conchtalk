@@ -1,25 +1,17 @@
-/// 文件说明：AIAuxiliaryService，非流式 AI 请求（记忆生成）。
+/// 文件说明：AIAuxiliaryService，记忆提取的提示词与结果解析。
 import Foundation
 
 /// AIAuxiliaryService：
-/// 处理不需要流式响应的 AI 请求：记忆摘要提取。
-nonisolated struct AIAuxiliaryService: @unchecked Sendable {
-    let session: URLSession
+/// 生成记忆提取请求的消息，并解析模型返回的 JSON。请求由 `UserAIService` 发送。
+nonisolated enum AIAuxiliaryService {
 
-    // MARK: - Memory Summary Generation
-
-    /// 使用轻量级非流式请求，从最近消息中提取三层记忆总结。
-    func generateMemorySummary(
+    /// 从最近消息中提取三层记忆的请求内容。
+    static func memorySummaryMessages(
         recentMessages: [Message],
         existingConversationMemory: String?,
         existingServerMemory: String?,
-        existingGlobalMemory: String?,
-        config: AIRequestConfig
-    ) async throws -> MemorySummaryResult {
-        guard let url = URL(string: config.endpointURL) else {
-            throw AIServiceError.invalidResponse
-        }
-
+        existingGlobalMemory: String?
+    ) -> [[String: Any]] {
         // 只取最近 ~10 条 user/assistant/command 消息，截断 content
         let sample = recentMessages
             .filter { $0.role == .user || $0.role == .assistant || $0.role == .command }
@@ -80,29 +72,7 @@ nonisolated struct AIAuxiliaryService: @unchecked Sendable {
             openAIMessages.append(["role": "user", "content": "Extract memories from this conversation."])
         }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        config.strategy.setAuthHeaders(on: &request, apiKey: config.apiKey)
-        request.timeoutInterval = 30
-
-        request.httpBody = try config.strategy.buildNonStreamingRequestBody(
-            messages: openAIMessages,
-            model: config.modelName,
-            maxTokens: 300,
-            temperature: 0.3,
-            reasoningEffort: "none"
-        )
-
-        let (data, response) = try await session.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse,
-              (200...299).contains(httpResponse.statusCode) else {
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-            throw config.strategy.parseError(data: data, statusCode: statusCode)
-        }
-
-        let content = try config.strategy.parseNonStreamingContent(from: data)
-        return Self.parseMemorySummary(from: content)
+        return openAIMessages
     }
 
     // MARK: - Static Helpers

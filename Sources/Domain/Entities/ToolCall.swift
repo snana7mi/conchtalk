@@ -11,7 +11,7 @@ nonisolated struct ToolCall: Codable, Sendable {
     let argumentsJSON: Data     // Raw JSON arguments, each tool decodes its own
     let explanation: String     // Human-readable explanation from AI
 
-    /// 产生该调用的模型响应 ID（Anthropic `message.id`）。
+    /// 产生该调用的模型响应 ID。服务商没有给出时由 `AIResponseConsumer` 生成。
     /// 同一响应中的多个工具调用共享此 ID，回放历史时据此合并回同一条 assistant 消息。
     var responseID: String? = nil
 
@@ -23,8 +23,25 @@ nonisolated struct ToolCall: Codable, Sendable {
     /// 为 true 时不应执行，而是把截断原因作为工具结果反馈给模型。
     var truncatedByMaxTokens: Bool? = nil
 
+    /// 这次调用怎么结束的。处理完才有值，随消息一起保存。
+    var outcome: ToolOutcome? = nil
+
+    /// 模型这次回复的原始输出。只挂在同一回复的第一个调用上，不落库。
+    var replay: ProviderReplay? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case id, toolName, argumentsJSON, explanation, responseID, thinkingBlocks, truncatedByMaxTokens, outcome
+    }
+
     /// 是否因输出上限被截断。
     var isTruncated: Bool { truncatedByMaxTokens == true }
+
+    /// 填好结束方式的副本。
+    func finished(_ outcome: ToolOutcome) -> ToolCall {
+        var call = self
+        call.outcome = outcome
+        return call
+    }
 
     /// 将原始参数 JSON 解码为字典，供工具分发层使用。
     /// - Returns: 参数字典。
@@ -40,6 +57,35 @@ nonisolated struct ToolCall: Codable, Sendable {
     var hasValidArgumentsJSON: Bool {
         if argumentsJSON.isEmpty { return true }
         return (try? JSONSerialization.jsonObject(with: argumentsJSON)) as? [String: Any] != nil
+    }
+}
+
+nonisolated extension ToolCall {
+    /// 由模型给出的参数文本创建。文本可能不完整，也可能是空的（无参数工具）。
+    init(id: String, name: String, arguments: String) {
+        let data = Data((arguments.isEmpty ? "{}" : arguments).utf8)
+        let decoded = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        self.init(id: id, toolName: name, argumentsJSON: data, explanation: decoded?["explanation"] as? String ?? name)
+    }
+}
+
+/// ProviderReplay：
+/// OpenAI Responses 和 Gemini 要求把模型上一步的输出原样带回，其中有加密的思考和签名。
+/// 换一种协议、端点或模型就会失效，所以记下来源，只在来源相同时发回。
+nonisolated struct ProviderReplay: Sendable, Equatable {
+    /// 产生这段输出的协议、端点和模型。
+    struct Source: Sendable, Equatable {
+        let format: String
+        let endpoint: String
+        let model: String
+    }
+
+    let source: Source
+    /// 原始输出项组成的 JSON 数组。
+    let itemsJSON: Data
+
+    var items: [[String: Any]] {
+        (try? JSONSerialization.jsonObject(with: itemsJSON)) as? [[String: Any]] ?? []
     }
 }
 

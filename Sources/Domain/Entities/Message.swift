@@ -15,6 +15,11 @@ nonisolated struct Message: Identifiable, Sendable {
     var isLoading: Bool
     /// 消息产生时的来源（nil 表示旧消息，等同 .normal）。
     var source: MessageSource? = nil
+    /// 已经定下来的、发给模型的工具结果。只在内存里，nil 时由 `ToolResultText` 从 `toolOutput` 生成。
+    /// 一次运行里已经发过的内容不能再变，否则提示缓存失效，Claude 的思考块也会对不上。
+    var resultForModel: String? = nil
+    /// 它前面的内容在运行途中改写过，这条消息上的思考块已经对不上了。只在内存里。
+    var hasStaleThinking = false
 
     /// MessageRole：定义消息在会话中的角色语义。
     enum MessageRole: String, Codable, Sendable {

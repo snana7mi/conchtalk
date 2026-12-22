@@ -90,19 +90,15 @@ struct RemoteCommandRunTests {
     func backgroundCommandReportsItsExitCode() async throws {
         try await withClient { client in
             let started = try await ExecuteSSHCommandTool().execute(
-                arguments: ["command": "echo working; exit 7", "is_destructive": false, "background": true],
+                arguments: ["command": "echo working; sleep 0.5; exit 7", "is_destructive": false, "background": true],
                 sshClient: client
             ).output
             let log = String(try #require(started.firstMatch(of: /log_path: (\S+)/)).output.1)
-            let pid = String(try #require(started.firstMatch(of: /pid=(\d+)/)).output.1)
 
-            var poll = ""
-            while !poll.contains("exit_code=") {
-                poll = try await PollBackgroundCommandTool().execute(
-                    arguments: ["log_path": log, "pid": pid],
-                    sshClient: client
-                ).output
-            }
+            let poll = try await PollBackgroundCommandTool().execute(
+                arguments: ["log_path": log, "wait_seconds": 60],
+                sshClient: client
+            ).output
             #expect(poll.contains("status=exited\nexit_code=7\n"))
             #expect(poll.contains("working"))
 

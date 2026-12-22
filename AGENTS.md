@@ -234,8 +234,9 @@ SSHSessionManager.ensureConnected(to:)
   → detectAndSaveSystemProfile()                    [uname 探测 + 持久化]
 
 命令执行:
-NIOSSHClient.executeStreaming(command:)
-  → Citadel exec channel → 流式输出
+NIOSSHClient.run(command:timeout:onOutput:)
+  → RemoteCommandSupervisor.wrap()                  [远端超时、进程组、优先使用 bash]
+  → Citadel exec channel → 流式输出 → RemoteCommandResult（退出码、耗时、结束方式）
 ```
 
 ### 消息持久化
@@ -260,9 +261,10 @@ SettingsView
   → KeychainService.saveAPIKey()                  [API key 存 Keychain]
 
 普通 AI 请求:
-UserAIService.resolveRequestConfig()
+UserAIService.currentConfig()
   → 强制读取用户配置的 endpoint/API key/model
-  → StreamingExecutor                             [设备直连用户选择的 AI 服务商]
+  → APIFormatStrategy                             [按接口格式生成请求、解析响应]
+  → AIRequestExecutor                             [设备直连用户选择的 AI 服务商，按 RetryPolicy 重试]
 
 不存在 ConchTalk 托管 endpoint、登录 token、订阅权限或平台兜底路线。
 ```

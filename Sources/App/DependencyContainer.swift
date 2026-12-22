@@ -25,7 +25,6 @@ final class DependencyContainer {
     let recallService: RecallService
     let retainService: RetainService
     let reflectService: ReflectService
-    let contextBuilder: ContextBuilder
     let contextCompactor: ContextCompactor
     let audioPermissionManager: AudioPermissionManager
     let speechRecognitionService: SpeechRecognitionService
@@ -162,9 +161,7 @@ final class DependencyContainer {
         self.retainService = retainSvc
         let reflectSvc = ReflectService(aiService: aiSvc, entryStore: memorySvc, memoryWriter: memorySvc, memoryReader: memorySvc)
         self.reflectService = reflectSvc
-        let ctxBuilder = ContextBuilder(memoryContextProvider: memorySvc, tokenEstimator: tokenEst)
         let ctxCompactor = ContextCompactor(aiService: aiSvc, retainService: retainSvc, reflectService: reflectSvc, tokenEstimator: tokenEst)
-        self.contextBuilder = ctxBuilder
         self.contextCompactor = ctxCompactor
 
         let audioPermMgr = AudioPermissionManager()
@@ -201,7 +198,6 @@ final class DependencyContainer {
             messageRepository: messageRepository,
             contextFactory: contextFactory,
             aiService: aiSvc,
-            contextBuilder: ctxBuilder,
             contextCompactor: ctxCompactor,
             keepAlive: BackgroundKeepAlive(),
             notificationService: notifSvc,

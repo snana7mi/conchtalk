@@ -189,9 +189,7 @@ extension ChatViewModel {
             if state.pendingAgentConnection && !self.agentPicker.showAgentPicker && !self.agentPicker.showDirectoryBrowser {
                 self.agentPicker.requestAgentPicker(
                     preferredAgentType: state.preferredAgentType,
-                    cwd: state.agentCwd,
-                    directories: state.agentDirectories,
-                    homePath: state.agentHomePath
+                    cwd: state.agentCwd
                 )
             } else if !state.pendingAgentConnection && self.agentPicker.showAgentPicker {
                 // 超时等原因取消

@@ -52,41 +52,54 @@ struct ToolResultContextPolicyTests {
         for i in 0..<14 {
             history.append(toolMessage("RESULT-\(i)\n" + big))
         }
-        let contents = toolContents(MessageBuilder.build(from: history))
+        // 空间够用时一直是原样
+        #expect(toolContents(MessageBuilder.build(from: history)).allSatisfy { $0.hasPrefix("RESULT-") })
+
+        let shortened = ToolResultContextPolicy.clearingOldOutputs(in: history)
+        let contents = toolContents(MessageBuilder.build(from: shortened ?? []))
         #expect(contents.count == 14)
-        // 14 条：可清理 6 条 → 边界 4
-        for i in 0..<4 {
-            #expect(contents[i].hasPrefix("[Older execute_ssh_command output cleared"))
+        for i in 0..<6 {
+            #expect(contents[i].hasPrefix("[Older execute_ssh_command output shortened"))
             #expect(contents[i].contains("RESULT-\(i)"), "存根保留开头预览")
         }
-        for i in 4..<14 {
-            #expect(contents[i].hasPrefix("RESULT-\(i)"))
-            #expect(!contents[i].contains("cleared to save context"))
-        }
+        for i in 6..<14 { #expect(contents[i].hasPrefix("RESULT-\(i)")) }
+        // 已经缩短过的不会再缩短，也就没有更多空间可以腾
+        #expect(shortened.flatMap(ToolResultContextPolicy.clearingOldOutputs) == nil)
+        // 前面的内容改过，思考块不能再原样发回
+        #expect(shortened?.allSatisfy(\.hasStaleThinking) == true)
     }
 
-    @Test("清理边界稳定：新增一条结果时更早的消息内容不变（提示缓存友好）")
+    @Test("新一轮开始时：边界按批推进，更早的消息内容不变（提示缓存友好）")
     func clearingIsCacheStable() {
         let big = String(repeating: "y", count: 3_000)
         var history = [Message(role: .user, content: "go")]
         for _ in 0..<12 { history.append(toolMessage(big)) }
-        let before = toolContents(MessageBuilder.build(from: history))
+        let before = toolContents(MessageBuilder.build(from: ToolResultContextPolicy.settled(history)))
+        #expect(before.filter { $0.hasPrefix("[Older") }.count == 4)
         history.append(toolMessage(big))
-        let after = toolContents(MessageBuilder.build(from: history))
+        let after = toolContents(MessageBuilder.build(from: ToolResultContextPolicy.settled(history)))
         #expect(Array(after.prefix(before.count)) == before)
     }
 
     @Test("token 估算按模型可见内容计算，清理后估算下降")
-    func estimateUsesVisibleOutputs() {
+    func estimateUsesVisibleOutputs() throws {
         let big = String(repeating: "z", count: 20_000)
         var history = [Message(role: .user, content: "go")]
         for _ in 0..<16 { history.append(toolMessage(big)) }
-        let builder = ContextBuilder(memoryContextProvider: MockMemoryService())
-        let estimated = builder.estimateCompactionNeed(fixedTokens: 0, messages: history, maxContextTokens: 1_000_000).estimatedTokens
-        let raw = history.reduce(0) { $0 + TokenEstimator().estimateTokens(for: $1) }
-        #expect(estimated < raw)
+        let budget = ContextBudget(maxTokens: 100_000, fixedTokens: 5_000)
+        let raw = budget.used(by: history)
+        #expect(raw >= 5_000 + 16 * 20_000 / 4)
+        #expect(budget.remaining(after: history) == 100_000 - raw)
         // 8 条完整保留 + 8 条存根
-        #expect(estimated >= 8 * 20_000 / 4)
+        let shortened = budget.used(by: try #require(ToolResultContextPolicy.clearingOldOutputs(in: history)))
+        #expect(shortened < raw)
+        #expect(shortened >= 5_000 + 8 * 20_000 / 4)
+    }
+
+    @Test("预留空间随窗口缩小，小窗口不会每次都触发压缩")
+    func reserve() {
+        #expect(ContextBudget(maxTokens: 128_000).reserve == 20_000)
+        #expect(ContextBudget(maxTokens: 32_000).reserve == 8_000)
     }
 
     @Test("Claude 上下文窗口：1M 与 200K 分组（官方文档 2026-10）")

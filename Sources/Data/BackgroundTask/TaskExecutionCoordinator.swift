@@ -34,9 +34,6 @@ final class TaskExecutionCoordinator {
     /// AI 服务。
     private let aiService: AIServiceProtocol
 
-    /// 上下文组装器（可选）。
-    private let contextBuilder: ContextBuilder?
-
     /// 上下文压缩器（可选）。
     private let contextCompactor: ContextCompactor?
 
@@ -75,7 +72,6 @@ final class TaskExecutionCoordinator {
         messageRepository: ChatMessageRepository,
         contextFactory: TaskExecutionContextFactory,
         aiService: AIServiceProtocol,
-        contextBuilder: ContextBuilder? = nil,
         contextCompactor: ContextCompactor? = nil,
         keepAlive: BackgroundKeepAlive,
         notificationService: NotificationService,
@@ -88,7 +84,6 @@ final class TaskExecutionCoordinator {
         self.messageRepository = messageRepository
         self.contextFactory = contextFactory
         self.aiService = aiService
-        self.contextBuilder = contextBuilder
         self.contextCompactor = contextCompactor
         self.keepAlive = keepAlive
         self.notificationService = notificationService
@@ -231,7 +226,6 @@ final class TaskExecutionCoordinator {
     // MARK: - Public API: Approval
 
     /// 统一的审批结果回传（替代旧 approveToolCall/denyToolCall 的内部逻辑）。
-    /// - Parameter outcome: 四态审批结果（denied / approvedOnce / approvedForSession / approvedAlways）。
     func resolveToolCall(for serverID: UUID, outcome: CommandApproval) {
         reconcileExpiredApproval(for: serverID)
         resolveApprovalContinuation(for: serverID, result: outcome)
@@ -261,8 +255,6 @@ final class TaskExecutionCoordinator {
             $0.pendingAgentConnection = false
             $0.preferredAgentType = nil
             $0.agentCwd = nil
-            $0.agentDirectories = nil
-            $0.agentHomePath = nil
         }
     }
 
@@ -397,9 +389,6 @@ final class TaskExecutionCoordinator {
 
         // 解析权限
         let effectivePermissionLevel = contextFactory.resolvePermissionLevel(server: server)
-        let localizedTexts = ExecuteNaturalLanguageCommandUseCase.LocalizedTexts(
-            userRejectedCommand: "User rejected this command"
-        )
 
         // 构建任务级工具注册表
         let effectiveToolRegistry = contextFactory.makeTaskToolRegistry(serverID: serverID)
@@ -411,14 +400,12 @@ final class TaskExecutionCoordinator {
             toolRegistry: effectiveToolRegistry,
             serverID: serverID,
             permissionLevel: effectivePermissionLevel,
-            localizedTexts: localizedTexts,
             approvalPolicyStore: contextFactory.approvalPolicyStore,
             approvalPreviewBuilder: contextFactory.approvalPreviewBuilder
         )
 
         useCase.attachments = attachments
         useCase.serverName = server.name
-        useCase.contextBuilder = contextBuilder
         useCase.contextCompactor = contextCompactor
         useCase.maxContextTokens = AISettings.loadMaxContextTokens()
 
@@ -472,8 +459,7 @@ final class TaskExecutionCoordinator {
 
             // 持久化结果消息
             try? await messageRepository.appendMessages(resultMessages, toServer: serverID)
-            let assistantText = resultMessages.last(where: { $0.role == .assistant })?.content ?? ""
-            outcome = ServerPromptOutcome(succeeded: true, assistantText: assistantText, errorSummary: nil)
+            outcome = ServerPromptOutcome(succeeded: true, assistantText: Self.closingText(of: resultMessages) ?? "", errorSummary: nil)
 
             // 后处理
             if let bgTask = lifecycleManager.task(for: serverID) {
@@ -489,23 +475,12 @@ final class TaskExecutionCoordinator {
             print("[TEC] Task cancelled for server \(serverID)")
             outcome = .failure("Cancelled")
             guard lifecycleManager.hasActiveTask(for: serverID) else { return }
-
-            // 保存部分消息
-            if let state = stateStore.state(for: serverID) {
-                let partialContent = state.activeContentText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !partialContent.isEmpty {
-                    let partialMsg = Message(
-                        role: .assistant,
-                        content: partialContent,
-                        reasoningContent: state.activeReasoningText.isEmpty ? nil : state.activeReasoningText
-                    )
-                    try? await messageRepository.appendMessage(partialMsg, toServer: serverID)
-                }
-            }
+            await saveUnfinishedRun(useCase.recordedMessages, serverID: serverID)
         } catch {
             outcome = .failure(error.localizedDescription)
             guard lifecycleManager.hasActiveTask(for: serverID) else { return }
             print("[TEC] Task error for server \(serverID): \(error)")
+            await saveUnfinishedRun(useCase.recordedMessages, serverID: serverID)
             try? await messageRepository.appendSystemMessage(
                 String(localized: "Error: \(error.localizedDescription)",
                        bundle: LanguageSettings.currentBundle),
@@ -513,6 +488,22 @@ final class TaskExecutionCoordinator {
                 toServer: serverID
             )
         }
+    }
+
+    /// 中途停下时保存已经完成的步骤，以及屏幕上还没说完的话。
+    private func saveUnfinishedRun(_ recorded: [Message], serverID: UUID) async {
+        var messages = recorded
+        if let state = stateStore.state(for: serverID) {
+            let partialContent = state.activeContentText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !partialContent.isEmpty {
+                messages.append(Message(
+                    role: .assistant,
+                    content: partialContent,
+                    reasoningContent: state.activeReasoningText.isEmpty ? nil : state.activeReasoningText
+                ))
+            }
+        }
+        try? await messageRepository.appendMessages(messages, toServer: serverID)
     }
 
     // MARK: - Internal: Callback Binding
@@ -527,14 +518,12 @@ final class TaskExecutionCoordinator {
             return await self.handleToolCallConfirmation(serverID: serverID, request: request)
         }
 
-        useCase.onAgentConnectionSuggested = { [weak self] preferredAgent, cwd, directories, homePath in
+        useCase.onAgentConnectionSuggested = { [weak self] preferredAgent, cwd in
             guard let self else { return .cancelled }
             return await self.handleAgentConnectionRequest(
                 serverID: serverID,
                 preferredAgent: preferredAgent,
-                cwd: cwd,
-                directories: directories,
-                homePath: homePath
+                cwd: cwd
             )
         }
 
@@ -573,9 +562,16 @@ final class TaskExecutionCoordinator {
             self.stateStore.scheduleNotify(for: serverID)
         }
 
-        useCase.onToolOutputUpdate = { [weak self] output in
+        useCase.onToolStep = { [weak self] event in
             guard let self, self.lifecycleManager.hasActiveTask(for: serverID) else { return }
-            self.stateStore.updateState(for: serverID) { $0.liveToolOutput = output }
+            self.stateStore.updateState(for: serverID) {
+                switch event {
+                case .planned, .awaitingApproval: break
+                case .running: $0.liveToolOutput = ""
+                case .output(_, let text): $0.liveToolOutput = text
+                case .ended: $0.liveToolOutput = nil
+                }
+            }
             self.stateStore.scheduleNotify(for: serverID)
             self.continuedProcessing?.heartbeat(serverID: serverID)
         }
@@ -648,9 +644,7 @@ final class TaskExecutionCoordinator {
     private func handleAgentConnectionRequest(
         serverID: UUID,
         preferredAgent: String?,
-        cwd: String?,
-        directories: [String]?,
-        homePath: String?
+        cwd: String?
     ) async -> AgentConnectionResult {
         guard lifecycleManager.hasActiveTask(for: serverID) else { return .cancelled }
 
@@ -659,8 +653,6 @@ final class TaskExecutionCoordinator {
             $0.pendingAgentConnection = true
             $0.preferredAgentType = preferredAgent
             $0.agentCwd = cwd
-            $0.agentDirectories = directories
-            $0.agentHomePath = homePath
         }
         notifyStateChange(for: serverID)
 
@@ -672,8 +664,6 @@ final class TaskExecutionCoordinator {
             $0.pendingAgentConnection = false
             $0.preferredAgentType = nil
             $0.agentCwd = nil
-            $0.agentDirectories = nil
-            $0.agentHomePath = nil
         }
 
         return result
@@ -687,7 +677,7 @@ final class TaskExecutionCoordinator {
         guard approvalContinuations[serverID] != nil,
               let deadline = approvalDeadlines[serverID],
               Date() >= deadline else { return false }
-        resolveApprovalContinuation(for: serverID, result: .denied)
+        resolveApprovalContinuation(for: serverID, result: .expired)
         stateStore.updateState(for: serverID) {
             $0.pendingToolCall = nil
             $0.pendingConfirmationRequest = nil
@@ -705,7 +695,7 @@ final class TaskExecutionCoordinator {
         if approvalContinuations[serverID] != nil,
            let deadline = approvalDeadlines[serverID],
            Date() >= deadline {
-            resolveApprovalContinuation(for: serverID, result: .denied)
+            resolveApprovalContinuation(for: serverID, result: .expired)
             stateStore.updateState(for: serverID) {
                 $0.pendingToolCall = nil
                 $0.pendingConfirmationRequest = nil
@@ -722,8 +712,6 @@ final class TaskExecutionCoordinator {
                 $0.pendingAgentConnection = false
                 $0.preferredAgentType = nil
                 $0.agentCwd = nil
-                $0.agentDirectories = nil
-                $0.agentHomePath = nil
             }
             resolved = true
         }
@@ -791,18 +779,22 @@ final class TaskExecutionCoordinator {
 
     // MARK: - Post Processing
 
-    /// 任务结束后善后：profile 刷新、通知发送。
-    /// 回复通知预览：本轮以 ask_user 提问结束时显示问题，否则显示最后一条 AI 回复。
-    nonisolated static func replyNotificationPreview(for resultMessages: [Message]) -> String? {
-        if let last = resultMessages.last, last.role == .command,
-           let toolCall = last.toolCall, let question = UserQuestion.from(toolCall: toolCall) {
-            return String(question.question.prefix(100))
+    /// 一次运行最后说的话：AI 的回复、ask_user 的问题，或者没有得到答案时的说明。
+    /// 步骤之间说的话不算，它们不是结果。
+    nonisolated static func closingText(of resultMessages: [Message]) -> String? {
+        guard let last = resultMessages.last else { return nil }
+        if last.role == .command {
+            return last.toolCall.flatMap { UserQuestion.from(toolCall: $0) }?.question
         }
-        guard let lastAssistant = resultMessages.last(where: { $0.role == .assistant }),
-              !lastAssistant.content.isEmpty else { return nil }
-        return String(lastAssistant.content.prefix(100))
+        return last.content.isEmpty ? nil : last.content
     }
 
+    /// 回复通知的预览。
+    nonisolated static func replyNotificationPreview(for resultMessages: [Message]) -> String? {
+        closingText(of: resultMessages).map { String($0.prefix(100)) }
+    }
+
+    /// 任务结束后善后：profile 刷新、通知发送。
     private func postProcessTask(
         serverID: UUID,
         resultMessages: [Message],
@@ -848,7 +840,7 @@ final class TaskExecutionCoordinator {
     /// 默认审批超时时长（秒）。
     private static let defaultApprovalTimeoutSeconds: TimeInterval = 300
 
-    /// 挂起等待工具审批结果。超时自动拒绝。
+    /// 挂起等待工具审批结果。超时按没有人回应处理，不会执行。
     private func waitForApproval(
         serverID: UUID,
         timeoutSeconds: TimeInterval? = nil
@@ -863,7 +855,7 @@ final class TaskExecutionCoordinator {
             self.approvalTimeoutTasks[serverID] = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(timeout))
                 guard !Task.isCancelled else { return }
-                self?.resolveApprovalContinuation(for: serverID, result: .denied)
+                self?.resolveApprovalContinuation(for: serverID, result: .expired)
             }
         }
     }

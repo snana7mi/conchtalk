@@ -4,29 +4,24 @@ import Foundation
 /// ExecuteNaturalLanguageCommandUseCase：
 /// 将自然语言请求转为可执行步骤，按「AI 回复 -> 工具调用 -> 回填结果」循环推进，
 /// 直到得到最终答案或达到安全迭代上限。
+///
+/// 循环遵守几条规则：
+/// - 模型发起的每个调用都得到一条结果，没有执行的也要说明原因，模型才知道实际发生了什么。
+/// - 一次运行里已经发过的内容不再改动，只在末尾追加；空间不够时才统一缩短（见 `makeRoom`）。
+/// - 用户拒绝、命中禁止规则、原地打转、达到上限，都会让模型用文字收尾，而不是直接停下。
 nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendable {
     /// LocalizedTexts：
-    /// 用例内系统提示文案的可注入本地化文本集合，避免 Domain 层依赖具体语言设置实现。
+    /// 循环自己写进聊天的几句话。给模型看的文本一律用英文，不在这里。
     struct LocalizedTexts: Sendable {
-        let userRejectedCommand: String
-        let commandDeniedByPolicy: @Sendable (String) -> String
-
-        init(
-            userRejectedCommand: String,
-            commandDeniedByPolicy: @escaping @Sendable (String) -> String = { command in
-                String(
-                    localized: "Blocked: \(command) matches this server's deny list and was not run.",
-                    bundle: LanguageSettings.currentBundle
-                )
-            }
-        ) {
-            self.userRejectedCommand = userRejectedCommand
-            self.commandDeniedByPolicy = commandDeniedByPolicy
+        var userRejectedCommand = String(localized: "You declined this step, so it was not run.", bundle: LanguageSettings.currentBundle)
+        var approvalExpired = String(localized: "Nobody approved this step in time, so it was not run.", bundle: LanguageSettings.currentBundle)
+        var commandDeniedByPolicy: @Sendable (String) -> String = { command in
+            String(localized: "Blocked: \(command) matches this server's deny list and was not run.", bundle: LanguageSettings.currentBundle)
         }
-
-        static let english = LocalizedTexts(
-            userRejectedCommand: "User rejected this command"
-        )
+        var commandForbidden: @Sendable (String) -> String = { command in
+            String(localized: "Blocked: \(command) could destroy this server, so ConchTalk never runs it.", bundle: LanguageSettings.currentBundle)
+        }
+        var stoppedWithoutAnswer = String(localized: "Stopped before reaching a final answer. The steps above show what was done. Send “continue” to pick it up from here.", bundle: LanguageSettings.currentBundle)
     }
 
     private let aiService: AIServiceProtocol
@@ -39,7 +34,7 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
     let permissionLevel: PermissionLevel
     /// 注入的本地化文案。
     private let localizedTexts: LocalizedTexts
-    /// agentic loop 最大迭代轮数（默认 50；子 agent 注入更小值以更快收敛）。
+    /// 模型最多连续要求执行几次工具（默认 50；子 agent 注入更小值以更快收敛）。
     private let maxIterations: Int
 
     /// 授权策略协作者：确认前查询自动放行、提供最窄建议规则、持久化/会话信任。
@@ -48,11 +43,9 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
     /// 写操作预览协作者：确认前构建 Diff/影响预览。
     let approvalPreviewBuilder: ApprovalPreviewProviding
 
-    /// 上下文组装器（可选）：组装 system prompt + 记忆 + 历史消息，估算 token 并标记是否需要压缩。
-    var contextBuilder: ContextBuilder?
-    /// 上下文压缩器（可选）：Memory Flush + 摘要生成，在 token 接近上限时裁剪历史。
+    /// 上下文压缩器（可选）：缩短旧输出仍不够时，把较早的对话压成交接说明。
     var contextCompactor: ContextCompactor?
-    /// 上下文最大 token 数，与 contextBuilder/contextCompactor 配合使用。
+    /// 模型上下文窗口可用的 token 数。
     var maxContextTokens: Int = 100_000
 
     /// 工具调用需要用户确认时触发（通常用于危险操作二次确认）。
@@ -61,7 +54,7 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
     /// AI 通过 `suggest_agent_connection` 工具建议连接编码代理时触发。
     /// - Parameter preferredAgent: AI 建议的代理类型（可为 nil）。
     /// - Returns: 用户的选择结果。
-    var onAgentConnectionSuggested: (@Sendable (_ preferredAgent: String?, _ cwd: String?, _ directories: [String]?, _ homePath: String?) async -> AgentConnectionResult)?
+    var onAgentConnectionSuggested: (@Sendable (_ preferredAgent: String?, _ cwd: String?) async -> AgentConnectionResult)?
     /// subagent 编排器（注入后启用 `dispatch_subagent` 拦截分支）。
     /// - Note: 未注入时该工具会被回填一句 ERROR，让模型自行收敛而非崩溃。
     var subagentRunner: SubagentRunning?
@@ -72,14 +65,15 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
     var onReasoningUpdate: (@MainActor @Sendable (String) -> Void)?
     /// 流式正文文本回调（传递当前累积全文，而非增量）。
     var onContentUpdate: (@MainActor @Sendable (String) -> Void)?
-    /// 工具执行过程中实时输出回调（累积文本）。
-    /// - Note: 当工具支持流式执行时，每收到一块输出就会携带完整已累积文本回调，供 UI 实时展示。
-    var onToolOutputUpdate: (@MainActor @Sendable (String) -> Void)?
+    /// 工具调用排上队、开始、等待批准、有新输出、结束时回调。
+    var onToolStep: (@MainActor @Sendable (ToolStepEvent) -> Void)?
     /// ACP 编码代理流式事件批量回调（已在后台完成 JSON 解码）。
     /// 与 150ms 文本节流窗口对齐，每个窗口内解析出的事件一次性推送。
     var onAgentStreamEvents: (@MainActor @Sendable ([AgentStreamEvent]) -> Void)?
-    /// 上下文压缩状态变化回调。`true` = 压缩开始，`false` = 压缩结束（AI 回复已开始）。
+    /// 上下文压缩状态变化回调。`true` = 压缩开始，`false` = 压缩结束。
     var onContextCompressing: (@MainActor @Sendable (Bool) -> Void)?
+    /// 与 AI 服务的连接出了问题、正在重试时传 `true`，恢复后传 `false`。
+    var onRetrying: (@MainActor @Sendable (Bool) -> Void)?
 
     /// 服务器名称，用于 AI 身份标识。
     var serverName: String = "AI Assistant"
@@ -90,8 +84,9 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
     /// 本次执行过程中是否有 `.needsConfirmation` 级别的工具调用被批准并执行。
     /// 由 TaskExecutionCoordinator 读取，用于判断是否需要刷新系统环境探测结果。
     /// 安全性：写入发生在 execute() 内部，读取发生在 execute() 返回后，天然顺序访问。
-    var hadWriteOperations = false
-
+    private(set) var hadWriteOperations = false
+    /// 本次执行到目前为止产生的消息。中途出错或被取消时，调用方从这里取已经完成的部分。
+    private(set) var recordedMessages: [Message] = []
 
     /// 初始化用例并注入执行链路依赖。
     /// - Parameters:
@@ -104,7 +99,7 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         toolRegistry: ToolRegistryProtocol,
         serverID: UUID? = nil,
         permissionLevel: PermissionLevel = .standard,
-        localizedTexts: LocalizedTexts = .english,
+        localizedTexts: LocalizedTexts = LocalizedTexts(),
         maxIterations: Int = 50,
         approvalPolicyStore: ApprovalPolicyProviding = NoOpApprovalPolicy(),
         approvalPreviewBuilder: ApprovalPreviewProviding = ApprovalPreviewBuilder()
@@ -120,20 +115,85 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         self.approvalPreviewBuilder = approvalPreviewBuilder
     }
 
+    // MARK: - 主流程
+
+    /// Run：一次运行中的状态。
+    private struct Run {
+        /// 发给模型的完整内容。
+        var history: [Message]
+        var budget: ContextBudget
+        let serverContext: String
+        let capabilities: ServerCapabilities
+        var repeats = RepeatedCallDetector()
+        /// 交接说明写失败过，除非空间真的用完，否则不再尝试。
+        var summaryFailed = false
+        /// 最近一条工具结果，请求模型时一起交出。
+        var lastResult: (call: ToolCall, output: String)?
+    }
+
+    /// 处理完一个调用之后做什么。
+    private enum NextMove {
+        /// 继续处理同一回复里的下一个调用。
+        case nextCall
+        /// 同一回复里剩下的调用不再执行，把结果交给模型。
+        case askModel(skipping: String)
+        /// 不再执行任何工具，让模型用文字收尾。
+        case wrapUp(skipping: String)
+        /// 直接结束这次运行。
+        case end
+    }
+
     /// 执行自然语言指令主流程。
     /// - Parameters:
     ///   - userMessage: 用户最新输入。
     ///   - conversationHistory: 进入本轮前的历史消息。
     ///   - serverContext: 服务器上下文（主机、账号、系统等）。
     /// - Returns: 本轮新增消息（assistant/command/system），用于追加到会话。
-    /// - Throws: 当 AI 流式请求失败、流中返回错误事件或上游服务异常时抛出。
-    /// - Important: 内部最多执行 `maxIterations` 轮 agentic loop（默认 50，子 agent 可注入更小值），避免无限工具循环。
+    /// - Throws: 当 AI 流式请求失败、流中返回错误事件，或任务被取消时抛出。
     /// - Side Effects:
     ///   - 可能触发用户审批回调、流式文本回调和中间消息回调。
     ///   - 可能通过工具执行远端命令并产生外部系统副作用。
-    /// - Error Handling:
-    ///   - 工具不存在、参数解析失败、工具执行失败、审批拒绝、安全禁止等分支不会抛出，
-    ///     而是生成系统/命令消息回填给模型后继续循环。
+    /// - Error Handling: 工具不存在、参数错误、执行失败、用户拒绝、安全禁止都不会抛出，而是作为结果交给模型。
+    func execute(userMessage: String, conversationHistory: [Message], serverContext: String) async throws -> [Message] {
+        recordedMessages = []
+        hadWriteOperations = false
+
+        let capabilities = await sshClient.serverCapabilities
+        var run = Run(
+            history: ToolResultContextPolicy.settled(Self.filterAfterLastContextBreak(conversationHistory)),
+            budget: ContextBudget(
+                maxTokens: maxContextTokens,
+                fixedTokens: aiService.estimateRequestOverheadTokens(
+                    serverContext: serverContext,
+                    permissionLevel: permissionLevel,
+                    serverName: serverName,
+                    serverCapabilities: capabilities
+                )
+            ),
+            serverContext: serverContext,
+            capabilities: capabilities
+        )
+
+        var reply = try await requestReply(&run, newUserMessage: userMessage)
+        // 第一次请求由 sendMessageStreaming 附上用户这条消息；之后的请求只带 history，
+        // 不补上的话，模型执行完第一个工具就看不到用户问的是什么。
+        run.history.append(Message(role: .user, content: userMessage))
+
+        for _ in 0..<maxIterations {
+            guard !reply.toolCalls.isEmpty else { return await finish(with: reply, &run) }
+            switch try await perform(reply, &run) {
+            case .nextCall, .askModel: reply = try await requestReply(&run)
+            case .wrapUp: return try await wrapUp(&run)
+            case .end: return recordedMessages
+            }
+        }
+
+        guard !reply.toolCalls.isEmpty else { return await finish(with: reply, &run) }
+        await recordText(of: reply, &run)
+        await skip(reply.toolCalls[...], because: Self.limitReached, &run)
+        return try await wrapUp(&run)
+    }
+
     /// 过滤掉最后一个 contextBreak 之前的所有消息，仅保留断点之后的内容。
     /// 若不存在 contextBreak，则返回全部消息。
     static func filterAfterLastContextBreak(_ messages: [Message]) -> [Message] {
@@ -143,439 +203,238 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         return Array(messages.suffix(from: messages.index(after: lastBreakIndex)))
     }
 
-    func execute(userMessage: String, conversationHistory: [Message], serverContext: String) async throws -> [Message] {
-        var newMessages: [Message] = []
-        // 防御：同一实例被复用时不得消费上一次执行遗留的并行预执行结果
-        prefetchedResults.removeAll()
+    /// 按顺序处理模型一次回复里的全部调用。
+    private func perform(_ reply: AIReply, _ run: inout Run) async throws -> NextMove {
+        await onToolStep?(.planned(reply.toolCalls))
+        await recordText(of: reply, &run)
+        // 先说了话时，推理跟着那条消息；否则跟着第一个调用
+        var reasoning = reply.text.isEmpty ? reply.reasoning : nil
+        var prefetched: [Int: ToolGateResult] = [:]
+        var move = NextMove.nextCall
 
-        // 获取服务器能力，用于过滤 AI 可见的工具列表
-        let capabilities = await sshClient.serverCapabilities
-
-        // 上下文断点过滤：仅保留最后一个 contextBreak 之后的消息
-        let filteredHistory = Self.filterAfterLastContextBreak(conversationHistory)
-
-        // 记忆已由 TaskExecutionContextFactory 注入 serverContext。这里直接按 AIService
-        // 实际发送的 system prompt + tool schemas 估算，避免再次读取/重复计算同一份记忆。
-        var history = filteredHistory
-        if let builder = contextBuilder, let serverID {
-            let fixedTokens = aiService.estimateRequestOverheadTokens(
-                serverContext: serverContext,
-                permissionLevel: permissionLevel,
-                serverName: serverName,
-                serverCapabilities: capabilities
-            )
-            let (estimatedTokens, needsCompaction) = builder.estimateCompactionNeed(
-                fixedTokens: fixedTokens,
-                messages: filteredHistory,
-                maxContextTokens: maxContextTokens
-            )
-            if needsCompaction, let compactor = contextCompactor {
-                // 通知 UI 压缩开始
-                await onContextCompressing?(true)
-                if let compactionResult = await compactor.compactIfNeeded(
-                    serverID: serverID,
-                    messages: filteredHistory,
-                    maxContextTokens: maxContextTokens,
-                    currentTokens: estimatedTokens
-                ) {
-                    history = compactionResult.compactedMessages
-                }
-                // 通知 UI 压缩结束
-                await onContextCompressing?(false)
+        for (index, call) in reply.toolCalls.enumerated() {
+            if prefetched[index] == nil {
+                prefetched.merge(await runReadOnlyBatch(in: reply.toolCalls, from: index)) { _, new in new }
+            }
+            move = try await handle(call, reasoning: reasoning, prefetched: prefetched[index], &run)
+            reasoning = nil
+            switch move {
+            case .nextCall:
+                continue
+            case .askModel(let reason), .wrapUp(let reason):
+                await skip(reply.toolCalls[(index + 1)...], because: reason, &run)
+                return move
+            case .end:
+                return .end
             }
         }
-
-        // Send user message to AI via streaming
-        var response = try await sendWithStreaming { [history, capabilities] in
-            self.aiService.sendMessageStreaming(userMessage, conversationHistory: history, serverContext: serverContext, serverID: self.serverID, permissionLevel: self.permissionLevel, serverName: self.serverName, serverCapabilities: capabilities)
-        }
-
-        // 第一次请求由 sendMessageStreaming 附上用户这条消息；之后的请求只带 history，
-        // 不补上的话，模型执行完第一个工具就看不到用户问的是什么。
-        history.append(Message(role: .user, content: userMessage))
-
-        // Agentic loop
-        var iteration = 0
-        while iteration < maxIterations {
-            try Task.checkCancellation()
-            iteration += 1
-
-            switch response {
-            case .text(let text, let reasoning):
-                let assistantMsg = Message(role: .assistant, content: text, reasoningContent: reasoning)
-                newMessages.append(assistantMsg)
-                await onIntermediateMessage?(assistantMsg)
-                return newMessages // Done!
-
-            case .toolCall(let toolCall, let reasoning):
-                // Each round's reasoning is attached to its own message
-                let roundReasoning = reasoning
-
-                // MARK: 输出被 max_tokens 截断的工具调用
-                // 参数 JSON 不完整，不能执行也不应询问审批；把原因作为工具结果回填，让模型拆小后重试。
-                if toolCall.isTruncated {
-                    let truncatedOutput = Self.truncatedToolCallOutput
-                    let cmdMsg = Message(
-                        role: .command,
-                        content: toolCall.explanation,
-                        toolCall: toolCall,
-                        toolOutput: truncatedOutput,
-                        reasoningContent: roundReasoning
-                    )
-                    newMessages.append(cmdMsg)
-                    history.append(cmdMsg)
-                    await onIntermediateMessage?(cmdMsg)
-                    response = try await nextResponseAfterToolResult(
-                        output: truncatedOutput, toolCall: toolCall, history: &history, serverContext: serverContext, serverCapabilities: capabilities
-                    )
-                    continue
-                }
-
-                // MARK: suggest_agent_connection 拦截
-                if toolCall.toolName == "suggest_agent_connection" {
-                    let interceptResult = await SpecialToolHandler.handleSuggestAgentConnection(
-                        toolCall: toolCall,
-                        reasoning: roundReasoning,
-                        callback: { [onAgentConnectionSuggested] agent, cwd, dirs, home in
-                            await onAgentConnectionSuggested?(agent, cwd, dirs, home) ?? .cancelled
-                        }
-                    )
-                    for msg in interceptResult.constructedMessages {
-                        newMessages.append(msg)
-                        history.append(msg)
-                        await onIntermediateMessage?(msg)
-                    }
-                    switch interceptResult.interceptResult {
-                    case .continueLoop(let output):
-                        response = try await nextResponseAfterToolResult(
-                            output: output, toolCall: toolCall, history: &history, serverContext: serverContext, serverCapabilities: capabilities
-                        )
-                        continue
-                    case .exitLoop:
-                        return newMessages
-                    }
-                }
-
-                // MARK: dispatch_subagent 拦截
-                // 与 suggest_agent_connection 同属特殊工具拦截：派生子 agent 执行，落结论卡 + 回填汇总文本。
-                if toolCall.toolName == DispatchSubagentTool.toolName {
-                    // strict 模式下 safe 工具也需确认；特殊工具拦截发生在通用 ToolSafetyGate 前，
-                    // 因此这里显式应用同一权限映射，避免绕过全局确认策略。
-                    if permissionLevel.effectiveSafetyLevel(.safe) == .needsConfirmation {
-                        let request = ConfirmationRequest(toolCall: toolCall, preview: nil,
-                                                          suggestedRule: nil, canRemember: false)
-                        let approval = await onToolCallNeedsConfirmation?(request) ?? .denied
-                        guard approval != .denied else {
-                            let deniedOutput = "DENIED: User rejected this subagent dispatch. Acknowledge the denial briefly and ask how to proceed."
-                            let deniedMsg = Message(
-                                role: .system,
-                                content: localizedTexts.userRejectedCommand,
-                                toolCall: toolCall,
-                                reasoningContent: roundReasoning,
-                                systemMessageType: .commandDenied
-                            )
-                            newMessages.append(deniedMsg)
-                            history.append(deniedMsg)
-                            await onIntermediateMessage?(deniedMsg)
-
-                            let toolResult = Message(
-                                role: .command,
-                                content: toolCall.explanation,
-                                toolCall: toolCall,
-                                toolOutput: deniedOutput,
-                                reasoningContent: roundReasoning
-                            )
-                            history.append(toolResult)
-                            pendingToolCalls.removeAll()
-                            response = try await nextResponseAfterToolResult(
-                                output: deniedOutput, toolCall: toolCall, history: &history, serverContext: serverContext, serverCapabilities: capabilities
-                            )
-                            continue
-                        }
-                    }
-
-                    let dispatchOutput: String
-                    if let subagentRunner {
-                        let dispatch = await SubagentDispatchHandler.handle(
-                            toolCall: toolCall, reasoning: roundReasoning, runner: subagentRunner
-                        )
-                        // 每个子 agent 结论作为 UI 卡片落入会话；不加入当前模型 history，
-                        // 防止同一个 dispatch_subagent tool_call_id 被多次作为 tool result 发送。
-                        for msg in dispatch.messages {
-                            newMessages.append(msg)
-                            await onIntermediateMessage?(msg)
-                        }
-                        dispatchOutput = dispatch.output
-                    } else {
-                        // runner 未注入（如无可用角色 / 装配未启用）：回填 ERROR 让模型自行收敛，不挂起。
-                        dispatchOutput = "ERROR: subagent runner is not available in this context."
-                    }
-
-                    let toolResult = Message(
-                        role: .command,
-                        content: toolCall.explanation,
-                        toolCall: toolCall,
-                        toolOutput: dispatchOutput,
-                        reasoningContent: roundReasoning
-                    )
-                    history.append(toolResult)
-                    // 汇总文本作为唯一模型可见 tool result 回填给主模型，进入下一轮。
-                    response = try await nextResponseAfterToolResult(
-                        output: dispatchOutput, toolCall: toolCall, history: &history, serverContext: serverContext, serverCapabilities: capabilities
-                    )
-                    continue
-                }
-
-                // MARK: update_plan 拦截
-                // 纯展示工具，无远端副作用：不走审批（严格模式下也不弹窗），落计划卡片后继续。
-                if toolCall.toolName == UpdatePlanTool.toolName,
-                   toolRegistry.tool(named: toolCall.toolName) != nil {
-                    let output: String
-                    switch AgentPlanUpdate.parse((try? toolCall.decodedArguments()) ?? [:]) {
-                    case .success(let update): output = update.modelAcknowledgement
-                    case .failure(let error): output = "ERROR: \(error.message)"
-                    }
-                    let planMsg = Message(role: .command, content: toolCall.explanation, toolCall: toolCall, toolOutput: output, reasoningContent: roundReasoning)
-                    newMessages.append(planMsg)
-                    history.append(planMsg)
-                    await onIntermediateMessage?(planMsg)
-                    response = try await nextResponseAfterToolResult(
-                        output: output, toolCall: toolCall, history: &history, serverContext: serverContext, serverCapabilities: capabilities
-                    )
-                    continue
-                }
-
-                // MARK: ask_user 拦截
-                // 落问题卡片（可点选项）并结束本轮；用户的回答作为下一条用户消息进入下一轮。
-                if toolCall.toolName == AskUserTool.toolName,
-                   toolRegistry.tool(named: toolCall.toolName) != nil {
-                    guard let question = UserQuestion.parse((try? toolCall.decodedArguments()) ?? [:]) else {
-                        let output = "ERROR: 'question' must be a non-empty string."
-                        let errorMsg = Message(role: .command, content: toolCall.explanation, toolCall: toolCall, toolOutput: output, reasoningContent: roundReasoning)
-                        newMessages.append(errorMsg)
-                        history.append(errorMsg)
-                        await onIntermediateMessage?(errorMsg)
-                        response = try await nextResponseAfterToolResult(
-                            output: output, toolCall: toolCall, history: &history, serverContext: serverContext, serverCapabilities: capabilities
-                        )
-                        continue
-                    }
-                    let questionMsg = Message(role: .command, content: question.question, toolCall: toolCall, toolOutput: question.modelAcknowledgement, reasoningContent: roundReasoning)
-                    newMessages.append(questionMsg)
-                    await onIntermediateMessage?(questionMsg)
-                    // 同一响应中排在提问之后的调用不再执行（它们依赖用户的回答）。
-                    pendingToolCalls.removeAll()
-                    return newMessages
-                }
-
-                // 错误分支：工具未注册，回填错误给模型并继续下一轮。
-                guard let tool = toolRegistry.tool(named: toolCall.toolName) else {
-                    let errorMsg = Message(role: .system, content: "Unknown tool: \(toolCall.toolName)")
-                    newMessages.append(errorMsg)
-                    history.append(errorMsg)
-                    await onIntermediateMessage?(errorMsg)
-
-                    response = try await nextResponseAfterToolResult(
-                        output: "ERROR: Unknown tool '\(toolCall.toolName)'",
-                        toolCall: toolCall, history: &history, serverContext: serverContext, serverCapabilities: capabilities
-                    )
-                    continue
-                }
-
-                // 错误分支：工具参数无法解码，回填参数错误并继续下一轮。
-                var arguments: [String: Any]
-                do {
-                    arguments = try toolCall.decodedArguments()
-                    // 注入 serverID 供终端工具等使用（以 _ 前缀标识内部参数）
-                    if let serverID {
-                        arguments["_serverID"] = serverID.uuidString
-                    }
-                    if !attachments.isEmpty {
-                        arguments["_attachments"] = attachments
-                    }
-                } catch {
-                    let errorMsg = Message(role: .system, content: "Failed to decode arguments for \(toolCall.toolName)")
-                    newMessages.append(errorMsg)
-                    history.append(errorMsg)
-
-                    response = try await nextResponseAfterToolResult(
-                        output: "ERROR: Invalid arguments",
-                        toolCall: toolCall, history: &history, serverContext: serverContext, serverCapabilities: capabilities
-                    )
-                    continue
-                }
-
-                // MARK: 并行只读预执行
-                // 同一响应中从当前调用开始连续的只读调用并行执行，结果按原顺序逐条回填（UI 与模型看到的顺序不变）；
-                // 写操作 / 需审批 / 特殊工具不参与并行，仍按顺序串行执行，审批顺序不变。
-                if prefetchedResults[toolCall.id] == nil {
-                    await prefetchParallelReadOnlyRun(startingWith: toolCall)
-                }
-
-                // MARK: 安全门评估：分级校验 + 权限映射 + 执行
-                let gateResult: ToolGateResult
-                if let prefetched = prefetchedResults.removeValue(forKey: toolCall.id) {
-                    gateResult = prefetched
-                } else {
-                    gateResult = await ToolSafetyGate.evaluate(
-                    toolCall: toolCall,
-                    tool: tool,
-                    arguments: arguments,
-                    sshClient: sshClient,
-                    permissionLevel: permissionLevel,
-                    serverID: serverID,
-                    policyStore: approvalPolicyStore,
-                    previewBuilder: approvalPreviewBuilder,
-                    onConfirmation: { [onToolCallNeedsConfirmation] request in
-                        await onToolCallNeedsConfirmation?(request) ?? .denied
-                    },
-                    onOutput: { [onToolOutputUpdate] output in onToolOutputUpdate?(output) },
-                    onAgentEvents: { [onAgentStreamEvents] events in onAgentStreamEvents?(events) }
-                    )
-                }
-
-                switch gateResult {
-                case .executed(let result, let hadWrite):
-                    if hadWrite { hadWriteOperations = true }
-                    let cmdMsg = Message(role: .command, content: toolCall.explanation, toolCall: toolCall, toolOutput: result.output, reasoningContent: roundReasoning)
-                    newMessages.append(cmdMsg)
-                    history.append(cmdMsg)
-                    await onIntermediateMessage?(cmdMsg)
-
-                    // Skill 激活成功时，插入 skillLoaded 系统消息（解析逻辑下沉到 SpecialToolHandler）
-                    if let skillMsg = SpecialToolHandler.skillLoadedMessage(forToolName: toolCall.toolName, output: result.output) {
-                        newMessages.append(skillMsg)
-                        history.append(skillMsg)
-                        await onIntermediateMessage?(skillMsg)
-                    }
-
-                    let modelOutput = result.output
-                    response = try await nextResponseAfterToolResult(
-                        output: modelOutput, toolCall: toolCall, history: &history, serverContext: serverContext, serverCapabilities: capabilities
-                    )
-
-                case .executionError(let errorOutput, _):
-                    print("[Tool] \(toolCall.toolName) execution error: \(errorOutput)")
-                    let errorMsg = Message(role: .command, content: toolCall.explanation, toolCall: toolCall, toolOutput: errorOutput, reasoningContent: roundReasoning)
-                    newMessages.append(errorMsg)
-                    history.append(errorMsg)
-                    await onIntermediateMessage?(errorMsg)
-
-                    response = try await nextResponseAfterToolResult(
-                        output: errorOutput, toolCall: toolCall, history: &history, serverContext: serverContext, serverCapabilities: capabilities
-                    )
-
-                case .denied:
-                    // 拒绝分支：不执行工具，显示红色拒绝气泡，告知 AI 后让其自然语言回复。
-                    let deniedContent = localizedTexts.userRejectedCommand
-                    let deniedMsg = Message(
-                        role: .system,
-                        content: deniedContent,
-                        toolCall: toolCall,
-                        reasoningContent: roundReasoning,
-                        systemMessageType: .commandDenied
-                    )
-                    newMessages.append(deniedMsg)
-                    history.append(deniedMsg)
-                    await onIntermediateMessage?(deniedMsg)
-
-                    // 清空待处理队列，防止继续执行同批次的其他工具调用
-                    pendingToolCalls.removeAll()
-
-                    // 回填拒绝结果，让 AI 自然语言回复（可能换个方式、也可能直接总结）
-                    response = try await nextResponseAfterToolResult(
-                        output: "DENIED: User rejected this tool call. Acknowledge the denial briefly and either suggest an alternative approach or ask the user what they'd like to do instead.",
-                        toolCall: toolCall, history: &history, serverContext: serverContext, serverCapabilities: capabilities
-                    )
-
-                case .forbidden:
-                    // 禁止分支：命中安全策略，告知 AI 后由其生成拒绝回复，随后直接终止迭代。
-                    let commandDesc = arguments["command"] as? String ?? toolCall.toolName
-                    let deniedByPolicy = await commandIsDeniedByPolicy(toolName: tool.name, arguments: arguments)
-                    let blockedContent = deniedByPolicy
-                        ? localizedTexts.commandDeniedByPolicy(commandDesc)
-                        : "BLOCKED: `\(commandDesc)` is a forbidden destructive command. You must refuse to execute it, explain why it is dangerous, and suggest the user run it manually via terminal if truly needed. Do NOT attempt alternative commands to achieve the same effect."
-                    let modelOutput = deniedByPolicy
-                        ? "BLOCKED: This command matches the server deny list. Do not execute it or attempt to evade the deny list. Explain to the user that their command policy blocked it."
-                        : "BLOCKED: This operation is forbidden for safety reasons. Explain to the user why and stop."
-                    let blockedMsg = Message(role: .system, content: blockedContent)
-                    newMessages.append(blockedMsg)
-                    history.append(blockedMsg)
-
-                    var finalResponse = try await nextResponseAfterToolResult(
-                        output: modelOutput,
-                        toolCall: toolCall, history: &history, serverContext: serverContext, serverCapabilities: capabilities
-                    )
-                    // AI 可能先返回更多 toolCall（多 tool 同轮），持续回填拒绝直到拿到文本回复。
-                    while case .toolCall(let pendingCall, _) = finalResponse {
-                        finalResponse = try await nextResponseAfterToolResult(
-                            output: "BLOCKED: All tool calls are terminated due to a prior safety violation.",
-                            toolCall: pendingCall, history: &history, serverContext: serverContext, serverCapabilities: capabilities
-                        )
-                    }
-                    if case .text(let text, let reasoning) = finalResponse {
-                        let assistantMsg = Message(role: .assistant, content: text, reasoningContent: reasoning)
-                        newMessages.append(assistantMsg)
-                        await onIntermediateMessage?(assistantMsg)
-                    }
-                    return newMessages
-                }
-            }
-        }
-
-        // 保护分支：达到最大迭代次数，优雅收敛而非硬停。
-        switch response {
-        case .text(let text, let reasoning):
-            // 最后一轮 AI 已经给出了文本回复，直接返回即可。
-            let assistantMsg = Message(role: .assistant, content: text, reasoningContent: reasoning)
-            newMessages.append(assistantMsg)
-            await onIntermediateMessage?(assistantMsg)
-
-        case .toolCall(let toolCall, _):
-            // AI 仍想调用工具，用 tool result 通知它收敛并给出总结。
-            let limitOutput = "SYSTEM: Tool execution limit reached. Do NOT call any more tools. Please provide a comprehensive final answer based on all the information you have gathered so far."
-            // 丢弃同一响应中尚未执行的工具调用，确保这里真的向模型发出收敛请求。
-            pendingToolCalls.removeAll()
-            let summaryResponse = try await nextResponseAfterToolResult(
-                output: limitOutput,
-                toolCall: toolCall,
-                history: &history,
-                serverContext: serverContext,
-                serverCapabilities: capabilities
-            )
-
-            switch summaryResponse {
-            case .text(let text, let reasoning):
-                let assistantMsg = Message(role: .assistant, content: text, reasoningContent: reasoning)
-                newMessages.append(assistantMsg)
-                await onIntermediateMessage?(assistantMsg)
-            case .toolCall:
-                // AI 仍然尝试调用工具，硬停兜底
-                let timeoutMsg = Message(role: .system, content: "已达到工具调用上限，请查看上方已收集的信息。")
-                newMessages.append(timeoutMsg)
-            }
-        }
-        return newMessages
+        return move
     }
 
-    // MARK: - Parallel Read-Only Calls
+    /// 不再执行工具，让模型用文字收尾。模型坚持要调用工具时最多再问一次。
+    private func wrapUp(_ run: inout Run) async throws -> [Message] {
+        for _ in 0..<2 {
+            let reply = try await requestReply(&run)
+            guard !reply.toolCalls.isEmpty else { return await finish(with: reply, &run) }
+            await skip(reply.toolCalls[...], because: Self.noMoreTools, &run)
+        }
+        await record(Message(role: .system, content: localizedTexts.stoppedWithoutAnswer, systemMessageType: .error), &run)
+        return recordedMessages
+    }
 
-    /// 允许并行预执行的只读工具（仍需本次参数被工具判定为 `.safe`）。
+    private func finish(with reply: AIReply, _ run: inout Run) async -> [Message] {
+        await recordText(of: reply, &run)
+        return recordedMessages
+    }
+
+    // MARK: - 处理一个调用
+
+    private func handle(
+        _ call: ToolCall,
+        reasoning: String?,
+        prefetched: ToolGateResult?,
+        _ run: inout Run
+    ) async throws -> NextMove {
+        try Task.checkCancellation()
+
+        func fail(_ output: String) async -> NextMove {
+            await record(call, ToolOutcome(status: .failed), output: output, reasoning: reasoning, &run)
+            return .nextCall
+        }
+
+        // 参数没传完，不能执行，也不应询问审批
+        if call.isTruncated { return await fail(Self.truncatedToolCallOutput) }
+
+        switch call.toolName {
+        case "suggest_agent_connection":
+            return await suggestAgentConnection(call, reasoning: reasoning, &run)
+        case DispatchSubagentTool.toolName:
+            return try await dispatchSubagents(call, reasoning: reasoning, &run)
+        default:
+            break
+        }
+
+        guard let tool = toolRegistry.tool(named: call.toolName) else {
+            let available = toolRegistry.tools.filter(\.isAvailable).map(\.name).sorted().joined(separator: ", ")
+            return await fail("ERROR: Unknown tool '\(call.toolName)'. Available tools: \(available)")
+        }
+        let arguments: [String: Any]
+        do {
+            arguments = try preparedArguments(for: call)
+        } catch {
+            return await fail("ERROR: The arguments are not a valid JSON object, so nothing was run.")
+        }
+
+        switch call.toolName {
+        case UpdatePlanTool.toolName:
+            // 纯展示工具，没有远端副作用，不走审批
+            switch AgentPlanUpdate.parse(arguments) {
+            case .success(let update):
+                await record(call, ToolOutcome(status: .succeeded), output: update.modelAcknowledgement, reasoning: reasoning, &run)
+                return .nextCall
+            case .failure(let error):
+                return await fail("ERROR: \(error.message)")
+            }
+        case AskUserTool.toolName:
+            // 问题卡片显示后结束本轮，用户的回答作为下一条消息；排在后面的调用要等这个回答，不再执行
+            guard let question = UserQuestion.parse(arguments) else {
+                return await fail("ERROR: 'question' must be a non-empty string.")
+            }
+            await record(call, ToolOutcome(status: .succeeded), title: question.question, output: question.modelAcknowledgement, reasoning: reasoning, &run)
+            return .end
+        default:
+            return try await runTool(tool, call, arguments: arguments, reasoning: reasoning, prefetched: prefetched, &run)
+        }
+    }
+
+    /// 经过安全门执行一个普通工具。
+    private func runTool(
+        _ tool: ToolProtocol,
+        _ call: ToolCall,
+        arguments: [String: Any],
+        reasoning: String?,
+        prefetched: ToolGateResult?,
+        _ run: inout Run
+    ) async throws -> NextMove {
+        let liveOutput = LiveOutput()
+        let result = if let prefetched {
+            prefetched
+        } else {
+            await evaluate(tool, call, arguments: arguments, liveOutput: liveOutput)
+        }
+
+        if Task.isCancelled, !result.neverRan {
+            // 用户在执行途中停止：记下执行到哪，下一轮模型才知道这一步可能只做了一半
+            let outcome = ToolOutcome(status: .cancelled, duration: result.outcome?.duration)
+            await record(call, outcome, output: result.output ?? liveOutput.text, reasoning: reasoning, &run)
+        }
+        try Task.checkCancellation()
+
+        switch result {
+        case .executed(let execution, let hadWrite):
+            if hadWrite { hadWriteOperations = true }
+            let outcome = execution.outcome ?? ToolOutcome(status: execution.isSuccess ? .succeeded : .failed)
+            let move = await recordRun(call, outcome, output: execution.output, changedState: hadWrite, reasoning: reasoning, &run)
+            if let notice = SpecialToolHandler.skillLoadedMessage(forToolName: call.toolName, output: execution.output) {
+                await record(notice, &run)
+            }
+            return move
+        case .executionError(let output, let outcome):
+            return await recordRun(call, outcome, output: output, changedState: false, reasoning: reasoning, &run)
+        case .denied:
+            return await recordDenial(of: call, reasoning: reasoning, &run)
+        case .unanswered:
+            return await recordUnanswered(call, reasoning: reasoning, &run)
+        case .forbidden:
+            let command = arguments["command"] as? String ?? call.toolName
+            let byPolicy = await commandIsDeniedByPolicy(toolName: tool.name, arguments: arguments)
+            await record(
+                call,
+                ToolOutcome(status: .blocked),
+                title: byPolicy ? localizedTexts.commandDeniedByPolicy(command) : localizedTexts.commandForbidden(command),
+                output: byPolicy ? Self.blockedByDenyList : Self.blockedAsDestructive,
+                reasoning: reasoning,
+                &run
+            )
+            return .wrapUp(skipping: Self.noMoreTools)
+        }
+    }
+
+    private func evaluate(
+        _ tool: ToolProtocol,
+        _ call: ToolCall,
+        arguments: [String: Any],
+        liveOutput: LiveOutput
+    ) async -> ToolGateResult {
+        let result = await ToolSafetyGate.evaluate(
+            toolCall: call,
+            tool: tool,
+            arguments: arguments,
+            sshClient: sshClient,
+            permissionLevel: permissionLevel,
+            serverID: serverID,
+            policyStore: approvalPolicyStore,
+            previewBuilder: approvalPreviewBuilder,
+            onConfirmation: { [self] request in await approval(for: request) },
+            onStart: { [onToolStep] in onToolStep?(.running(call)) },
+            onOutput: { [onToolStep] output in
+                liveOutput.text = output
+                onToolStep?(.output(callID: call.id, text: output))
+            },
+            onAgentEvents: { [onAgentStreamEvents] events in onAgentStreamEvents?(events) }
+        )
+        await liveOutput.settle()
+        return result
+    }
+
+    private func approval(for request: ConfirmationRequest) async -> CommandApproval {
+        await onToolStep?(.awaitingApproval(request.toolCall))
+        return await onToolCallNeedsConfirmation?(request) ?? .denied
+    }
+
+    // MARK: - 特殊工具
+
+    private func suggestAgentConnection(_ call: ToolCall, reasoning: String?, _ run: inout Run) async -> NextMove {
+        let answer = await SpecialToolHandler.handleSuggestAgentConnection(toolCall: call) { [onAgentConnectionSuggested] agent, cwd in
+            await onAgentConnectionSuggested?(agent, cwd) ?? .cancelled
+        }
+        await record(call, ToolOutcome(status: .succeeded), output: answer.output, reasoning: reasoning, &run)
+        return answer.endsRun ? .end : .nextCall
+    }
+
+    private func dispatchSubagents(_ call: ToolCall, reasoning: String?, _ run: inout Run) async throws -> NextMove {
+        // 严格模式下只读工具也要确认；这个工具不经过安全门，在这里应用同样的规则
+        if permissionLevel.effectiveSafetyLevel(.safe) == .needsConfirmation {
+            let request = ConfirmationRequest(toolCall: call, preview: nil, suggestedRule: nil, canRemember: false)
+            switch await approval(for: request) {
+            case .denied: return await recordDenial(of: call, reasoning: reasoning, &run)
+            case .expired: return await recordUnanswered(call, reasoning: reasoning, &run)
+            case .approvedOnce, .approvedForSession, .approvedAlways: break
+            }
+        }
+        guard let subagentRunner else {
+            await record(call, ToolOutcome(status: .failed), output: "ERROR: Subagents are not available here. Do this work yourself.", reasoning: reasoning, &run)
+            return .nextCall
+        }
+
+        await onToolStep?(.running(call))
+        let start = ContinuousClock.now
+        let dispatch = await SubagentDispatchHandler.handle(toolCall: call, runner: subagentRunner)
+        try Task.checkCancellation()
+        let outcome = ToolOutcome(status: dispatch.succeeded ? .succeeded : .failed, duration: start.duration(to: .now).seconds)
+        await record(call, outcome, output: dispatch.output, reasoning: reasoning, &run)
+        return .nextCall
+    }
+
+    // MARK: - 并行只读调用
+
+    /// 允许并行执行的只读工具（仍需本次参数被工具判定为 `.safe`）。
     static let parallelSafeToolNames: Set<String> = [
         "read_file", "glob", "grep", "web_search", "web_fetch", "memory_read", "execute_ssh_command",
-        "poll_background_command",
+        PollBackgroundCommandTool.toolName,
     ]
     /// 单批并行的最大调用数。
     static let maxParallelReadOnlyCalls = 4
-
-    /// 拒绝列表命中时，聊天里用策略文案，而不是「破坏性禁止命令」那句。
-    private func commandIsDeniedByPolicy(toolName: String, arguments: [String: Any]) async -> Bool {
-        guard toolName == "execute_ssh_command",
-              let serverID,
-              let command = arguments["command"] as? String else { return false }
-        let policy = await approvalPolicyStore.commandPolicy(for: serverID)
-        return CommandHardening.policyDecision(command: command, policy: policy) == .denied
-    }
 
     /// 是否可与相邻只读调用并行：只读工具 + 本次参数判定为 safe + 当前权限下无需确认 + 参数完整。
     func isParallelSafe(_ call: ToolCall) -> Bool {
@@ -587,7 +446,27 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         return permissionLevel.effectiveSafetyLevel(tool.validateSafety(arguments: arguments)) == .safe
     }
 
-    /// 解码参数并注入内部参数（与串行路径一致）。
+    /// 从 `start` 开始有两个以上连续的只读调用时并行执行，返回各自的结果。
+    /// 写操作、需审批和特殊工具不参与，仍按顺序执行；结果也按原来的顺序记录。
+    private func runReadOnlyBatch(in calls: [ToolCall], from start: Int) async -> [Int: ToolGateResult] {
+        let batch = calls.indices[start...].prefix(Self.maxParallelReadOnlyCalls).prefix { isParallelSafe(calls[$0]) }
+        guard batch.count > 1 else { return [:] }
+        return await withTaskGroup(of: (Int, ToolGateResult).self) { group in
+            for index in batch {
+                group.addTask { [self] in
+                    let call = calls[index]
+                    guard let tool = toolRegistry.tool(named: call.toolName),
+                          let arguments = try? preparedArguments(for: call) else {
+                        return (index, .executionError("ERROR: Invalid arguments", ToolOutcome(status: .failed)))
+                    }
+                    return (index, await evaluate(tool, call, arguments: arguments, liveOutput: LiveOutput()))
+                }
+            }
+            return await group.reduce(into: [:]) { $0[$1.0] = $1.1 }
+        }
+    }
+
+    /// 解码参数，并注入以 `_` 开头的内部参数。
     private func preparedArguments(for call: ToolCall) throws -> [String: Any] {
         var arguments = try call.decodedArguments()
         if let serverID {
@@ -599,168 +478,205 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         return arguments
     }
 
-    /// 从 `first` 开始取同一响应中连续的只读调用（≥2 条时）并行执行，结果存入 `prefetchedResults`。
-    /// 第一条调用的实时输出照常推给 UI，其余静默执行。
-    private func prefetchParallelReadOnlyRun(startingWith first: ToolCall) async {
-        guard !pendingToolCalls.isEmpty, isParallelSafe(first) else { return }
-        var run = [first]
-        for call in pendingToolCalls {
-            guard run.count < Self.maxParallelReadOnlyCalls, isParallelSafe(call) else { break }
-            run.append(call)
-        }
-        guard run.count >= 2 else { return }
-
-        let liveOutput: @MainActor @Sendable (String) -> Void = { @MainActor [onToolOutputUpdate] output in
-            onToolOutputUpdate?(output)
-        }
-        let silentOutput: @MainActor @Sendable (String) -> Void = { @MainActor _ in }
-        let results = await withTaskGroup(of: (String, ToolGateResult).self) { group in
-            for (index, call) in run.enumerated() {
-                let onOutput = index == 0 ? liveOutput : silentOutput
-                group.addTask { [self] in
-                    guard let tool = self.toolRegistry.tool(named: call.toolName),
-                          let arguments = try? self.preparedArguments(for: call) else {
-                        return (call.id, .executionError("ERROR: Invalid arguments", ToolOutcome(status: .failed)))
-                    }
-                    let result = await ToolSafetyGate.evaluate(
-                        toolCall: call,
-                        tool: tool,
-                        arguments: arguments,
-                        sshClient: self.sshClient,
-                        permissionLevel: self.permissionLevel,
-                        serverID: self.serverID,
-                        policyStore: self.approvalPolicyStore,
-                        previewBuilder: self.approvalPreviewBuilder,
-                        // 只读调用不会请求确认；保险起见按拒绝处理
-                        onConfirmation: { _ in .denied },
-                        onOutput: onOutput,
-                        onAgentEvents: { _ in }
-                    )
-                    return (call.id, result)
-                }
-            }
-            var collected: [String: ToolGateResult] = [:]
-            for await (id, result) in group {
-                collected[id] = result
-            }
-            return collected
-        }
-        prefetchedResults.merge(results) { _, new in new }
+    /// 拒绝列表命中时，聊天里用策略文案，而不是「破坏性禁止命令」那句。
+    private func commandIsDeniedByPolicy(toolName: String, arguments: [String: Any]) async -> Bool {
+        guard toolName == "execute_ssh_command",
+              let serverID,
+              let command = arguments["command"] as? String else { return false }
+        let policy = await approvalPolicyStore.commandPolicy(for: serverID)
+        return CommandHardening.policyDecision(command: command, policy: policy) == .denied
     }
 
-    /// 截断工具调用回填给模型的结果（英文，模型可见）。
-    static let truncatedToolCallOutput = "ERROR: This tool call was cut off because the response reached the max output token limit before its arguments were complete, so nothing was executed. Retry with a smaller call: split large file content into several smaller write/edit calls, or shorten the command."
+    // MARK: - 记录
 
-    // MARK: - Streaming Helper
+    /// 加入历史，并交给界面显示、保存。
+    private func record(_ message: Message, _ run: inout Run) async {
+        run.history.append(message)
+        recordedMessages.append(message)
+        await onIntermediateMessage?(message)
+    }
 
-    /// 消费 `StreamingDelta` 流并聚合为单次 `AIResponse`。
-    /// - Parameter streamFactory: 创建流式响应的工厂闭包。
-    /// - Returns: 聚合后的文本响应或工具调用响应。
-    /// - Throws: 当流中收到 `.error` 事件时抛出对应错误。
-    /// - Side Effects: 逐段触发 `onReasoningUpdate` / `onContentUpdate` 回调。
-    /// 待处理的剩余 tool call 队列（当模型一次返回多个 tool_calls 时使用）。
-    private var pendingToolCalls: [ToolCall] = []
-    /// 并行预执行的只读调用结果（按 call id），按原顺序逐条消费。
-    private var prefetchedResults: [String: ToolGateResult] = [:]
+    private func recordText(of reply: AIReply, _ run: inout Run) async {
+        guard !reply.text.isEmpty else { return }
+        await record(Message(role: .assistant, content: reply.text, reasoningContent: reply.reasoning), &run)
+    }
 
-    /// 工具执行结果回填后决定下一步：若队列中还有待处理的 tool call 则直接返回，否则请求 AI。
-    /// 请求 AI 前做循环内压缩重估（修改调用方的 history）。
-    /// - Parameters:
-    ///   - output: 刚执行完的工具输出文本。
-    ///   - toolCall: 对应的工具调用信息。
-    ///   - history: 当前完整会话历史（inout：压缩会原地裁剪）。
-    ///   - serverContext: 服务器上下文。
-    /// - Returns: 下一个 tool call（队列非空时）或 AI 的新响应。
-    private func nextResponseAfterToolResult(
+    /// 记下一个调用的结果。用户拒绝和被禁止的调用用系统消息，聊天里显示 `title`；其余显示调用自己的说明。
+    private func record(
+        _ call: ToolCall,
+        _ outcome: ToolOutcome,
+        title: String? = nil,
         output: String,
-        toolCall: ToolCall,
-        history: inout [Message],
-        serverContext: String,
-        serverCapabilities: ServerCapabilities
-    ) async throws -> AIResponse {
-        try Task.checkCancellation()
+        reasoning: String?,
+        _ run: inout Run
+    ) async {
+        let wasRefused = outcome.status == .denied || outcome.status == .blocked
+        run.lastResult = (call, output)
+        await onToolStep?(.ended(callID: call.id))
+        await record(Message(
+            role: wasRefused ? .system : .command,
+            content: title ?? call.explanation,
+            toolCall: call.finished(outcome),
+            toolOutput: output,
+            reasoningContent: reasoning,
+            systemMessageType: wasRefused ? .commandDenied : nil
+        ), &run)
+    }
 
-        // UserAIService 从 conversationHistory 构造协议消息。部分分支只产生 system UI
-        // 消息（拒绝、未知工具、参数错误、迭代上限），因此在这里补齐模型可见的 tool result。
-        // 已执行工具通常已由调用方追加 command；按 call id + output 去重即可。
-        if !history.contains(where: {
-            $0.role == .command
-                && $0.toolCall?.id == toolCall.id
-                && $0.toolOutput == output
-        }) {
-            history.append(Message(
+    /// 记下一次实际执行，并检查是不是在原地打转。
+    private func recordRun(
+        _ call: ToolCall,
+        _ outcome: ToolOutcome,
+        output: String,
+        changedState: Bool,
+        reasoning: String?,
+        _ run: inout Run
+    ) async -> NextMove {
+        await record(call, outcome, output: output, reasoning: reasoning, &run)
+        let repeats = run.repeats.record(call, output: output, changedState: changedState)
+        guard repeats >= RepeatedCallDetector.noticeCount, let last = run.history.indices.last else { return .nextCall }
+        // 提醒只给模型看，聊天里仍是原来的输出
+        run.history[last].resultForModel = ToolResultText.text(for: run.history[last]) + "\n" + RepeatedCallDetector.notice(count: repeats)
+        return repeats >= RepeatedCallDetector.stopCount ? .wrapUp(skipping: Self.noMoreTools) : .nextCall
+    }
+
+    private func recordDenial(of call: ToolCall, reasoning: String?, _ run: inout Run) async -> NextMove {
+        await record(
+            call, ToolOutcome(status: .denied),
+            title: localizedTexts.userRejectedCommand, output: ToolResultText.denied, reasoning: reasoning, &run
+        )
+        return .askModel(skipping: "NOT RUN: The user denied an earlier call in the same reply.")
+    }
+
+    /// 等审批等到超时：用户多半不在，再要求别的操作也没人批准。
+    private func recordUnanswered(_ call: ToolCall, reasoning: String?, _ run: inout Run) async -> NextMove {
+        await record(
+            call, ToolOutcome(status: .denied),
+            title: localizedTexts.approvalExpired, output: ToolResultText.unanswered, reasoning: reasoning, &run
+        )
+        return .wrapUp(skipping: Self.noMoreTools)
+    }
+
+    /// 没有轮到的调用也要给模型一个交代。不显示也不保存。
+    private func skip(_ calls: ArraySlice<ToolCall>, because reason: String, _ run: inout Run) async {
+        for call in calls {
+            await onToolStep?(.ended(callID: call.id))
+            run.lastResult = (call, reason)
+            run.history.append(Message(
                 role: .command,
-                content: toolCall.explanation,
-                toolCall: toolCall,
-                toolOutput: output
+                content: call.explanation,
+                toolCall: call.finished(ToolOutcome(status: .notRun)),
+                toolOutput: reason
             ))
         }
+    }
 
-        if !pendingToolCalls.isEmpty {
-            return .toolCall(pendingToolCalls.removeFirst(), reasoning: nil)
-        }
-        // 循环内压缩：每轮请求 AI 前重估 token，剩余预算不足时裁剪 history
-        await compactInLoopIfNeeded(
-            &history,
-            serverContext: serverContext,
-            serverCapabilities: serverCapabilities
-        )
-        // inout 参数不能被 escaping 闭包捕获，先取值快照
-        let snapshot = history
-        return try await sendWithStreaming { [snapshot] in
-            self.aiService.sendToolResultStreaming(
-                output, forToolCall: toolCall, conversationHistory: snapshot, serverContext: serverContext, serverID: self.serverID, permissionLevel: self.permissionLevel, serverName: self.serverName, serverCapabilities: serverCapabilities
-            )
+    // MARK: - 给模型的说明
+
+    static let truncatedToolCallOutput = "ERROR: This tool call was cut off because the response reached the max output token limit before its arguments were complete, so nothing was executed. Retry with a smaller call: split large file content into several smaller write/edit calls, or shorten the command."
+    private static let limitReached = "NOT RUN: Tool execution limit reached. No more tools can run in this turn. Answer now with what was done, what you found, and what is left to do."
+    private static let noMoreTools = "NOT RUN: No more tools can run in this turn. Answer now with what was done, what you found, and what is left to do."
+    private static let blockedByDenyList = "BLOCKED: This command matches the server's deny list and was not run. Do not try to reach the same effect another way. Tell the user their command policy blocked it."
+    private static let blockedAsDestructive = "BLOCKED: This command could destroy the server and is never run by this app. Do not try to reach the same effect another way. Explain the danger; if it is truly needed, the user can run it in a terminal."
+
+    // MARK: - 请求模型
+
+    /// 请求模型的下一次回复。`newUserMessage` 只用于第一次请求，那时它还不在历史里。
+    private func requestReply(_ run: inout Run, newUserMessage: String? = nil) async throws -> AIReply {
+        await makeRoom(&run)
+        do {
+            return try await stream(run, newUserMessage: newUserMessage)
+        } catch let error as AIServiceError where error.isContextOverflow {
+            // 估算偏小，或设置里的窗口比模型实际的大：按这次失败时的用量收紧，再试一次
+            run.budget = ContextBudget(maxTokens: min(run.budget.maxTokens, run.budget.used(by: run.history)), fixedTokens: run.budget.fixedTokens)
+            guard await makeRoom(&run, mustShrink: true) else { throw error }
+            return try await stream(run, newUserMessage: newUserMessage)
         }
     }
 
-    /// 循环内按需压缩：轻量估算（不查记忆）+ 复用 ContextCompactor 裁剪。
-    /// 仅剩余预算 < compactionReserve(20k) 时触发；依赖问题 1 的 .aiContext 摘要类型，
-    /// 否则压缩产物会被 MessageBuilder 重写丢失。
-    private func compactInLoopIfNeeded(
-        _ history: inout [Message],
-        serverContext: String,
-        serverCapabilities: ServerCapabilities
-    ) async {
-        guard let builder = contextBuilder, let compactor = contextCompactor, let serverID else { return }
-        let fixedTokens = aiService.estimateRequestOverheadTokens(
-            serverContext: serverContext,
-            permissionLevel: permissionLevel,
-            serverName: serverName,
-            serverCapabilities: serverCapabilities
-        )
-        let (estimated, needed) = builder.estimateCompactionNeed(
-            fixedTokens: fixedTokens,
-            messages: history,
-            maxContextTokens: maxContextTokens
-        )
-        guard needed else { return }
-        await onContextCompressing?(true)
-        if let result = await compactor.compactIfNeeded(
-            serverID: serverID,
-            messages: history,
-            maxContextTokens: maxContextTokens,
-            currentTokens: estimated
-        ) {
-            history = result.compactedMessages
-        }
-        await onContextCompressing?(false)
-    }
-
-    private func sendWithStreaming(_ streamFactory: @escaping @Sendable () -> AsyncStream<StreamingDelta>) async throws -> AIResponse {
+    private func stream(_ run: Run, newUserMessage: String?) async throws -> AIReply {
         try Task.checkCancellation()
-        let stream = streamFactory()
-
-        let result = try await AIResponseConsumer.consume(
-            stream: stream,
+        let deltas: AsyncStream<StreamingDelta>
+        if let newUserMessage {
+            deltas = aiService.sendMessageStreaming(
+                newUserMessage, conversationHistory: run.history, serverContext: run.serverContext, serverID: serverID,
+                permissionLevel: permissionLevel, serverName: serverName, serverCapabilities: run.capabilities
+            )
+        } else if let last = run.lastResult {
+            deltas = aiService.sendToolResultStreaming(
+                last.output, forToolCall: last.call, conversationHistory: run.history, serverContext: run.serverContext, serverID: serverID,
+                permissionLevel: permissionLevel, serverName: serverName, serverCapabilities: run.capabilities
+            )
+        } else {
+            throw AIServiceError.invalidResponse
+        }
+        return try await AIResponseConsumer.consume(
+            stream: deltas,
             onReasoning: { [onReasoningUpdate] text in onReasoningUpdate?(text) },
             onContent: { [onContentUpdate] text in onContentUpdate?(text) },
-            onContextCompressing: { [onContextCompressing] flag in onContextCompressing?(flag) },
-            suppressCallbacks: false
+            onRetrying: { [onRetrying] active in onRetrying?(active) }
         )
-
-        pendingToolCalls = result.pendingToolCalls
-        return result.response
     }
 
+    /// 空间不够时先缩短较早的大段输出，还不够再把较早的对话压成交接说明。
+    /// - Parameter mustShrink: 模型已经因为内容太长拒绝了请求。
+    /// - Returns: 历史是否变短了。
+    @discardableResult
+    private func makeRoom(_ run: inout Run, mustShrink: Bool = false) async -> Bool {
+        let reserve = run.budget.reserve
+        guard mustShrink || run.budget.remaining(after: run.history) < reserve else { return false }
+
+        var changed = false
+        if let shortened = ToolResultContextPolicy.clearingOldOutputs(in: run.history) {
+            run.history = shortened
+            changed = true
+        }
+        let remaining = run.budget.remaining(after: run.history)
+        // 多腾出一些再停，免得下一步又要改动前面的内容
+        if remaining >= reserve + reserve / 2 { return changed }
+
+        let isFull = mustShrink || remaining < reserve / 2
+        guard let contextCompactor, let serverID, isFull || !run.summaryFailed else { return changed }
+        await onContextCompressing?(true)
+        let compacted = await contextCompactor.compact(serverID: serverID, messages: run.history, budget: run.budget, mustShrink: isFull)
+        await onContextCompressing?(false)
+        guard let compacted else {
+            run.summaryFailed = true
+            return changed
+        }
+        run.history = compacted
+        return true
+    }
+}
+
+/// LiveOutput：执行途中最近一次的输出。用户停止时，这是唯一能留下的结果。
+private nonisolated final class LiveOutput: @unchecked Sendable {
+    /// 只在主线程上写；`settle()` 之后才读。
+    var text = ""
+
+    /// 等已经排到主线程上的写入完成。
+    @MainActor func settle() {}
+}
+
+private nonisolated extension ToolGateResult {
+    var outcome: ToolOutcome? {
+        switch self {
+        case .executed(let result, _): result.outcome
+        case .executionError(_, let outcome): outcome
+        case .denied, .unanswered, .forbidden: nil
+        }
+    }
+
+    /// 正常返回的输出。出错时返回 nil。
+    var output: String? {
+        if case .executed(let result, _) = self { result.output } else { nil }
+    }
+
+    /// 没有获得批准，根本没有开始执行。
+    var neverRan: Bool {
+        switch self {
+        case .denied, .unanswered, .forbidden: true
+        case .executed, .executionError: false
+        }
+    }
 }

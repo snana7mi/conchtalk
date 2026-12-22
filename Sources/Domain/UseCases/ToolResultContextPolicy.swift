@@ -1,16 +1,10 @@
-/// 文件说明：ToolResultContextPolicy，工具输出进入模型上下文前的分层裁剪策略（超大输出头尾截断 + 旧结果分批清理）。
+/// 文件说明：ToolResultContextPolicy，决定工具输出以多长的形式留在模型上下文里。
 import Foundation
 
 /// ToolResultContextPolicy：
-/// 纯函数策略，MessageBuilder 构建请求与 ContextBuilder 估算 token 时共用，保证两边口径一致。
-///
-/// 分层（由轻到重）：
-/// 1. **头尾截断**：单条输出超过 `maxToolOutputChars` 时保留开头 60% + 结尾 40%，
-///    中间标注省略字数（错误信息、退出状态、汇总行通常在结尾，旧实现只保留开头会丢掉它们）。
-/// 2. **旧结果清理**：同一会话内除最近 `keepRecentResults` 条外，较大的旧工具输出替换为简短存根
-///   （保留头尾预览，提示模型需要时重新执行）。清理边界按 `clearingBatch` 分批推进，
-///    避免每轮都改动更早的消息而让提示缓存（prompt caching）频繁失效。
-/// 3. 跨用户轮次的衰减（MessageBuilder 原有规则）与摘要压缩（ContextCompactor）不变。
+/// 1. 单条输出超过上限时保留头尾（错误信息和汇总通常在结尾）。
+/// 2. 新一轮开始时，把很久以前的结果缩短一次（`settled`）。
+/// 3. 运行途中只有在空间不够时才再缩短（`clearingOldOutputs`），平时不改已经发过的内容。
 nonisolated enum ToolResultContextPolicy {
     /// 单条工具输出发给模型的字符上限。
     static let maxToolOutputChars = 32_000
@@ -18,13 +12,18 @@ nonisolated enum ToolResultContextPolicy {
     static let headShare = 0.6
     /// 始终完整保留的最近工具结果条数。
     static let keepRecentResults = 8
-    /// 清理边界每次推进的条数（缓存友好）。
+    /// 清理边界每次推进的条数，相邻几轮之间更早的内容因此保持不变。
     static let clearingBatch = 4
-    /// 小于此字符数的旧输出不清理（存根本身也有开销，且小输出信息密度高）。
+    /// 小于此字符数的旧输出不清理。
     static let clearableMinChars = 2_000
-    /// 清理存根中保留的开头 / 结尾预览字符数。
+    /// 清理后保留的开头 / 结尾字符数。
     static let clearedHeadChars = 300
     static let clearedTailChars = 200
+    /// 失败和成功的结果各保留多少轮，超过后只留一行。
+    static let failedResultTurns = 3
+    static let succeededResultTurns = 5
+    /// 没有对应调用的拒绝提示保留多少轮。
+    static let denialTurns = 2
 
     /// 超长文本保留头尾，中间以省略标记替换。
     static func headTail(_ text: String, limit: Int = maxToolOutputChars) -> String {
@@ -37,11 +36,11 @@ nonisolated enum ToolResultContextPolicy {
             + String(text.suffix(tailCount))
     }
 
-    /// 旧工具输出的清理存根。
+    /// 旧工具输出缩短后的样子。
     static func clearedStub(toolName: String, output: String) -> String {
         let head = String(output.prefix(clearedHeadChars))
         let tail = String(output.suffix(clearedTailChars))
-        return "[Older \(toolName) output cleared to save context (\(output.count) characters). Re-run the tool if you need the full output.]\n"
+        return "[Older \(toolName) output shortened to save space: \(output.count) characters, only the start and end are kept.]\n"
             + head + "\n…\n" + tail
     }
 
@@ -53,5 +52,83 @@ nonisolated enum ToolResultContextPolicy {
         let boundary = (eligible / clearingBatch) * clearingBatch
         guard boundary > 0 else { return [] }
         return Set((0..<boundary).filter { sizes[$0] >= clearableMinChars })
+    }
+
+    // MARK: - 用在整段历史上
+
+    /// 新一轮开始时调用一次：定下每条旧结果发给模型的内容，这一轮里不再改动。
+    /// `history` 不含用户刚发的这条消息。
+    static func settled(_ history: [Message]) -> [Message] {
+        let turnsAgo = turnDistances(in: history)
+        let kept = zip(history, turnsAgo).filter { message, turns in
+            // 旧版本的拒绝提示没有带上调用，过几轮就没有参考价值了
+            !(message.systemMessageType == .commandDenied && message.toolCall == nil && turns > denialTurns)
+        }
+        let texts = kept.map { message, _ in message.toolCall == nil ? "" : ToolResultText.text(for: message) }
+        let results = kept.indices.filter { kept[$0].0.toolCall != nil && !kept[$0].0.isLoading }
+        let cleared = clearedIndices(sizes: results.map { texts[$0].count })
+
+        var settled = kept.map(\.0)
+        for (order, index) in results.enumerated() {
+            guard let call = settled[index].toolCall else { continue }
+            let text = texts[index]
+            let failed = isFailure(settled[index])
+            settled[index].resultForModel = if failed && kept[index].1 > failedResultTurns {
+                failureStub(settled[index], call)
+            } else if !failed && kept[index].1 > succeededResultTurns {
+                "[Earlier \(call.toolName) call succeeded; output omitted.]"
+            } else if cleared.contains(order) {
+                clearedStub(toolName: call.toolName, output: text)
+            } else {
+                text
+            }
+        }
+        return settled
+    }
+
+    /// 空间不够时调用：缩短最近几条以外的大段结果。没有可以缩短的就返回 nil。
+    static func clearingOldOutputs(in history: [Message]) -> [Message]? {
+        let results = history.indices.filter { history[$0].toolCall != nil }
+        var cleared = history
+        var changed = false
+        for index in results.dropLast(keepRecentResults) {
+            guard let call = history[index].toolCall else { continue }
+            let text = ToolResultText.text(for: history[index])
+            guard text.count >= clearableMinChars else { continue }
+            cleared[index].resultForModel = clearedStub(toolName: call.toolName, output: text)
+            changed = true
+        }
+        return changed ? cleared.map(markingThinkingStale) : nil
+    }
+
+    /// 前面的内容改过以后，Claude 的思考块不能再原样发回。
+    static func markingThinkingStale(_ message: Message) -> Message {
+        var marked = message
+        marked.hasStaleThinking = true
+        return marked
+    }
+
+    /// 每条消息离现在隔了几轮：最近结束的那一轮是 1。
+    private static func turnDistances(in history: [Message]) -> [Int] {
+        var turns = 1
+        return history.reversed().map { message in
+            defer { if message.role == .user { turns += 1 } }
+            return turns
+        }.reversed()
+    }
+
+    private static func isFailure(_ message: Message) -> Bool {
+        if let outcome = message.toolCall?.outcome { return outcome.isFailure }
+        // 旧版本没有保存结束方式，只能从输出里猜
+        let output = (message.toolOutput ?? "").lowercased()
+        return ["error:", "failed:", "command not found", "no such file", "permission denied", "connection refused", "blocked:"]
+            .contains { output.contains($0) }
+    }
+
+    /// 失败的旧结果只留退出码和第一行输出。
+    private static func failureStub(_ message: Message, _ call: ToolCall) -> String {
+        let firstLine = (message.toolOutput ?? "").prefix { $0 != "\n" }.prefix(300)
+        let details = [call.outcome.flatMap(ToolResultText.summary), String(firstLine)].compactMap { $0 }.filter { !$0.isEmpty }
+        return "[Earlier \(call.toolName) call failed; output omitted.] " + details.joined(separator: ": ")
     }
 }

@@ -1,0 +1,258 @@
+/// 文件说明：AgentLoopTests，验证主循环的规则：每个调用都有结果、何时停下、停下时留下什么。
+import Foundation
+import Testing
+@testable import ConchTalk
+
+@Suite("Agent loop")
+struct AgentLoopTests {
+    /// 输出一点内容后一直运行，直到被取消。
+    private nonisolated final class EndlessTool: ToolProtocol, @unchecked Sendable {
+        let name = "execute_ssh_command"
+        let description = ""
+        let parametersSchema: [String: Any] = [:]
+        let hasStarted = LockedBox(false)
+
+        func validateSafety(arguments: [String: Any]) -> SafetyLevel { .safe }
+        func execute(arguments: [String: Any], sshClient: SSHClientProtocol) async throws -> ToolExecutionResult {
+            try await execute(arguments: arguments, sshClient: sshClient, onOutput: { _ in })
+        }
+        func execute(
+            arguments: [String: Any], sshClient: SSHClientProtocol, onOutput: @escaping @Sendable (String) async -> Void
+        ) async throws -> ToolExecutionResult {
+            await onOutput("halfway")
+            hasStarted.set(true)
+            try await Task.sleep(for: .seconds(60))
+            return ToolExecutionResult(output: "finished")
+        }
+    }
+
+    private let ai = MockAIService()
+    private let registry = MockToolRegistry()
+
+    private func makeUseCase(maxIterations: Int = 50) -> ExecuteNaturalLanguageCommandUseCase {
+        ExecuteNaturalLanguageCommandUseCase(
+            aiService: ai, sshClient: MockSSHClient(), toolRegistry: registry, maxIterations: maxIterations
+        )
+    }
+
+    private func call(_ id: String, _ name: String = "read_file", _ arguments: [String: Any] = [:]) -> ToolCall {
+        TestFixtures.makeToolCall(id: id, toolName: name, arguments: arguments.isEmpty ? ["path": "/\(id)"] : arguments)
+    }
+
+    private func reply(_ calls: ToolCall..., text: String? = nil) -> [StreamingDelta] {
+        (text.map { [.content($0)] } ?? []) + calls.map { .toolCall($0) } + [.done]
+    }
+
+    /// 某次请求里各个调用的结果，按调用 ID 索引。
+    private func results(inRequest index: Int) throws -> [String: String] {
+        let history = try #require(ai.callHistory[index].history)
+        return Dictionary(uniqueKeysWithValues: history.compactMap { message in
+            message.toolCall.map { ($0.id, ToolResultText.text(for: message)) }
+        })
+    }
+
+    // MARK: - 每个调用都有结果
+
+    @Test("用户拒绝后，同一回复里剩下的调用不执行，但都有交代")
+    func denialSkipsTheRest() async throws {
+        let write = MockTool(name: "write_file", safetyLevel: .needsConfirmation)
+        let read = MockTool(name: "read_file")
+        registry.register(write)
+        registry.register(read)
+        ai.streamingResponses = [reply(call("w", "write_file"), call("a"), call("b")), reply(text: "Understood.")]
+
+        let useCase = makeUseCase()
+        useCase.onToolCallNeedsConfirmation = { _ in .denied }
+        let messages = try await useCase.execute(userMessage: "go", conversationHistory: [], serverContext: "")
+
+        #expect(write.executeCalled + read.executeCalled == 0)
+        let results = try results(inRequest: 1)
+        #expect(results["w"] == ToolResultText.denied)
+        #expect(results["a"]?.hasPrefix("NOT RUN") == true && results["b"]?.hasPrefix("NOT RUN") == true)
+        // 没有轮到的调用不出现在聊天里
+        #expect(messages.map(\.role) == [.system, .assistant])
+        #expect(messages[0].toolCall?.outcome?.status == .denied)
+    }
+
+    @Test("审批没有人回应：不执行，也不再要求别的操作")
+    func unansweredApproval() async throws {
+        let write = MockTool(name: "write_file", safetyLevel: .needsConfirmation)
+        registry.register(write)
+        ai.streamingResponses = [reply(call("w", "write_file")), reply(call("again", "write_file")), reply(text: "Waiting for you.")]
+
+        let useCase = makeUseCase()
+        let asked = LockedBox(0)
+        useCase.onToolCallNeedsConfirmation = { _ in
+            asked.withValue { $0 += 1 }
+            return .expired
+        }
+        let messages = try await useCase.execute(userMessage: "go", conversationHistory: [], serverContext: "")
+
+        #expect(asked.value == 1)
+        #expect(write.executeCalled == 0)
+        #expect(try results(inRequest: 1)["w"] == ToolResultText.unanswered)
+        #expect(messages.last?.content == "Waiting for you.")
+    }
+
+    @Test("参数不是合法 JSON、没传完、工具不存在：不执行，说明原因")
+    func unusableCalls() async throws {
+        let read = MockTool(name: "read_file")
+        registry.register(read)
+        let broken = ToolCall(id: "broken", toolName: "read_file", argumentsJSON: Data("{".utf8), explanation: "")
+        var truncated = broken
+        truncated.truncatedByMaxTokens = true
+        ai.streamingResponses = [
+            [.toolCall(broken), .toolCall(call("unknown", "no_such_tool")), .done],
+            [.toolCall(truncated), .done],
+            reply(text: "done"),
+        ]
+        _ = try await makeUseCase().execute(userMessage: "go", conversationHistory: [], serverContext: "")
+
+        #expect(read.executeCalled == 0)
+        let first = try results(inRequest: 1)
+        #expect(first["broken"]?.contains("not a valid JSON object") == true)
+        #expect(first["unknown"]?.contains("Available tools: read_file") == true)
+        #expect(ai.callHistory[2].message == ExecuteNaturalLanguageCommandUseCase.truncatedToolCallOutput)
+    }
+
+    // MARK: - 说的话和推理
+
+    @Test("先说的话单独成一条消息，推理跟着它；没说话时推理跟着第一个调用")
+    func interimText() async throws {
+        registry.register(MockTool(name: "read_file"))
+        ai.streamingResponses = [
+            [.reasoning("r1")] + reply(call("a"), text: "Checking."),
+            [.reasoning("r2")] + reply(call("b"), call("c")),
+            reply(text: "Done."),
+        ]
+        let messages = try await makeUseCase().execute(userMessage: "go", conversationHistory: [], serverContext: "")
+        #expect(messages.map(\.role) == [.assistant, .command, .command, .command, .assistant])
+        #expect(messages.map(\.reasoningContent) == ["r1", nil, "r2", nil, nil])
+        #expect(messages[0].content == "Checking.")
+    }
+
+    @Test("界面按顺序得知每一步：排队、开始、输出、结束，然后是结果")
+    func stepEvents() async throws {
+        registry.register(MockTool(name: "write_file", safetyLevel: .needsConfirmation, executeResult: ToolExecutionResult(output: "ok")))
+        ai.streamingResponses = [reply(call("a", "write_file"), text: "Writing."), reply(text: "Done.")]
+        var log: [String] = []
+        let useCase = makeUseCase()
+        useCase.onToolCallNeedsConfirmation = { _ in .approvedOnce }
+        useCase.onToolStep = { event in
+            switch event {
+            case .planned(let calls): log.append("planned \(calls.count)")
+            case .awaitingApproval(let call): log.append("approval \(call.id)")
+            case .running(let call): log.append("running \(call.id)")
+            case .output(_, let text): log.append("output \(text)")
+            case .ended(let id): log.append("ended \(id)")
+            }
+        }
+        useCase.onIntermediateMessage = { log.append("message \($0.role.rawValue)") }
+        _ = try await useCase.execute(userMessage: "go", conversationHistory: [], serverContext: "")
+        #expect(log == [
+            "planned 1", "message assistant", "approval a", "running a", "output ok", "ended a", "message command", "message assistant",
+        ])
+    }
+
+    // MARK: - 何时停下
+
+    @Test("同样的调用反复得到同样的结果：第 3 次提醒，第 5 次停下")
+    func repeatedCalls() async throws {
+        let read = MockTool(name: "read_file", executeResult: ToolExecutionResult(output: "same"))
+        registry.register(read)
+        ai.streamingResponses = (0..<5).map { reply(call("c\($0)", "read_file", ["path": "/a"])) } + [reply(text: "Giving up.")]
+        let messages = try await makeUseCase().execute(userMessage: "go", conversationHistory: [], serverContext: "")
+
+        #expect(read.executeCalled == 5)
+        #expect(try results(inRequest: 2)["c1"] == "same")
+        #expect(try results(inRequest: 3)["c2"]?.contains("returned the same result 3 times") == true)
+        // 提醒只给模型看
+        #expect(messages.filter { $0.role == .command }.allSatisfy { $0.toolOutput == "same" && $0.resultForModel == nil })
+        #expect(messages.last?.content == "Giving up.")
+    }
+
+    @Test("命中禁止规则后不再执行任何工具；模型坚持调用时给出说明后结束")
+    func blockedCommandEndsToolUse() async throws {
+        let run = MockTool(name: "execute_ssh_command", safetyLevel: .forbidden)
+        let read = MockTool(name: "read_file")
+        registry.register(run)
+        registry.register(read)
+        ai.streamingResponses = [
+            reply(call("x", "execute_ssh_command", ["command": "rm -rf /"]), call("a")),
+            reply(call("b")), reply(call("c")), reply(text: "never requested"),
+        ]
+        let messages = try await makeUseCase().execute(userMessage: "go", conversationHistory: [], serverContext: "")
+
+        #expect(run.executeCalled + read.executeCalled == 0)
+        #expect(ai.callHistory.count == 3)
+        #expect(messages.count == 2)
+        #expect(messages[0].toolCall?.outcome?.status == .blocked)
+        #expect(messages[1].systemMessageType == .error)
+        #expect(try results(inRequest: 2)["b"]?.hasPrefix("NOT RUN") == true)
+    }
+
+    @Test("提问后结束，等用户回答；后面的调用不执行")
+    func askUserEndsTheRun() async throws {
+        let read = MockTool(name: "read_file")
+        registry.register(read)
+        registry.register(AskUserTool())
+        ai.streamingResponses = [reply(call("q", AskUserTool.toolName, ["question": "Which one?"]), call("a"))]
+        let messages = try await makeUseCase().execute(userMessage: "go", conversationHistory: [], serverContext: "")
+        #expect(read.executeCalled == 0)
+        #expect(ai.callHistory.count == 1)
+        #expect(messages.map(\.content) == ["Which one?"])
+    }
+
+    @Test("执行途中停止：留下这一步和已有的输出")
+    func cancelledStep() async throws {
+        let tool = EndlessTool()
+        registry.register(tool)
+        ai.streamingResponses = [reply(call("a", "execute_ssh_command", ["command": "sleep 60"]))]
+        let useCase = makeUseCase()
+        let task = Task { try await useCase.execute(userMessage: "go", conversationHistory: [], serverContext: "") }
+        while !tool.hasStarted.value { try await Task.sleep(for: .milliseconds(5)) }
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+
+        let step = try #require(useCase.recordedMessages.last)
+        #expect(step.toolCall?.outcome?.status == .cancelled)
+        #expect(step.toolOutput == "halfway")
+    }
+
+    @Test("技能激活后提示已加载")
+    func skillNotice() async throws {
+        registry.register(MockTool(name: "activate_skill", executeResult: ToolExecutionResult(output: #"{"status":"activated","displayName":"Docker"}"#)))
+        ai.streamingResponses = [reply(call("a", "activate_skill")), reply(text: "ok")]
+        let messages = try await makeUseCase().execute(userMessage: "go", conversationHistory: [], serverContext: "")
+        #expect(messages.map(\.systemMessageType) == [nil, .skillLoaded, nil])
+    }
+
+    // MARK: - 内容超长
+
+    private func longHistory(results: Int) -> [Message] {
+        [Message(role: .user, content: "earlier")] + (0..<results).map { index in
+            Message(role: .command, content: "", toolCall: call("old\(index)"), toolOutput: String(repeating: "x", count: 5_000))
+        }
+    }
+
+    @Test("模型说内容太长：缩短旧输出后再试一次")
+    func recoversFromOverflow() async throws {
+        let overflow = AIServiceError.apiError(statusCode: 400, message: "This model's maximum context length is 1000 tokens")
+        ai.streamingResponses = [[.error(overflow)], reply(text: "ok")]
+        let messages = try await makeUseCase().execute(userMessage: "go", conversationHistory: longHistory(results: 11), serverContext: "")
+        #expect(messages.last?.content == "ok")
+        #expect(ai.callHistory.count == 2)
+        #expect(try results(inRequest: 0)["old1"]?.count == 5_000)
+        #expect(try results(inRequest: 1)["old1"]?.hasPrefix("[Older read_file output shortened") == true)
+        #expect(try results(inRequest: 1)["old10"]?.count == 5_000)
+    }
+
+    @Test("没有可以缩短的内容时，把错误告诉用户")
+    func overflowWithNothingToShorten() async throws {
+        ai.streamingResponses = [[.error(AIServiceError.apiError(statusCode: 413, message: "too large"))], reply(text: "ok")]
+        await #expect(throws: AIServiceError.self) {
+            try await makeUseCase().execute(userMessage: "go", conversationHistory: [], serverContext: "")
+        }
+        #expect(ai.callHistory.count == 1)
+    }
+}

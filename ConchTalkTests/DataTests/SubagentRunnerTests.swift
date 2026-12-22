@@ -46,6 +46,22 @@ struct SubagentRunnerTests {
         #expect(ai.callHistory.first?.message?.contains("you are explorer") == true)
     }
 
+    @Test("没有得出结论就停下时，不把中途说的话当结论")
+    func interimTextIsNotAConclusion() async {
+        let ai = MockAIService()
+        // 问完用户就结束，没有最后的回复
+        let blocked = StreamingDelta.toolCall(TestFixtures.makeToolCall(toolName: "execute_ssh_command"))
+        ai.streamingResponses = Array(repeating: [.content("Let me look."), blocked, .done], count: 20)
+        let runner = makeRunner(
+            aiService: ai,
+            baseTools: [MockTool(name: "execute_ssh_command", safetyLevel: .forbidden)],
+            registry: SubagentRegistry(preloaded: [def("explorer")])
+        )
+        let results = await runner.run(tasks: [SubagentTask(subagentType: "explorer", prompt: "find auth")])
+        #expect(results[0].succeeded == false)
+        #expect(results[0].outcome.isEmpty)
+    }
+
     @Test("未知角色返回失败结果，不抛错")
     func unknownRole() async {
         let ai = MockAIService()
@@ -288,8 +304,8 @@ struct SubagentDispatchHandlerTests {
         }
     }
 
-    @Test("解析 tasks 并生成卡片消息与汇总输出")
-    func handleBuildsMessagesAndOutput() async {
+    @Test("解析 tasks 并汇总结论")
+    func handleBuildsOutput() async {
         let runner = StubRunner(results: [
             SubagentResult(subagentName: "explorer", task: "find auth", outcome: "auth in a.swift", succeeded: true, errorSummary: nil)
         ])
@@ -298,11 +314,8 @@ struct SubagentDispatchHandlerTests {
             toolName: "dispatch_subagent",
             arguments: ["tasks": [["subagent_type": "explorer", "prompt": "find auth"]]]
         )
-        let out = await SubagentDispatchHandler.handle(toolCall: call, reasoning: nil, runner: runner)
-        #expect(out.messages.count == 1)
-        #expect(out.messages[0].role == .command)
-        #expect(out.messages[0].toolCall == nil)
-        #expect(out.messages[0].toolOutput == "auth in a.swift")
+        let out = await SubagentDispatchHandler.handle(toolCall: call, runner: runner)
+        #expect(out.succeeded)
         #expect(out.output.contains("explorer"))
         #expect(out.output.contains("auth in a.swift"))
     }
@@ -311,8 +324,8 @@ struct SubagentDispatchHandlerTests {
     func handleEmptyTasks() async {
         let runner = StubRunner(results: [])
         let call = TestFixtures.makeToolCall(id: "d2", toolName: "dispatch_subagent", arguments: ["tasks": [] as [Any]])
-        let out = await SubagentDispatchHandler.handle(toolCall: call, reasoning: nil, runner: runner)
-        #expect(out.messages.isEmpty)
+        let out = await SubagentDispatchHandler.handle(toolCall: call, runner: runner)
+        #expect(!out.succeeded)
         #expect(out.output.contains("ERROR"))
     }
 
@@ -330,7 +343,6 @@ struct SubagentDispatchHandlerTests {
 
         _ = await SubagentDispatchHandler.handle(
             toolCall: call,
-            reasoning: nil,
             runner: runner
         )
 
@@ -346,7 +358,8 @@ struct SubagentDispatchHandlerTests {
             id: "d3", toolName: "dispatch_subagent",
             arguments: ["tasks": [["subagent_type": "ghost", "prompt": "x"]]]
         )
-        let out = await SubagentDispatchHandler.handle(toolCall: call, reasoning: nil, runner: runner)
+        let out = await SubagentDispatchHandler.handle(toolCall: call, runner: runner)
         #expect(out.output.contains("Unknown subagent type: ghost"))
+        #expect(!out.succeeded)
     }
 }

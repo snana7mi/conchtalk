@@ -8,18 +8,12 @@ import Foundation
 nonisolated struct SuggestAgentConnectionTool: ToolProtocol, @unchecked Sendable {
     let name = "suggest_agent_connection"
     let description = """
-        Connect to a coding agent. Call this tool IMMEDIATELY when the user asks to use an agent — \
-        do NOT run any exploratory commands (no checking configs, versions, directories, etc.) beforehand. \
-        This opens a confirmation dialog for the user to approve direct connection. \
-        IMPORTANT: Do NOT use for Docker operations (docker exec, etc.) — use execute_ssh_command instead. \
-        Working directory handling for coding agents (opencode, gemini, kimi, qwen, claude, codex): \
-        (1) If the user specified a path, pass it as 'cwd'. \
-        (2) Otherwise, call 'list_directory' on the home directory ONCE, then pass the result as 'directories'. \
-        Do NOT run any other commands — just list_directory then this tool. \
-        For non-coding agents (openclaw), omit cwd and directories. \
-        If the agent was just installed, call 'refresh_capabilities' first. \
-        For retries, call again with the same agent. \
-        This is the ONLY way to connect — never suggest SSH commands or CLI invocation.
+        Open a dialog where the user can connect directly to a coding agent on this server \
+        (opencode, gemini, kimi, openclaw, qwen, claude or codex). \
+        Call it right away when the user asks to use one of these agents: the app itself detects \
+        installed agents and lets the user browse for a working directory, so no commands are needed first. \
+        Pass 'cwd' only when the user named a directory. This is the only way to connect; do not suggest \
+        SSH commands or running the agent's CLI instead. Not for Docker: use execute_ssh_command for docker exec.
         """
 
     let parametersSchema: [String: Any] = [
@@ -36,15 +30,6 @@ nonisolated struct SuggestAgentConnectionTool: ToolProtocol, @unchecked Sendable
             "cwd": [
                 "type": "string",
                 "description": "Working directory path extracted from user's conversation context (absolute path on the remote server). Only for coding agents."
-            ] as [String: String],
-            "directories": [
-                "type": "array",
-                "items": ["type": "string"] as [String: String],
-                "description": "Directory names under the home directory, obtained from list_directory tool. Provided when user did not specify a path, so the client can show a directory browser. Only for coding agents."
-            ] as [String: Any],
-            "home_path": [
-                "type": "string",
-                "description": "The home directory path used when calling list_directory to obtain the directories list. Required when 'directories' is provided."
             ] as [String: String],
         ] as [String: Any],
         "required": [] as [String]
