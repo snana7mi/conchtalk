@@ -594,14 +594,7 @@ actor NIOSSHClient: SSHClientProtocol {
 
     /// 通过 SFTP 将数据写入远端文件。先写同目录临时文件，保留原模式与属主后再原子替换。
     func sftpWriteFile(path: String, data: Data) async throws {
-        try await writeAtomically(path: path) { sftp, temporaryPath in
-            try await sftp.withFile(
-                filePath: temporaryPath,
-                flags: [.write, .create, .truncate]
-            ) { file in
-                try await file.write(ByteBuffer(data: data))
-            }
-        }
+        try await sftpWriteFileChunked(path: path, data: data) { _, _ in }
     }
 
     /// 只读取文件前缀，避免为了判断二进制而把整个文件拉进内存。
@@ -670,9 +663,11 @@ actor NIOSSHClient: SSHClientProtocol {
             ) { file in
                 var offset = 0
                 while offset < data.count {
+                    // 用户停止或到了时限，不再传剩下的
+                    try Task.checkCancellation()
                     let end = min(offset + chunkSize, data.count)
                     let chunk = data[offset..<end]
-                    try await file.write(ByteBuffer(data: Data(chunk)))
+                    try await file.write(ByteBuffer(data: Data(chunk)), at: UInt64(offset))
                     offset = end
                     await onProgress(Int64(offset), totalSize)
                 }
@@ -696,6 +691,7 @@ actor NIOSSHClient: SSHClientProtocol {
                 try await body(sftp, temporaryPath)
                 await Self.applyPreservedAttributes(on: sftp, at: temporaryPath, from: original)
             }
+            try Task.checkCancellation()
             _ = try await execute(
                 command: AtomicRemoteWrite.replaceCommand(temporaryPath: temporaryPath, destination: path),
                 timeout: 30,

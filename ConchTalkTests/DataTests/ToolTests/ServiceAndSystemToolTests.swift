@@ -186,7 +186,7 @@ struct UploadFileToolTests {
     @Test("上传时限随文件大小增加")
     func timeLimitGrowsWithFileSize() {
         let small = FileAttachment(fileName: "s", fileSize: 1, mimeType: "", data: Data(count: 1))
-        let large = FileAttachment(fileName: "l", fileSize: 0, mimeType: "", data: Data(count: 32 * 1024 * 1000))
+        let large = FileAttachment(fileName: "l", fileSize: 0, mimeType: "", data: Data(count: 8 * 1024 * 1000))
         let attachments = [small, large]
         #expect(sut.executionTimeLimit(arguments: ["filename": "s", "_attachments": attachments]) == 120)
         #expect(sut.executionTimeLimit(arguments: ["filename": "l", "_attachments": attachments]) == 1000)

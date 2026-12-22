@@ -28,11 +28,11 @@ nonisolated struct UploadFileTool: ToolProtocol, @unchecked Sendable {
         .needsConfirmation
     }
 
-    /// 大文件加慢网络可能要传很久，按每秒至少 32 KB 估算。
+    /// 大文件加慢网络可能要传很久，按每秒至少 8 KB 估算。
     func executionTimeLimit(arguments: [String: Any]) -> TimeInterval {
         let attachments = arguments["_attachments"] as? [FileAttachment] ?? []
         let size = attachments.first { $0.fileName == arguments["filename"] as? String }?.data.count ?? 0
-        return max(120, TimeInterval(size) / (32 * 1024))
+        return max(120, TimeInterval(size) / (8 * 1024))
     }
 
     func execute(arguments: [String: Any], sshClient: SSHClientProtocol) async throws -> ToolExecutionResult {
