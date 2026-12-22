@@ -228,3 +228,5 @@ ConchTalk 当前声明的直接 Swift Package 依赖如下：
 ## 项目许可证
 
 本项目使用 **Apache License 2.0** 开源。详见 [LICENSE](./LICENSE)。
+
+版权所有 © 2026 REVU Limited Liability Company

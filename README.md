@@ -242,6 +242,8 @@ Special thanks to [LINUX.DO](https://linux.do) for providing a promotion platfor
 
 This project is licensed under the **Apache License 2.0**. See [LICENSE](./LICENSE) for details.
 
+Copyright © 2026 REVU Limited Liability Company
+
 ## Chinese Documentation
 
 For Chinese documentation, see [zh.md](./zh.md).
