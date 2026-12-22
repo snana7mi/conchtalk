@@ -4,12 +4,20 @@ import Foundation
 /// OpenAIStreamParser：
 /// 正文和推理立即交出；工具调用的参数是一小段一小段来的，收完才交出。
 nonisolated struct OpenAIStreamParser: StreamResponseParser {
+    let source: ProviderReplay.Source
+
     private var calls: [(id: String?, name: String?, args: String)] = []
     /// 服务商给的 index 对应 `calls` 里的哪一个。
     private var positions: [Int: Int] = [:]
+    /// 附在调用上的内容，按 `calls` 里的位置存。Gemini 的签名在这里，下一步不带回去会被拒绝。
+    private var extraContent: [Int: [String: Any]] = [:]
     private var finishReason: String?
     private var producedText = false
     private(set) var isFinished = false
+
+    init(source: ProviderReplay.Source) {
+        self.source = source
+    }
 
     var isComplete: Bool {
         if isFinished || finishReason != nil { return true }
@@ -48,6 +56,13 @@ nonisolated struct OpenAIStreamParser: StreamResponseParser {
     mutating func finish() -> [StreamingDelta] {
         guard !isFinished else { return [] }
         isFinished = true
+        var toolCalls = toolCalls
+        if !toolCalls.isEmpty, !extraContent.isEmpty {
+            let items = extraContent.sorted { $0.key < $1.key }.map { position, content -> [String: Any] in
+                ["id": calls[position].id ?? "", OpenAIFormatStrategy.extraContentKey: content]
+            }
+            toolCalls[0].replay = ProviderReplay(source: source, items: items)
+        }
         var deltas = toolCalls.map(StreamingDelta.toolCall)
         if deltas.isEmpty, finishReason == "length" {
             deltas.append(.content(OpenAIFormatStrategy.truncationNotice(hadText: producedText)))
@@ -75,6 +90,7 @@ nonisolated struct OpenAIStreamParser: StreamResponseParser {
         }
 
         if let id { calls[position].id = id }
+        if let content = chunk[OpenAIFormatStrategy.extraContentKey] as? [String: Any] { extraContent[position] = content }
         guard let function = chunk["function"] as? [String: Any] else { return }
         if let name = function["name"] as? String, !name.isEmpty {
             // 清理开源模型可能泄漏的特殊 token 后缀（如 <|channel|>、<|end|> 等）

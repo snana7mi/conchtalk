@@ -89,6 +89,24 @@ struct AgenticLoopIntegrationTests {
         #expect(result.finalText.contains("MANGO-3390"), "应读到第二个文件里的内容：\(result.finalText)")
     }
 
+    // MARK: - 思考力度
+
+    /// 开启思考后，各家都要求把上一步的思考或签名带回去，否则第二次请求会被拒绝。
+    @Test("每一档思考力度都能带着工具结果继续", .timeLimit(.minutes(2)), arguments: [AIThinkingLevel.low, .medium, .high])
+    func continuesAfterThinking(level: AIThinkingLevel) async throws {
+        let config = try #require(IntegrationTestConfig.load())
+        defer { IntegrationTestConfig.cleanupAISettings() }
+        let sshClient = try await config.connectSSH()
+        defer { Task { await sshClient.disconnect() } }
+
+        UserDefaults.standard.set(level.rawValue, forKey: "aiThinkingLevel")
+        let hostname = try await sshClient.execute(command: "cat /etc/hostname")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = try await run("Read /etc/hostname with a tool, then reply with only the hostname.", config: config, sshClient: sshClient)
+        #expect(!result.commands.isEmpty)
+        #expect(result.finalText.contains(hostname), "\(result.finalText)")
+    }
+
     // MARK: - aiRespectsToolSafety
 
     /// 验证 ExecuteSSHCommandTool 的安全分级对不同命令的判定正确性。

@@ -174,6 +174,7 @@ nonisolated struct IntegrationTestConfig: Sendable, Codable {
         defaults.removeObject(forKey: "aiEndpointURL")
         defaults.removeObject(forKey: "aiModelName")
         defaults.removeObject(forKey: "aiAPIFormat")
+        defaults.removeObject(forKey: "aiThinkingLevel")
     }
 
     /// 创建并连接 SSH，同时返回 NIOSSHClient 和底层 Citadel SSHClient。

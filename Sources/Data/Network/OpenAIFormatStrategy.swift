@@ -10,6 +10,11 @@ nonisolated struct OpenAIFormatStrategy: APIFormatStrategy {
     let reasoningEffort: String?
     /// 端点拒绝过、不再发送的参数。
     private(set) var rejectedParameters: Set<String> = []
+    /// 端点要求工具调用带签名，而历史里的签名丢了，要补上占位值。
+    private(set) var fillsMissingSignatures = false
+
+    /// 服务商附在工具调用上的内容。Gemini 的兼容接口把签名放在这里。
+    static let extraContentKey = "extra_content"
 
     init(reasoningEffort: String? = nil) {
         self.reasoningEffort = reasoningEffort
@@ -32,7 +37,7 @@ nonisolated struct OpenAIFormatStrategy: APIFormatStrategy {
         toolDefinitions: [[String: Any]]
     ) throws -> Data {
         var body: [String: Any] = [
-            "messages": Self.sanitizedMessages(messages),
+            "messages": outgoing(messages),
             "stream": true,
         ]
         if !model.isEmpty { body["model"] = model }
@@ -49,7 +54,7 @@ nonisolated struct OpenAIFormatStrategy: APIFormatStrategy {
         reasoningEffort: String?
     ) throws -> Data {
         var body: [String: Any] = [
-            "messages": Self.sanitizedMessages(messages),
+            "messages": outgoing(messages),
             "stream": false,
         ]
         if !model.isEmpty { body["model"] = model }
@@ -60,11 +65,28 @@ nonisolated struct OpenAIFormatStrategy: APIFormatStrategy {
     }
 
     /// 剔除消息上的私有键（`_` 前缀，如 Anthropic thinking 块），避免严格的兼容端点报未知字段。
-    static func sanitizedMessages(_ messages: [[String: Any]]) -> [[String: Any]] {
+    /// 模型上一步附在工具调用上的内容放回原处。
+    private func outgoing(_ messages: [[String: Any]]) -> [[String: Any]] {
         messages.map { message in
-            guard message.keys.contains(where: { $0.hasPrefix("_") }) else { return message }
-            return message.filter { !$0.key.hasPrefix("_") }
+            var result = message.filter { !$0.key.hasPrefix("_") }
+            if let calls = message["tool_calls"] as? [[String: Any]], !calls.isEmpty {
+                result["tool_calls"] = restored(calls, from: message[MessageBuilder.providerItemsKey] as? [[String: Any]] ?? [])
+            }
+            return result
         }
+    }
+
+    private func restored(_ calls: [[String: Any]], from items: [[String: Any]]) -> [[String: Any]] {
+        var calls = calls
+        for index in calls.indices {
+            let item = items.first { $0["id"] as? String == calls[index]["id"] as? String }
+            calls[index][Self.extraContentKey] = item?[Self.extraContentKey]
+        }
+        // 每次回复只有第一个调用必须有签名
+        if fillsMissingSignatures, calls[0][Self.extraContentKey] == nil {
+            calls[0][Self.extraContentKey] = ["google": ["thought_signature": GeminiFormatStrategy.placeholderSignature]]
+        }
+        return calls
     }
 
     // MARK: - 被拒绝的参数
@@ -77,6 +99,11 @@ nonisolated struct OpenAIFormatStrategy: APIFormatStrategy {
             return OpenAIResponsesFormatStrategy(reasoningEffort: reasoningEffort)
         }
         guard status == 400 else { return nil }
+        if !fillsMissingSignatures, text.contains("thought_signature") || text.contains("thought signature") {
+            var adjusted = self
+            adjusted.fillsMissingSignatures = true
+            return adjusted
+        }
         guard let parameter = ["reasoning_effort", "max_tokens", "temperature"].first(where: {
             text.contains($0) && !rejectedParameters.contains($0)
         }) else { return nil }
@@ -98,7 +125,7 @@ nonisolated struct OpenAIFormatStrategy: APIFormatStrategy {
     // MARK: - 响应
 
     func makeStreamParser(source: ProviderReplay.Source) -> any StreamResponseParser {
-        OpenAIStreamParser()
+        OpenAIStreamParser(source: source)
     }
 
     func parseNonStreamingContent(from data: Data) throws -> String {

@@ -132,6 +132,9 @@ nonisolated struct GeminiFormatStrategy: APIFormatStrategy {
         return text
     }
 
+    /// 签名丢了，或者是别的模型发起的调用时，Google 规定用这个值代替。
+    static let placeholderSignature = "skip_thought_signature_validator"
+
     /// 响应里模型的输出。
     static func parts(of response: [String: Any]) -> [[String: Any]] {
         let candidate = (response["candidates"] as? [[String: Any]])?.first
@@ -202,9 +205,9 @@ private nonisolated struct GeminiConversation {
         }
         // 原始输出里已经包含这次回复的文字和工具调用
         if let original = message[MessageBuilder.providerItemsKey] as? [[String: Any]] { parts = original }
-        // 每次回复的第一个调用必须有签名。签名丢了，或者是别的模型发起的调用，用 Google 规定的占位值
+        // 每次回复的第一个调用必须有签名
         if let first = parts.firstIndex(where: { $0["functionCall"] != nil }), parts[first]["thoughtSignature"] == nil {
-            parts[first]["thoughtSignature"] = "skip_thought_signature_validator"
+            parts[first]["thoughtSignature"] = GeminiFormatStrategy.placeholderSignature
         }
         sentCallIDs.formUnion(parts.compactMap { ($0["functionCall"] as? [String: Any])?["id"] as? String })
         return parts

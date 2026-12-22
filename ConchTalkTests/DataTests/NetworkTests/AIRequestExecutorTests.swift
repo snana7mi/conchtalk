@@ -70,6 +70,58 @@ struct AIRequestExecutorTests {
         #expect((callID == "a1B2c3D4e") == (format == .openAI))
     }
 
+    // MARK: - Gemini 兼容接口的签名
+
+    /// 一次回复里的两个调用，只有第一个带签名，和 Gemini 返回的一样。
+    private func signedStep(signature: String?) -> [Message] {
+        ["a", "b"].map { id in
+            var call = TestFixtures.makeToolCall(id: id, toolName: "read_file", arguments: ["path": "/" + id])
+            call.responseID = "1"
+            if id == "a", let signature {
+                call.replay = ProviderReplay(source: makeRequest().config.replaySource, items: [
+                    ["id": "a", "extra_content": ["google": ["thought_signature": signature]]],
+                ])
+            }
+            return Message(role: .command, content: "", toolCall: call, toolOutput: "ok")
+        }
+    }
+
+    /// 请求里每个工具调用带的签名，没有的是 nil。
+    private func signatures(in request: [String: Any]) throws -> [String?] {
+        let messages = try #require(request["messages"] as? [[String: Any]])
+        #expect(!messages.contains { $0.keys.contains { $0.hasPrefix("_") } })
+        return messages.flatMap { $0["tool_calls"] as? [[String: Any]] ?? [] }.map {
+            (($0["extra_content"] as? [String: Any])?["google"] as? [String: String])?["thought_signature"]
+        }
+    }
+
+    @Test("签名原样带回；轮次结束或换了模型就不再发")
+    func returnsSignatures() async throws {
+        let open = [Message(role: .user, content: "go")] + signedStep(signature: "s1")
+        #expect(try signatures(in: await run([Self.hello], request: makeRequest(history: open)).requests[0]) == ["s1", nil])
+
+        let finished = open + [Message(role: .assistant, content: "Done."), Message(role: .user, content: "next")]
+        #expect(try signatures(in: await run([Self.hello], request: makeRequest(history: finished)).requests[0]) == [nil, nil])
+
+        let elsewhere = makeRequest(endpoint: "https://other.example.com/v1", history: open)
+        #expect(try signatures(in: await run([Self.hello], request: elsewhere).requests[0]) == [nil, nil])
+    }
+
+    @Test("签名丢了或失效时，被拒绝后换成占位值再发", arguments: [nil, "stale"])
+    func replacesSignatures(signature: String?) async throws {
+        let refused = ScriptedAPI.Reply.http(status: 400, body: signature == nil
+            ? #"[{"error":{"code":400,"message":"Function call is missing a thought_signature in functionCall parts."}}]"#
+            : #"[{"error":{"code":400,"message":"Thought signature is not valid."}}]"#)
+        let request = makeRequest(history: [Message(role: .user, content: "go")] + signedStep(signature: signature))
+        let refusals = signature == nil ? 1 : 2
+        let result = await run(Array(repeating: refused, count: refusals) + [Self.hello], request: request)
+
+        #expect(result.deltas == ["Hello", "done"])
+        #expect(result.requests.count == refusals + 1)
+        #expect(try signatures(in: result.requests[0]) == [signature, nil])
+        #expect(try signatures(in: try #require(result.requests.last)) == [GeminiFormatStrategy.placeholderSignature, nil])
+    }
+
     // MARK: - 重试
 
     @Test("服务商暂时处理不了时重试", arguments: [408, 429, 500, 502, 503, 529])
@@ -302,8 +354,10 @@ struct ServerSentEventParserTests {
 
 @Suite("OpenAIStreamParser")
 struct OpenAIStreamParserTests {
+    private static let source = ProviderReplay.Source(format: "openai", endpoint: "https://api.example.com/v1", model: "test-model")
+
     private func parse(_ chunks: [String]) throws -> (deltas: [StreamingDelta], isComplete: Bool) {
-        var parser = OpenAIStreamParser()
+        var parser = OpenAIStreamParser(source: Self.source)
         var deltas: [StreamingDelta] = []
         for chunk in chunks {
             let json = try #require(JSONSerialization.jsonObject(with: Data(chunk.utf8)) as? [String: Any])
@@ -346,6 +400,24 @@ struct OpenAIStreamParserTests {
         ])
         let ids = calls(anonymous.deltas).map(\.id)
         #expect(ids.count == 2 && Set(ids).count == 2 && ids.allSatisfy { !$0.isEmpty })
+    }
+
+    @Test("Gemini 的签名和调用一起留下来，不管在哪一段里到达")
+    func keepsSignatures() throws {
+        let result = calls(try parse([
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"one","arguments":""},"extra_content":{"google":{"thought_signature":"s1"}}}]}}]}"#,
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}},{"index":1,"id":"b","function":{"name":"two","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ]).deltas)
+        let replay = try #require(result.first?.replay)
+        #expect(replay.source == Self.source)
+        #expect(replay.items.map { $0["id"] as? String } == ["a"])
+        #expect(((replay.items[0]["extra_content"] as? [String: Any])?["google"] as? [String: String])?["thought_signature"] == "s1")
+        #expect(result.last?.replay == nil)
+
+        let plain = calls(try parse([
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"one","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+        ]).deltas)
+        #expect(plain.count == 1 && plain[0].replay == nil)
     }
 
     @Test("推理字段两种名字都认；安全策略拦下时给出说明；错误事件")

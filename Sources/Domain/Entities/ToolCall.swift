@@ -71,6 +71,7 @@ nonisolated extension ToolCall {
 
 /// ProviderReplay：
 /// OpenAI Responses 和 Gemini 要求把模型上一步的输出原样带回，其中有加密的思考和签名。
+/// Gemini 的兼容接口只需要带回附在工具调用上的签名。
 /// 换一种协议、端点或模型就会失效，所以记下来源，只在来源相同时发回。
 nonisolated struct ProviderReplay: Sendable, Equatable {
     /// 产生这段输出的协议、端点和模型。
