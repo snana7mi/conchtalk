@@ -172,6 +172,10 @@ extension ChatViewModel {
 
         // 清理直连会话（通过 DirectSessionCoordinator）
         if directSessionCoordinator.hasActiveSession {
+            // 事件已经没有人处理，代理做到一半的这一轮在这里保存
+            let unfinished = directSessionCoordinator.takeUnfinishedTurn()
+            messages = messages.filter { !$0.isLoading } + unfinished
+            try? await store.addMessages(unfinished, toServer: serverID)
             await directSessionCoordinator.disconnect(messages: messages)
         }
 

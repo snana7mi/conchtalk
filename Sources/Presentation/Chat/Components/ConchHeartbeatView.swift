@@ -1,9 +1,12 @@
 /// 文件说明：ConchHeartbeatView，海螺心跳动画，在命令执行等待输出时显示。
 import SwiftUI
 
-/// ConchHeartbeatView：海螺 + 音频均衡器条动画。
-/// 用于指示 SSH 命令正在后台执行，尚未产生输出。
+/// ConchHeartbeatView：海螺 + 音频均衡器条动画，加上已经运行的时间。
+/// 用于指示工具正在执行，没有新输出时也看得出没有卡住。
 struct ConchHeartbeatView: View {
+    /// 开始执行的时间。
+    let since: Date
+
     var body: some View {
         HStack(spacing: 6) {
             Text("\u{1F41A}")
@@ -16,9 +19,12 @@ struct ConchHeartbeatView: View {
             }
             .frame(height: 16)
 
-            Text(String(localized: "Running...", bundle: LanguageSettings.currentBundle))
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            TimelineView(.periodic(from: since, by: 1)) { context in
+                let elapsed = ToolStep.format(context.date.timeIntervalSince(since).rounded(.down))
+                Text(verbatim: String(localized: "Running...", bundle: LanguageSettings.currentBundle) + " " + elapsed)
+            }
+            .font(.caption.monospacedDigit())
+            .foregroundStyle(.secondary)
         }
     }
 }

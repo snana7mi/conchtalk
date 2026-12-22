@@ -150,15 +150,35 @@ nonisolated struct ClaudeToolResultBody: Decodable, Sendable {
     let content: [ClaudeToolResultContent]?
 }
 
-nonisolated struct ClaudeToolResultContent: Decodable, Sendable {
+nonisolated struct ClaudeToolResultContent: Sendable {
     let type: String
     let toolUseId: String?
     let content: String?
+    var isError = false
+}
 
+nonisolated extension ClaudeToolResultContent: Decodable {
     private enum CodingKeys: String, CodingKey {
         case type
         case toolUseId = "tool_use_id"
         case content
+        case isError = "is_error"
+    }
+
+    /// `content` 可能是文本，也可能是内容块数组（子代理、图片、MCP 工具的结果）；数组里只取文本。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        type = try container.decode(String.self, forKey: .type)
+        toolUseId = try container.decodeIfPresent(String.self, forKey: .toolUseId)
+        isError = (try? container.decodeIfPresent(Bool.self, forKey: .isError)) ?? false
+        switch try container.decodeIfPresent(AnyCodableJSON.self, forKey: .content) {
+        case .string(let text): content = text
+        case .array(let blocks):
+            content = blocks.compactMap { block in
+                if case .object(let fields) = block { fields["text"]?.stringValue } else { nil }
+            }.joined(separator: "\n")
+        default: content = nil
+        }
     }
 }
 

@@ -15,18 +15,23 @@ private struct StreamingMessageBubbleView: View {
     let viewModel: ChatViewModel
     let agentType: AgentType?
     let presentationState: DirectModePresentationState
+    let showsAvatar: Bool
+    let onOpenStep: (ToolStep) -> Void
 
     var body: some View {
         MessageBubbleView(
             message: message,
             liveContentText: viewModel.activeContentText.isEmpty ? nil : viewModel.activeContentText,
-            liveToolOutput: viewModel.liveToolOutput,
+            activeSteps: viewModel.activeSteps,
+            isRetrying: viewModel.isRetrying,
             agentStreamEvents: viewModel.agentStreamEvents,
             isAgentExecuting: viewModel.isAgentExecuting,
             serverIconImage: viewModel.serverIconImage,
             agentType: agentType,
             modeColors: presentationState.modeColors,
-            presentationState: presentationState
+            presentationState: presentationState,
+            showsAvatar: showsAvatar,
+            onOpenStep: onOpenStep
         )
     }
 }
@@ -270,6 +275,8 @@ struct ChatMessageListView: View {
     @State private var bubbleLiveOverscroll: CGFloat = 0
     /// 键盘显示期间禁用底部 clear-context 手势，避免收键盘时误触发。
     @State private var isKeyboardVisible: Bool = false
+    /// 正在查看详情的工具步骤。放在列表上，新消息让那一行滚出屏幕时详情不会跟着关闭。
+    @State private var openedStep: ToolStep?
     /// 使用 ScrollPosition 精确控制滚动锚点，避免 defaultScrollAnchor 在键盘弹出时导致布局跳变。
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
 
@@ -294,13 +301,16 @@ struct ChatMessageListView: View {
 
                         if !message.isLoading,
                            let reasoning = message.reasoningContent, !reasoning.isEmpty {
+                            let precedesStep = message.toolCall != nil
                             HStack {
                                 ThinkingBubbleView(
                                     reasoningContent: reasoning,
-                                    isLiveStreaming: false
+                                    isLiveStreaming: false,
+                                    isCompact: precedesStep
                                 )
-                                Spacer(minLength: 60)
+                                Spacer(minLength: precedesStep ? 0 : 60)
                             }
+                            .padding(.leading, precedesStep ? 48 : 0)
                             .opacity(isBeforeBreak ? 0.6 : 1.0)
                             .id("thinking-\(message.id)")
                         }
@@ -315,7 +325,9 @@ struct ChatMessageListView: View {
                                 message: message,
                                 viewModel: viewModel,
                                 agentType: viewModel.directModePresentation.chatMode.agentType,
-                                presentationState: viewModel.directModePresentation
+                                presentationState: viewModel.directModePresentation,
+                                showsAvatar: !viewModel.idsWithoutAvatar.contains(message.id),
+                                onOpenStep: { openedStep = $0 }
                             )
                             .opacity(isBeforeBreak ? 0.6 : 1.0)
                             .id(message.id)
@@ -327,6 +339,8 @@ struct ChatMessageListView: View {
                                 agentType: nil,
                                 modeColors: viewModel.directModePresentation.modeColors,
                                 presentationState: viewModel.directModePresentation,
+                                showsAvatar: !viewModel.idsWithoutAvatar.contains(message.id),
+                                onOpenStep: { openedStep = $0 },
                                 onServerAvatarTap: onServerAvatarTap,
                                 onAnswerQuestion: viewModel.answerableQuestionMessageID == message.id
                                     ? { answer in
@@ -436,6 +450,10 @@ struct ChatMessageListView: View {
             default:
                 retractingProgress = nil
             }
+        }
+        .sheet(item: $openedStep) { step in
+            ToolStepDetailView(step: step)
+                .presentationDetents([.medium, .large])
         }
         .overlay {
             ScrollTriggerView(viewModel: viewModel, scrollPosition: $scrollPosition, isNearBottom: isNearBottom)

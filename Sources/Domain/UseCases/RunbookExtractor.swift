@@ -72,7 +72,7 @@ nonisolated enum RunbookExtractor {
     private static func isMeaningful(_ message: Message) -> Bool {
         switch message.role {
         case .user, .assistant, .command:
-            return true
+            return !message.isDirectAgentStep
         case .system:
             return message.systemMessageType == .error || message.systemMessageType == .commandDenied
         }

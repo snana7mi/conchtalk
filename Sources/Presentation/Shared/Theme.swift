@@ -12,7 +12,6 @@ enum Theme {
     static let destructiveColor = Color.red
     static let safeColor = Color.green
     static let reasoningBubbleColor = Color.purple.opacity(0.05)
-    static let deniedBubbleColor = Color.red.opacity(0.1)
 
     // Terminal
     static let terminalBackground = Color(white: 0.08)

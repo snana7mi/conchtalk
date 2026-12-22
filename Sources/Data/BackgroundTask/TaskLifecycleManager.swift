@@ -192,6 +192,8 @@ final class TaskLifecycleManager {
             finalState.isStreaming = false
             finalState.isReasoningActive = false
             finalState.isContextCompressing = false
+            finalState.isRetrying = false
+            finalState.activeSteps = []
             finalState.pendingToolCall = nil
             finalState.confirmationDeadline = nil
             finalState.pendingAgentConnection = false

@@ -141,6 +141,85 @@ struct ChatViewModelDirectModeBindingTests {
         #expect(vm.messages.last?.content == "hello")
     }
 
+    @Test("代理的一轮结束后，步骤和回复按顺序留在聊天里并保存")
+    func handleEvent_turnReadyKeepsSteps() async throws {
+        let store = try ChatViewModelTestSupport.makeInMemoryStore()
+        let server = TestFixtures.makeServer()
+        try await store.saveServer(server)
+        let vm = ChatViewModelTestSupport.makeViewModel(server: server, store: store)
+        let source = MessageSource.directAgent(agentName: "Codex")
+
+        await vm.handleDirectSessionEvent(.messageReady(Message(role: .user, content: "fix it", source: source)))
+        await vm.handleDirectSessionEvent(.lifecycleChanged(.executing))
+        let step = AgentStreamEvent.tool(AgentToolStep(id: "1", name: "Bash", status: .completed, output: "ok"))
+        await vm.handleDirectSessionEvent(.streamUpdate(step))
+        #expect(vm.agentStreamEvents.count == 1)
+
+        let turn = [AgentStreamEvent.text("Looking."), step, .text("Fixed.")].messages(source: source)
+        await vm.handleDirectSessionEvent(.turnReady(turn))
+
+        #expect(vm.messages.map(\.content) == ["fix it", "Looking.", "Bash", "Fixed."])
+        #expect(!vm.messages.contains { $0.isLoading })
+        #expect(vm.agentStreamEvents.isEmpty)
+        let saved = try await store.fetchMessages(forServer: server.id)
+        #expect(saved.map(\.content) == ["fix it", "Looking.", "Bash", "Fixed."])
+        #expect(saved.map(\.source) == Array(repeating: source, count: 4))
+        #expect(saved[2].toolCall?.outcome?.status == .succeeded)
+    }
+
+    @Test("上一轮剩下的事件不会出现在下一轮里")
+    func handleEvent_nextQuestionStartsClean() async throws {
+        let store = try ChatViewModelTestSupport.makeInMemoryStore()
+        let vm = ChatViewModelTestSupport.makeViewModel(server: TestFixtures.makeServer(), store: store)
+        await vm.handleDirectSessionEvent(.streamUpdate(.text("late")))
+
+        await vm.handleDirectSessionEvent(.messageReady(Message(role: .user, content: "next", source: .directAgent(agentName: "Codex"))))
+        #expect(vm.agentStreamEvents.isEmpty)
+    }
+
+    @Test("代理执行时不能清空上下文")
+    func contextBreakWaitsForTheAgent() async throws {
+        let store = try ChatViewModelTestSupport.makeInMemoryStore()
+        let vm = ChatViewModelTestSupport.makeViewModel(server: TestFixtures.makeServer(), store: store)
+        #expect(vm.canTriggerContextBreak)
+        await vm.handleDirectSessionEvent(.lifecycleChanged(.executing))
+        #expect(!vm.canTriggerContextBreak)
+        await vm.handleDirectSessionEvent(.lifecycleChanged(.connected))
+        #expect(vm.canTriggerContextBreak)
+    }
+
+    @Test("关闭聊天时保存代理做到一半的这一轮")
+    func closeSession_savesTheUnfinishedTurn() async throws {
+        let store = try ChatViewModelTestSupport.makeInMemoryStore()
+        let server = TestFixtures.makeServer()
+        try await store.saveServer(server)
+        let vm = ChatViewModelTestSupport.makeViewModel(server: server, store: store)
+        let probes = SessionProbePool()
+        let (coordinator, _) = makeCoordinator(
+            outcomes: [.success(displayName: "Codex", promptBehavior: .waitForDisconnect)], probes: probes
+        )
+        // 换上测试用的协调器后没有人消费它的事件，与断开连接时的情形一致
+        vm.directSessionCoordinator = coordinator
+        await coordinator.connect(agent: AgentInfo(type: .codex, path: "/usr/bin/codex", version: nil), cwd: "/w")
+        coordinator.sendPrompt("go")
+        try await waitUntil(timeout: .seconds(2)) { coordinator.state.lifecycle == .executing }
+        for _ in 0..<200 {
+            if await probes.firstSession() != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await probes.firstSession()?.emit(.toolCall(ToolCallUpdate(
+            toolCallId: "1", status: .inProgress, title: "npm test", kind: .execute
+        )))
+        try await waitUntil(timeout: .seconds(2)) { !coordinator.state.accumulatedEvents.isEmpty }
+
+        await vm.closeSession()
+
+        let saved = try await store.fetchMessages(forServer: server.id)
+        #expect(saved.map(\.content) == ["npm test"])
+        #expect(saved.first?.toolCall?.outcome?.status == .cancelled)
+        #expect(coordinator.state.lifecycle == .idle)
+    }
+
     @Test("handleDirectSessionEvent lifecycleChanged idle 清除 processing 和 agentStreamEvents")
     func handleEvent_lifecycleIdleClearsState() async throws {
         let store = try ChatViewModelTestSupport.makeInMemoryStore()

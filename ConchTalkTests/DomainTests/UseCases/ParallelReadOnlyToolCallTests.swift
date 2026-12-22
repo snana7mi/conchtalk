@@ -58,11 +58,11 @@ struct ParallelReadOnlyToolCallTests {
         let ai = MockAIService()
         let registry = MockToolRegistry()
         registry.register(ProbeTool(name: "read_file", safety: .safe, probe: probe, delay: .milliseconds(200)))
-        registry.register(ProbeTool(name: "grep", safety: .safe, probe: probe, delay: .milliseconds(200)))
+        registry.register(ProbeTool(name: "grep_files", safety: .safe, probe: probe, delay: .milliseconds(200)))
         let useCase = ExecuteNaturalLanguageCommandUseCase(aiService: ai, sshClient: MockSSHClient(), toolRegistry: registry)
 
         ai.streamingResponses = [
-            [.toolCall(call("read_file", "a")), .toolCall(call("grep", "b")), .toolCall(call("read_file", "c")), .done],
+            [.toolCall(call("read_file", "a")), .toolCall(call("grep_files", "b")), .toolCall(call("read_file", "c")), .done],
             [.content("summary"), .done],
         ]
         let clock = ContinuousClock()
@@ -124,13 +124,13 @@ struct ParallelReadOnlyToolCallTests {
         let registry = MockToolRegistry()
         registry.register(MockTool(name: "execute_ssh_command", safetyLevel: .needsConfirmation))
         registry.register(MockTool(name: "custom_tool", safetyLevel: .safe))
-        registry.register(MockTool(name: "glob", safetyLevel: .safe))
+        registry.register(MockTool(name: "find_files", safetyLevel: .safe))
         let useCase = ExecuteNaturalLanguageCommandUseCase(aiService: MockAIService(), sshClient: MockSSHClient(), toolRegistry: registry)
         #expect(!useCase.isParallelSafe(call("execute_ssh_command", "rm")), "被判定为写的命令不并行")
         #expect(!useCase.isParallelSafe(call("custom_tool", "c")), "非白名单工具不并行")
         #expect(!useCase.isParallelSafe(call("ask_user", "q")))
-        #expect(useCase.isParallelSafe(call("glob", "g")))
-        var truncated = call("glob", "t")
+        #expect(useCase.isParallelSafe(call("find_files", "g")))
+        var truncated = call("find_files", "t")
         truncated.truncatedByMaxTokens = true
         #expect(!useCase.isParallelSafe(truncated))
     }

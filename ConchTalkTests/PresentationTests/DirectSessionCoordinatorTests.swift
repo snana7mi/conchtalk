@@ -124,13 +124,9 @@ struct DirectSessionCoordinatorTests {
         #expect(hasStreamUpdate)
         #expect(hasMessageReady)
 
-        // 验证 messageReady 包含用户和助手消息
-        let readyMessages = events.compactMap { event -> ConchTalk.Message? in
-            if case .messageReady(let msg) = event { return msg }
-            return nil
-        }
-        #expect(readyMessages.contains { $0.role == .user && $0.content == "hello" })
-        #expect(readyMessages.contains { $0.role == ConchTalk.Message.MessageRole.assistant && $0.content == "reply" })
+        // 用户的消息先发出，代理的整轮回复在结束时一起发出
+        #expect(readyMessages(in: events).map(\.content) == ["hello"])
+        #expect(turns(in: events).map { $0.map(\.content) } == [["reply"]])
 
         collectTask.cancel()
     }
@@ -200,17 +196,143 @@ struct DirectSessionCoordinatorTests {
         await coordinator.sendPromptAndWait("Hi")
         try? await Task.sleep(for: .milliseconds(100))
 
-        let assistantMessages = events.compactMap { event -> ConchTalk.Message? in
-            if case .messageReady(let msg) = event, msg.role == .assistant { return msg }
-            return nil
-        }
-
-        #expect(assistantMessages.contains {
-            $0.content == "partial reply" && $0.reasoningContent == "thinking"
-        })
-        #expect(assistantMessages.contains { $0.content.hasPrefix("Error:") } == false)
+        let turn = try #require(turns(in: events).first)
+        #expect(turn.map(\.content) == ["partial reply"])
+        #expect(turn.first?.reasoningContent == "thinking")
+        #expect(!readyMessages(in: events).contains { $0.content.hasPrefix("Error:") })
 
         collectTask.cancel()
+    }
+
+    // MARK: - 一轮里的步骤
+
+    private func readyMessages(in events: [DirectSessionEvent]) -> [ConchTalk.Message] {
+        events.compactMap { if case .messageReady(let message) = $0 { message } else { nil } }
+    }
+
+    private func turns(in events: [DirectSessionEvent]) -> [[ConchTalk.Message]] {
+        events.compactMap { if case .turnReady(let turn) = $0 { turn } else { nil } }
+    }
+
+    private func text(_ text: String) -> SessionUpdate {
+        .agentMessageChunk(.text(TextContent(text: text)))
+    }
+
+    private func toolCall(_ id: String, _ command: String) -> SessionUpdate {
+        .toolCall(ToolCallUpdate(
+            toolCallId: id, status: .inProgress, title: command, kind: .execute,
+            rawInput: AnyCodable(["command": command] as [String: any Sendable])
+        ))
+    }
+
+    private func finished(_ id: String) -> SessionUpdate {
+        .toolCallUpdate(ToolCallUpdateDetails(toolCallId: id, status: .completed, rawOutput: AnyCodable("ok")))
+    }
+
+    /// 连接、发一条消息，返回这期间的全部事件。
+    /// - Parameter whileRunning: 代理执行到一半时要做的事；为空时等这一轮自己结束。
+    private func run(
+        _ behavior: PromptBehavior,
+        whileRunning: ((DirectSessionCoordinator, FakeDirectAgentSession) async throws -> Void)? = nil
+    ) async throws -> (events: [DirectSessionEvent], coordinator: DirectSessionCoordinator) {
+        let (coordinator, pool) = makeCoordinator(outcomes: [.success(displayName: "Codex", promptBehavior: behavior)])
+        var events: [DirectSessionEvent] = []
+        let collectTask = Task {
+            for await event in coordinator.events { events.append(event) }
+        }
+        defer { collectTask.cancel() }
+
+        await coordinator.connect(agent: AgentInfo(type: .codex, path: "/usr/bin/codex", version: nil), cwd: "/w")
+        if let whileRunning {
+            let session = try await waitForFirstSession(pool)
+            coordinator.sendPrompt("go")
+            try await whileRunning(coordinator, session)
+        } else {
+            await coordinator.sendPromptAndWait("go")
+        }
+        // 事件由另一个任务收集，等它追上
+        try await Task.sleep(for: .milliseconds(100))
+        return (events, coordinator)
+    }
+
+    /// 等协调器收到会话发出的更新。
+    private func waitForEvents(_ count: Int, in coordinator: DirectSessionCoordinator) async throws {
+        for _ in 0..<200 where coordinator.state.accumulatedEvents.count < count {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(coordinator.state.accumulatedEvents.count == count)
+    }
+
+    @Test("代理的步骤和它说的话按发生的顺序留下来")
+    func turnKeepsStepsInOrder() async throws {
+        let (events, coordinator) = try await run(.stream([
+            text("Checking."), toolCall("1", "npm test"), finished("1"), text("All green."),
+        ]))
+        let turn = try #require(turns(in: events).first)
+        #expect(turns(in: events).count == 1)
+        #expect(turn.map(\.role) == [.assistant, .command, .assistant])
+        #expect(turn.map(\.content) == ["Checking.", "npm test", "All green."])
+        #expect(turn[1].toolCall?.outcome?.status == .succeeded)
+        #expect(turn[1].toolOutput == "ok")
+        #expect(coordinator.state.accumulatedEvents.isEmpty)
+        #expect(coordinator.state.lifecycle == .connected)
+    }
+
+    @Test("只执行了步骤、什么也没说时补一句收尾的话")
+    func silentTurnGetsAClosingLine() async throws {
+        let (events, _) = try await run(.stream([toolCall("1", "ls"), finished("1")]))
+        #expect(turns(in: events).first?.map(\.content) == ["ls", "Done"])
+    }
+
+    @Test("取消时留下已经做的步骤，没做完的标为已取消")
+    func cancelKeepsWhatWasDone() async throws {
+        let (events, coordinator) = try await run(.waitForDisconnect) { coordinator, session in
+            await session.emit(self.toolCall("1", "ls"))
+            await session.emit(self.finished("1"))
+            await session.emit(self.toolCall("2", "sleep 60"))
+            try await self.waitForEvents(2, in: coordinator)
+            coordinator.cancelPrompt()
+        }
+        #expect(turns(in: events).count == 1)
+        #expect(turns(in: events).first?.map { $0.toolCall?.outcome?.status } == [.succeeded, .cancelled])
+        #expect(!readyMessages(in: events).contains { $0.role == .assistant })
+        #expect(coordinator.state.lifecycle == .connected)
+    }
+
+    @Test("主动断开时留下这一轮，摘要里也有代理说过的话")
+    func disconnectKeepsTheTurn() async throws {
+        var summary: String?
+        let (events, _) = try await run(.waitForDisconnect) { coordinator, session in
+            await session.emit(self.text("Found the cause."))
+            await session.emit(self.toolCall("1", "npm test"))
+            try await self.waitForEvents(2, in: coordinator)
+            summary = await coordinator.disconnect()
+        }
+        #expect(turns(in: events).map { $0.map(\.content) } == [["Found the cause.", "npm test"]])
+        #expect(turns(in: events).first?.last?.toolCall?.outcome?.status == .cancelled)
+        #expect(summary?.contains("Codex: Found the cause.") == true)
+        // 摘要给 ConchTalk 的模型看，只写说过的话，不写步骤
+        #expect(summary?.contains("npm test") == false)
+    }
+
+    @Test("连接中断时，没有结果的步骤标为连接中断")
+    func lostConnectionIsNotReportedAsCancelled() async throws {
+        let (events, coordinator) = try await run(.waitForDisconnect) { coordinator, session in
+            await session.emit(self.toolCall("1", "npm test"))
+            try await self.waitForEvents(1, in: coordinator)
+            await session.loseConnection()
+            for _ in 0..<200 where coordinator.state.lifecycle != .idle { try await Task.sleep(for: .milliseconds(10)) }
+        }
+        #expect(turns(in: events).count == 1)
+        #expect(turns(in: events).first?.first?.toolCall?.outcome?.status == .connectionLost)
+        #expect(coordinator.state.lifecycle == .idle)
+    }
+
+    @Test("说到一半报错时，已有的内容和错误都显示")
+    func errorAfterPartialOutputIsShown() async throws {
+        let (events, _) = try await run(.stream([text("Working on it.")], error: TestSessionError(message: "quota exceeded")))
+        #expect(turns(in: events).map { $0.map(\.content) } == [["Working on it."]])
+        #expect(readyMessages(in: events).last?.content == "Error: quota exceeded")
     }
 
     @Test("disconnect 将协调器重置为 idle")
@@ -345,7 +467,8 @@ struct DirectSessionCoordinatorTests {
         #expect(coordinator.isConnectingToAgent)
         #expect(coordinator.connectingAgentType == .codex)
 
-        connectTask.cancel()
+        // 连接在协调器自己的任务里进行，取消外面这层不起作用，会等满 60 秒
+        coordinator.cancelConnecting()
         await connectTask.value
     }
 

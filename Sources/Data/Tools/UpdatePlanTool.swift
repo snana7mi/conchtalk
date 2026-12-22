@@ -71,6 +71,15 @@ nonisolated struct AgentPlanUpdate: Equatable, Sendable {
         "Plan updated (\(completedCount)/\(entries.count) completed). It is shown to the user; keep it current as you work."
     }
 
+    /// 把直连代理的计划写成 update_plan 调用，保存后能按同样的清单显示。
+    static func toolCall(showing entries: [AgentPlanEntry]) -> ToolCall? {
+        let steps = entries.map { entry in
+            ["step": entry.title, "status": entry.status.flatMap { allowedStatuses.contains($0) ? $0 : nil } ?? "pending"]
+        }
+        guard !steps.isEmpty, let data = try? JSONSerialization.data(withJSONObject: ["plan": steps]) else { return nil }
+        return ToolCall(id: UUID().uuidString, toolName: UpdatePlanTool.toolName, argumentsJSON: data, explanation: UpdatePlanTool.toolName)
+    }
+
     static func parse(_ arguments: [String: Any]) -> Result<AgentPlanUpdate, ParseError> {
         guard let raw = arguments["plan"] as? [Any], !raw.isEmpty else {
             return .failure(ParseError(message: "'plan' must be a non-empty array of {step, status}."))

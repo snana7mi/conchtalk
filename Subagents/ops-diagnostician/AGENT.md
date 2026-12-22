@@ -1,7 +1,7 @@
 ---
 name: ops-diagnostician
 description: Diagnoses remote service/system state via read-only probing. Use to investigate why a service is failing or a host is unhealthy.
-tools: execute_ssh_command, read_file, grep
+tools: execute_ssh_command, poll_background_command, read_file, find_files, grep_files
 metadata:
   displayName: 运维诊断
 ---

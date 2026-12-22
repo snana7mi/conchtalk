@@ -35,7 +35,7 @@ ConchTalk currently supports two ways to work:
 1. **Your own AI API**
    Configure your own endpoint, API key, and model. OpenAI-compatible and Anthropic-style APIs are supported. There is no ConchTalk-hosted fallback.
 2. **Direct agent mode**
-   If a compatible agent is already available on the remote server, ConchTalk can connect to it directly over SSH — no daemon or relay service is installed on your server. Reconnecting within 14 days resumes the previous agent session (ACP `session/resume` or `session/load`, Claude Code `--resume`, Codex `thread/resume`); clearing the context starts a fresh one. When an ACP agent reports `usage_update`, the direct-mode sheet shows how much of the agent's context window is in use. When an agent requests tool approval via `session/request_permission` (ACP), `control_request` / `can_use_tool` (Claude Code, launched with `--permission-prompt-tool stdio`), or `item/commandExecution/requestApproval` / `item/fileChange/requestApproval` (Codex app-server, threads started with `approvalPolicy: on-request`), the app shows a permission dialog and responds with the ACP-compliant `outcome`/`optionId` (auto-denied after 300 seconds with no action).
+   If a compatible agent is already available on the remote server, ConchTalk can connect to it directly over SSH — no daemon or relay service is installed on your server. Reconnecting within 14 days resumes the previous agent session (ACP `session/resume` or `session/load`, Claude Code `--resume`, Codex `thread/resume`); clearing the context starts a fresh one. When an ACP agent reports `usage_update`, the direct-mode sheet shows how much of the agent's context window is in use. The agent's tool calls stay in the chat after each turn, in the same form as ConchTalk's own steps, and are left out of what ConchTalk's own model sees. When an agent requests tool approval via `session/request_permission` (ACP), `control_request` / `can_use_tool` (Claude Code, launched with `--permission-prompt-tool stdio`), or `item/commandExecution/requestApproval` / `item/fileChange/requestApproval` (Codex app-server, threads started with `approvalPolicy: on-request`), the app shows a permission dialog and responds with the ACP-compliant `outcome`/`optionId` (auto-denied after 300 seconds with no action).
 
 The current codebase includes built-in support or detection for agents such as:
 
@@ -64,6 +64,7 @@ None of these flows passes through a ConchTalk account, gateway, relay, or cloud
 - Connect to servers using password or SSH key authentication
 - Confirm a server's SHA256 host key on first connection, compare old and new fingerprints when the key changes, and review or delete known host keys in Settings
 - Execute AI-planned multi-step tasks with tool calls
+- Follow every step in the chat: each tool call shows what it is for, the actual command or path, how it ended (exit code, timed out, not approved, connection lost, …) and how long it took. Running steps show the elapsed time and live output, queued steps and steps waiting for your approval are listed too, failed steps show the end of their output, and file edits show a diff. Tap a step to read and copy the full command and output
 - Save a finished conversation as a runbook Skill, run it again from the list, or start it from Siri and Shortcuts. The replay still goes through the normal per-server approval flow
 - Dispatch parallel subagents for specialized, context-isolated subtasks
 - Run the same task on every server in a group. Work is parallel under the same concurrency limit as subagents, each server still asks for its own approval, and the result is a per-server comparison
@@ -101,8 +102,8 @@ Core tools include:
 - `write_file`
 - `edit_file`
 - `rollback_file` (restore the session snapshot taken before the latest `write_file` / `edit_file` on that path)
-- `glob`
-- `grep`
+- `find_files`
+- `grep_files`
 - `upload_file`
 - `web_search` (only exposed when enabled with an API key for the selected search provider)
 - `web_fetch`
@@ -190,6 +191,7 @@ Key runtime paths:
 - **AI agent loop**: `ExecuteNaturalLanguageCommandUseCase` drives the cycle of model response → tool call → tool result → next model response
 - **Subagent orchestration**: `dispatch_subagent` is intercepted in the agent loop and run by `SubagentRunner`, which executes roles defined under `Subagents/` with bounded concurrency, restricted tool registries (no nested dispatch), and confirmation requests serialized through `SubagentApprovalGate`
 - **Tool execution path**: tool calls are checked by `ToolSafetyGate` and executed through `StreamingToolExecutor` when streaming is supported
+- **Steps in the chat**: the agent loop reports `ToolStepEvent`s that update the running `ActiveToolStep`s in `TaskStreamingStateStore`; finished calls are saved with their `ToolOutcome`. Direct agents' tool calls are normalized to `AgentToolStep` and saved as the same kind of message, so both use one `ToolStepView`
 - **SSH execution**: remote commands run through isolated exec channels rather than a shared persistent shell state
 - **Background task management**: `TaskExecutionCoordinator` orchestrates task queuing, execution, approval continuations, and post-processing; `PerServerTaskQueue` manages per-server FIFO queues; `LiveActivityManager` starts a Live Activity to extend background runtime and surface task status on the Lock Screen and Dynamic Island; a native 30-second background task acts as fallback
 - **Direct agent mode**: `DirectAgentSession` routes connections to Claude Code, Codex, or ACP-based agents depending on agent type; tool permission requests from the agent surface a user approval dialog with ACP-compliant responses

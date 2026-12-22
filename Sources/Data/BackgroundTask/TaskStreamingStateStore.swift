@@ -7,7 +7,10 @@ import Foundation
 nonisolated struct TaskStreamingState {
     var activeReasoningText: String = ""
     var activeContentText: String = ""
-    var liveToolOutput: String? = nil
+    /// 这一轮里还没有结果的工具调用。
+    var activeSteps: [ActiveToolStep] = []
+    /// 与 AI 服务的连接出了问题，正在重试。
+    var isRetrying: Bool = false
     var isStreaming: Bool = false
     var isReasoningActive: Bool = false
     var pendingToolCall: ToolCall? = nil

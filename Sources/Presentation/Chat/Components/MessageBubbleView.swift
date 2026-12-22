@@ -5,13 +5,18 @@ import SwiftUI
 struct MessageBubbleView: View {
     let message: Message
     var liveContentText: String? = nil
-    var liveToolOutput: String? = nil
+    var activeSteps: [ActiveToolStep] = []
+    var isRetrying: Bool = false
     var agentStreamEvents: [AgentStreamEvent] = []
     var isAgentExecuting: Bool = false
     var serverIconImage: Image? = nil
     var agentType: AgentType? = nil
     var modeColors: Theme.ModeColors = Theme.normalMode
     var presentationState: DirectModePresentationState? = nil
+    /// 接在同一方的话或步骤后面时为 false。正式的回复总是显示头像。
+    var showsAvatar: Bool = true
+    /// 点按已结束的工具步骤时打开详情。
+    var onOpenStep: ((ToolStep) -> Void)? = nil
     /// 点击服务器头像的回调
     var onServerAvatarTap: (() -> Void)? = nil
     /// ask_user 问题卡片的选项点选回调（仅最新且可回答的问题传入）。
@@ -23,7 +28,11 @@ struct MessageBubbleView: View {
         case .user:
             userBubble
         case .assistant:
-            assistantBubble
+            if message.isLoading, agentStreamEvents.isEmpty, !stepsInProgress.isEmpty {
+                activeStepsBubble
+            } else {
+                assistantBubble
+            }
         case .command:
             commandBubble
         case .system:
@@ -78,6 +87,20 @@ struct MessageBubbleView: View {
         }
     }
 
+    @ViewBuilder
+    private func avatar(isVisible: Bool) -> some View {
+        if isVisible {
+            contextualAvatar
+        } else {
+            Color.clear.frame(width: 40, height: 0)
+        }
+    }
+
+    /// 还没有内容，只显示加载动画或重试提示。
+    private var isWaiting: Bool {
+        message.isLoading && agentStreamEvents.isEmpty && (liveContentText ?? "").isEmpty
+    }
+
     // MARK: - User Message (right-aligned, blue)
     private var userBubble: some View {
         HStack(alignment: .top, spacing: 8) {
@@ -102,7 +125,7 @@ struct MessageBubbleView: View {
     // MARK: - Assistant Message (left-aligned, gray)
     private var assistantBubble: some View {
         HStack(alignment: .top, spacing: 8) {
-            contextualAvatar
+            avatar(isVisible: showsAvatar || !isWaiting)
             VStack(alignment: .leading, spacing: 6) {
                 if let directAgentLabel {
                     HStack(spacing: 6) {
@@ -124,14 +147,9 @@ struct MessageBubbleView: View {
                         AgentStreamView(
                             events: agentStreamEvents,
                             isExecuting: isAgentExecuting,
-                            accentColor: modeColors.accentColor
+                            accentColor: modeColors.accentColor,
+                            onOpenStep: onOpenStep
                         )
-                    } else if let toolOutput = liveToolOutput, !toolOutput.isEmpty {
-                        // 有输出 — 显示输出 + 海螺心跳（表示命令仍在运行）
-                        VStack(alignment: .leading, spacing: 8) {
-                            toolOutputView(toolOutput)
-                            ConchHeartbeatView()
-                        }
                     } else if let content = liveContentText, !content.isEmpty {
                         // 流式输出使用 Text，避免逐字重解析 markdown 的性能问题
                         Text(content)
@@ -142,13 +160,16 @@ struct MessageBubbleView: View {
                             .background(modeColors.agentBubbleColor)
                             .overlay { assistantBubbleOutline }
                             .clipShape(RoundedRectangle(cornerRadius: Theme.bubbleCornerRadius))
-                    } else if liveToolOutput != nil {
-                        // liveToolOutput == "" — 工具刚启动，无输出，仅显示海螺心跳
-                        ConchHeartbeatView()
-                            .padding(Theme.bubblePadding)
-                            .background(modeColors.agentBubbleColor)
-                            .overlay { assistantBubbleOutline }
-                            .clipShape(RoundedRectangle(cornerRadius: Theme.bubbleCornerRadius))
+                    } else if isRetrying {
+                        Label(
+                            String(localized: "Connection problem, retrying…", bundle: LanguageSettings.currentBundle),
+                            systemImage: "arrow.clockwise"
+                        )
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(Theme.bubblePadding)
+                        .background(modeColors.agentBubbleColor)
+                        .clipShape(RoundedRectangle(cornerRadius: Theme.bubbleCornerRadius))
                     } else {
                         loadingDots
                     }
@@ -163,27 +184,9 @@ struct MessageBubbleView: View {
                 }
             }
             .shadow(color: bubbleShadowColor, radius: isDirectStyled ? 12 : 0, y: 4)
-            Spacer(minLength: 28)
+            // 步骤卡片和保存后的一样宽，右边不留空
+            if agentStreamEvents.isEmpty { Spacer(minLength: 28) }
         }
-    }
-
-    /// 工具执行过程中的实时输出视图（终端风格）。
-    private func toolOutputView(_ output: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "terminal")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            ScrollView {
-                Text(output)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .frame(maxHeight: 200)
-        }
-        .padding(Theme.bubblePadding)
-        .background(Color.primary.opacity(0.05))
-        .clipShape(RoundedRectangle(cornerRadius: Theme.bubbleCornerRadius))
     }
 
     private var loadingDots: some View {
@@ -207,25 +210,60 @@ struct MessageBubbleView: View {
         .clipShape(RoundedRectangle(cornerRadius: Theme.bubbleCornerRadius))
     }
 
-    // MARK: - Command Message (expandable)
+    // MARK: - 工具步骤
+
     private var commandBubble: some View {
-        HStack(alignment: .top, spacing: 8) {
-            contextualAvatar
+        stepRow {
             if let toolCall = message.toolCall, let plan = AgentPlanUpdate.from(toolCall: toolCall) {
                 PlanChecklistView(entries: plan.entries, note: plan.explanation, compact: false)
             } else if let toolCall = message.toolCall, let question = UserQuestion.from(toolCall: toolCall) {
                 UserQuestionCardView(question: question, onSelect: onAnswerQuestion)
+            } else if message.toolCall != nil {
+                SavedStepRow(message: message, onOpen: onOpenStep).equatable()
             } else {
-                CommandDetailView(message: message)
+                Text(message.content)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
+        }
+    }
+
+    /// 计划清单和问题有自己的卡片，不在进行中的步骤里重复显示。
+    private var stepsInProgress: [ActiveToolStep] {
+        activeSteps.filter { $0.call.toolName != UpdatePlanTool.toolName && $0.call.toolName != AskUserTool.toolName }
+    }
+
+    /// 已经开始的步骤全部显示，排队的只显示前几个。
+    private var activeStepsBubble: some View {
+        let queued = stepsInProgress.filter { $0.phase == .waiting }
+        // 只多出一个时直接显示，提示本身也占一行
+        let hidden = Set(queued.dropFirst(queued.count == 4 ? 4 : 3).map(\.id))
+        return stepRow {
+            VStack(alignment: .leading, spacing: Theme.messageSpacing) {
+                ForEach(stepsInProgress.filter { !hidden.contains($0.id) }) { ToolStepView(step: ToolStep($0)) }
+                if !hidden.isEmpty {
+                    Text(String(localized: "\(hidden.count) more steps queued", bundle: LanguageSettings.currentBundle))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 10)
+                }
+            }
+        }
+    }
+
+    private func stepRow(@ViewBuilder content: () -> some View) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            avatar(isVisible: showsAvatar)
+            content()
         }
     }
 
     // MARK: - System Message (centered, with icon/color by type)
     @ViewBuilder
     private var systemBubble: some View {
-        if message.systemMessageType == .commandDenied {
-            deniedBubble
+        if message.systemMessageType == .commandDenied, message.toolCall != nil {
+            commandBubble
         } else if message.systemMessageType == .skillLoaded {
             skillLoadedBubble
         } else {
@@ -268,58 +306,6 @@ struct MessageBubbleView: View {
             } else {
                 skillLoadedVisible = true
             }
-        }
-    }
-
-    // MARK: - Denied Bubble (left-aligned, red)
-    private var deniedBubble: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.red)
-                    .font(.caption)
-                Text(String(localized: "Command Rejected", bundle: LanguageSettings.currentBundle))
-                    .font(.callout)
-                    .fontWeight(.medium)
-                    .foregroundStyle(.red)
-            }
-
-            if let toolCall = message.toolCall {
-                deniedDetailView(for: toolCall)
-            }
-        }
-        .padding(Theme.bubblePadding)
-        .background(Theme.deniedBubbleColor)
-        .clipShape(RoundedRectangle(cornerRadius: Theme.bubbleCornerRadius))
-    }
-
-    /// 被拒绝命令的详情视图，显示工具名和命令内容。
-    @ViewBuilder
-    private func deniedDetailView(for toolCall: ToolCall) -> some View {
-        let args = try? toolCall.decodedArguments()
-
-        switch toolCall.toolName {
-        case "execute_ssh_command":
-            if let command = args?["command"] as? String {
-                HStack {
-                    Text("$")
-                        .foregroundStyle(.red.opacity(0.6))
-                    Text(command)
-                        .textSelection(.enabled)
-                        .strikethrough(true, color: .red.opacity(0.5))
-                }
-                .font(Theme.commandFont)
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.red.opacity(0.05))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-            }
-        default:
-            Text(toolCall.explanation)
-                .font(Theme.commandFont)
-                .foregroundStyle(.secondary)
-                .strikethrough(true, color: .red.opacity(0.5))
-                .padding(8)
         }
     }
 

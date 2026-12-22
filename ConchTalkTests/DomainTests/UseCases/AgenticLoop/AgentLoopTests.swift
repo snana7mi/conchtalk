@@ -131,7 +131,7 @@ struct AgentLoopTests {
         #expect(messages[0].content == "Checking.")
     }
 
-    @Test("界面按顺序得知每一步：排队、开始、输出、结束，然后是结果")
+    @Test("界面按顺序得知每一步：排队、等待批准、开始、输出，然后是结果")
     func stepEvents() async throws {
         registry.register(MockTool(name: "write_file", safetyLevel: .needsConfirmation, executeResult: ToolExecutionResult(output: "ok")))
         ai.streamingResponses = [reply(call("a", "write_file"), text: "Writing."), reply(text: "Done.")]
@@ -144,13 +144,13 @@ struct AgentLoopTests {
             case .awaitingApproval(let call): log.append("approval \(call.id)")
             case .running(let call): log.append("running \(call.id)")
             case .output(_, let text): log.append("output \(text)")
-            case .ended(let id): log.append("ended \(id)")
+            case .skipped(let id): log.append("skipped \(id)")
             }
         }
         useCase.onIntermediateMessage = { log.append("message \($0.role.rawValue)") }
         _ = try await useCase.execute(userMessage: "go", conversationHistory: [], serverContext: "")
         #expect(log == [
-            "planned 1", "message assistant", "approval a", "running a", "output ok", "ended a", "message command", "message assistant",
+            "planned 1", "message assistant", "approval a", "running a", "output ok", "message command", "message assistant",
         ])
     }
 

@@ -16,11 +16,21 @@ struct ChatDerivedState {
     /// 最后一条 contextBreak 消息在 messages 数组中的索引。
     let lastContextBreakIndex: Int?
 
+    /// 接在同一方的话或步骤后面的步骤和加载行，不重复显示头像。
+    let idsWithoutAvatar: Set<UUID>
+
     /// 从消息列表计算派生状态。
     init(messages: [Message]) {
-        self.displayMessages = messages.filter {
+        let visible = messages.filter {
             $0.systemMessageType != .aiContext
         }
+        self.displayMessages = visible
+        self.idsWithoutAvatar = Set(zip(visible, visible.dropFirst()).compactMap { previous, message in
+            guard previous.toolCall != nil || previous.role == .assistant,
+                  message.toolCall != nil || message.isLoading,
+                  previous.source == message.source else { return nil }
+            return message.id
+        })
 
         let breakIndex = messages.lastIndex { $0.systemMessageType == .contextBreak }
         self.lastContextBreakIndex = breakIndex

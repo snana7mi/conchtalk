@@ -68,7 +68,7 @@ nonisolated enum MessageBuilder {
 
     /// 只给用户看的消息不发给模型。
     private static func isVisibleToModel(_ message: Message) -> Bool {
-        guard !message.isLoading else { return false }
+        guard !message.isLoading, !message.isDirectAgentStep else { return false }
         guard message.role == .system, message.toolCall == nil else { return true }
         // 激活技能的工具结果里已经写明，不用再说一遍
         return ![.error, .contextBreak, .skillLoaded].contains(message.systemMessageType)

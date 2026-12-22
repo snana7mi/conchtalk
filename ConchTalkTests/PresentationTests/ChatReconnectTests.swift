@@ -66,7 +66,8 @@ struct ChatReconnectTests {
         viewModel.isReasoningActive = true
         viewModel.activeReasoningText = "thinking"
         viewModel.activeContentText = "typing"
-        viewModel.liveToolOutput = "tool"
+        viewModel.activeSteps = [ActiveToolStep(call: TestFixtures.makeToolCall(), phase: .running(since: .now))]
+        viewModel.isRetrying = true
         viewModel.agentStreamEvents = [.text("delta")]
         viewModel.isAgentExecuting = true
         viewModel.messages.append(TestFixtures.makeMessage(role: .assistant, content: "", isLoading: true))
@@ -81,7 +82,8 @@ struct ChatReconnectTests {
         #expect(viewModel.isReasoningActive == false)
         #expect(viewModel.activeReasoningText.isEmpty)
         #expect(viewModel.activeContentText.isEmpty)
-        #expect(viewModel.liveToolOutput == nil)
+        #expect(viewModel.activeSteps.isEmpty)
+        #expect(viewModel.isRetrying == false)
         #expect(viewModel.agentStreamEvents.isEmpty)
         #expect(viewModel.isAgentExecuting == false)
         #expect(viewModel.messages.contains(where: { $0.systemMessageType == .disconnected }))

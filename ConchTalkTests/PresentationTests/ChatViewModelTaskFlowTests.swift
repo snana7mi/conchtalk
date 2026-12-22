@@ -119,7 +119,8 @@ struct ChatViewModelTaskFlowTests {
         viewModel.isReasoningActive = true
         viewModel.activeReasoningText = "thinking"
         viewModel.activeContentText = "typing"
-        viewModel.liveToolOutput = "tool"
+        viewModel.activeSteps = [ActiveToolStep(call: TestFixtures.makeToolCall(), phase: .running(since: .now))]
+        viewModel.isRetrying = true
         viewModel.agentStreamEvents = [.text("delta")]
         viewModel.isAgentExecuting = true
         viewModel.messages = [
@@ -138,7 +139,8 @@ struct ChatViewModelTaskFlowTests {
         #expect(viewModel.isReasoningActive == false)
         #expect(viewModel.activeReasoningText.isEmpty)
         #expect(viewModel.activeContentText.isEmpty)
-        #expect(viewModel.liveToolOutput == nil)
+        #expect(viewModel.activeSteps.isEmpty)
+        #expect(viewModel.isRetrying == false)
         #expect(viewModel.agentStreamEvents.isEmpty)
         #expect(viewModel.isAgentExecuting == false)
         #expect(viewModel.isProcessing == false)
@@ -207,6 +209,60 @@ struct ChatViewModelTaskFlowTests {
         viewModel.taskCoordinator.stateStore.notifyObserver(for: server.id)
 
         #expect(viewModel.queuedMessageIDs.isEmpty)
+    }
+
+    @Test("observer 把进行中的步骤和重试状态交给界面")
+    func observerCallback_passesStepsAndRetry() async throws {
+        let store = try ChatViewModelTestSupport.makeInMemoryStore()
+        let server = TestFixtures.makeServer()
+        let viewModel = ChatViewModelTestSupport.makeViewModel(server: server, store: store)
+        let since = Date.now
+        let steps = [ActiveToolStep(call: TestFixtures.makeToolCall(id: "a"), phase: .running(since: since), output: "50%")]
+
+        viewModel.attachObserver()
+        viewModel.taskCoordinator.stateStore.initState(
+            for: server.id, state: TaskStreamingState(activeSteps: steps, isRetrying: true, isStreaming: true)
+        )
+        viewModel.taskCoordinator.stateStore.notifyObserver(for: server.id)
+
+        #expect(viewModel.activeSteps.map(\.id) == ["a"])
+        #expect(viewModel.activeSteps.first?.phase == .running(since: since))
+        #expect(viewModel.activeSteps.first?.output == "50%")
+        #expect(viewModel.isRetrying)
+    }
+
+    @Test("模型说完话还要执行步骤时，加载行移到这段话下面并保持同一个 ID")
+    func observerCallback_keepsTheLoadingRowWhileStepsRemain() async throws {
+        let store = try ChatViewModelTestSupport.makeInMemoryStore()
+        let server = TestFixtures.makeServer()
+        let viewModel = ChatViewModelTestSupport.makeViewModel(server: server, store: store)
+        let loading = TestFixtures.makeMessage(role: .assistant, content: "", isLoading: true)
+        viewModel.messages = [TestFixtures.makeMessage(role: .user, content: "q"), loading]
+        viewModel.attachObserver()
+
+        func push(_ message: ConchTalk.Message, steps: [ActiveToolStep]) {
+            viewModel.taskCoordinator.stateStore.initState(
+                for: server.id,
+                state: TaskStreamingState(activeSteps: steps, isStreaming: true, latestIntermediateMessage: message)
+            )
+            viewModel.taskCoordinator.stateStore.notifyObserver(for: server.id)
+        }
+
+        // 说完一段话，后面还有步骤
+        let text = TestFixtures.makeMessage(role: .assistant, content: "Let me check.")
+        push(text, steps: [ActiveToolStep(call: TestFixtures.makeToolCall())])
+        #expect(viewModel.messages.map(\.id).suffix(2) == [text.id, loading.id])
+
+        // 步骤结束，模型还会继续
+        let step = TestFixtures.makeMessage(role: .command, toolCall: TestFixtures.makeToolCall())
+        push(step, steps: [])
+        #expect(viewModel.messages.map(\.id).suffix(2) == [step.id, loading.id])
+
+        // 最后的回复后面没有步骤，加载行消失
+        let answer = TestFixtures.makeMessage(role: .assistant, content: "All good.")
+        push(answer, steps: [])
+        #expect(viewModel.messages.last?.id == answer.id)
+        #expect(!viewModel.messages.contains { $0.isLoading })
     }
 
     @Test("syncAfterTaskCompletion 清除不在队列中的排队标记")

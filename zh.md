@@ -35,7 +35,7 @@ ConchTalk 当前支持两种工作模式：
 1. **用户自有 AI API**
    用户必须配置自己的 endpoint、API key 和 model，支持 OpenAI Compatible 和 Anthropic 风格接口，不存在 ConchTalk 托管的兜底路线。
 2. **直连代理模式**
-   如果远程服务器上已存在兼容代理，ConchTalk 可以直接通过 SSH 与该代理通信，无需在服务器上安装任何守护进程或中继服务。14 天内重新连接会恢复上一次代理会话（ACP `session/resume` / `session/load`、Claude Code `--resume`、Codex `thread/resume`），清除上下文则开始新会话；ACP 代理上报 `usage_update` 时，直连设置面板会显示代理上下文窗口的占用情况。
+   如果远程服务器上已存在兼容代理，ConchTalk 可以直接通过 SSH 与该代理通信，无需在服务器上安装任何守护进程或中继服务。14 天内重新连接会恢复上一次代理会话（ACP `session/resume` / `session/load`、Claude Code `--resume`、Codex `thread/resume`），清除上下文则开始新会话；ACP 代理上报 `usage_update` 时，直连设置面板会显示代理上下文窗口的占用情况。代理调用工具的步骤在每轮结束后仍留在聊天里，显示方式与 ConchTalk 自己的步骤相同，但不会发给 ConchTalk 自己使用的模型。
 
 当前代码内置支持或可探测的代理（列表非穷举），例如：
 
@@ -64,6 +64,7 @@ ConchTalk 不运营用于接收、代理或同步应用数据的后端。网络�
 - 使用密码或 SSH key 连接远程服务器
 - 首次连接时确认服务器的 SHA256 主机密钥；密钥变化时对照新旧指纹，并可在设置中查看或删除已信任的主机密钥
 - 通过 AI 规划多步任务并调用工具执行
+- 在聊天里看到每一步：每次工具调用都显示目的、实际的命令或路径、结束方式（退出码、超时、未批准、连接中断等）和耗时。执行中的步骤显示已用时间和实时输出，排队和等待批准的步骤也会列出；失败的步骤直接显示输出末尾，修改文件显示改动对比。点开步骤可以查看和复制完整的命令与输出
 - 把成功对话保存为操作手册。手册以 Skill 形式交给助手，也可在服务器列表或当前聊天中再次运行；Siri / 快捷指令通过「运行操作手册」意图指定手册和服务器名称。审批仍走原来的单服务器确认流程
 - 对一个分组里的全部服务器跑同一条任务。并行上限与 subagent 相同，每台服务器仍然单独审批，结束后给出逐台对比
 - 将独立子任务分派给专业 subagent 并行执行，减少主对话上下文噪音
@@ -98,8 +99,8 @@ ConchTalk 不运营用于接收、代理或同步应用数据的后端。网络�
 - `read_file`
 - `write_file`
 - `edit_file`
-- `glob`
-- `grep`
+- `find_files`
+- `grep_files`
 - `upload_file`
 - `web_search`（仅在设置中开启并保存所选搜索服务的 API Key 后可用）
 - `web_fetch`
@@ -181,6 +182,7 @@ Sources/
 - **AI agent loop**：由 `ExecuteNaturalLanguageCommandUseCase` 驱动，按”模型回复 → 工具调用 → 工具结果 → 下一轮模型回复”的方式循环推进
 - **Subagent 编排**：`dispatch_subagent` 在 agent loop 中被拦截并交给 `SubagentRunner` 执行；角色定义来自 `Subagents/`，执行时受并发上限、受限工具表（禁止嵌套分派）和 `SubagentApprovalGate` 串行确认保护
 - **工具执行路径**：工具调用先经过 `ToolSafetyGate` 校验，再由支持流式的 `StreamingToolExecutor` 执行
+- **聊天里的步骤**：agent loop 发出 `ToolStepEvent`，更新 `TaskStreamingStateStore` 里进行中的 `ActiveToolStep`；结束的调用连同 `ToolOutcome` 一起保存。直连代理的工具调用统一成 `AgentToolStep`，保存为同样的消息，两者共用 `ToolStepView` 显示
 - **SSH 执行**：远程命令通过隔离的 exec channel 执行，而不是依赖共享的持久 shell 状态
 - **后台任务管理**：`TaskExecutionCoordinator` 编排任务排队、执行、审批续体和善后处理；`PerServerTaskQueue` 按服务器维度管理 FIFO 队列；`LiveActivityManager` 通过 Live Activity 延长后台运行时间
 - **直连代理模式**：`DirectAgentSession` 会根据代理类型路由到 Claude Code、Codex 或 ACP 代理连接实现

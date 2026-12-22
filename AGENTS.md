@@ -206,8 +206,10 @@ ChatSessionCoordinator.sendMessage() [directAgent 模式]
   → DirectSessionCoordinator.sendPrompt()
     → DirectAgentSession.sendPrompt()
       → ClaudeCodeConnection / ACPAgentConnection 写入
-      → 消息路由器异步消费输出 → updateHandler → eventContinuation.yield(.messageReady)
-  → ChatViewModel 收到事件 → 更新 UI
+      → 消息路由器异步消费输出 → updateHandler → AgentStreamEvent.from(update)
+        → yield(.streamUpdate)                        [进行中的内容]
+    → 一轮结束、取消或断线 → yield(.turnReady)        [代理说的话和执行的步骤，按发生的顺序]
+  → ChatViewModel 收到事件 → 更新 UI 并保存
 ```
 
 ### 后台任务管理
@@ -216,7 +218,7 @@ ChatSessionCoordinator.sendMessage() [directAgent 模式]
 TaskExecutionCoordinator [编排，App 级单例]
   → PerServerTaskQueue       — 按服务器 FIFO 排队
   → TaskLifecycleManager     — 注册/取消/等待任务
-  → TaskStreamingStateStore  — 流式状态快照 + 观察者分发
+  → TaskStreamingStateStore  — 流式状态快照 + 观察者分发（含进行中的工具步骤 ActiveToolStep）
   （审批续体 + 双层超时防御、任务完成后处理均为 coordinator 内部实现）
 
 前台恢复:
@@ -318,5 +320,5 @@ README 是项目对外的第一印象，保持与代码同步。
 
 - `PBXFileSystemSynchronizedRootGroup` 意味着 Sources/ 下新文件自动加入编译，无需手动拖入 Xcode
 - Swift 6 strict concurrency 下，跨 actor 边界传递的类型必须是 `Sendable`
-- Citadel SSH 命令执行返回的字符串可能包含 ANSI 转义序列，需用 `stripANSIEscapes()` 清理
+- Citadel SSH 命令执行返回的字符串可能包含 ANSI 转义序列，需用 `strippingANSIEscapes()` 清理
 - `ShellChannel` 对非零 exit code 可能抛异常，探测类命令用 `|| true` 兜底

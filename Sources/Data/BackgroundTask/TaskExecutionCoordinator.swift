@@ -550,7 +550,7 @@ final class TaskExecutionCoordinator {
         useCase.onAgentStreamEvents = { [weak self] events in
             guard let self, self.lifecycleManager.hasActiveTask(for: serverID) else { return }
             self.stateStore.updateState(for: serverID) {
-                $0.agentStreamEvents.append(contentsOf: events)
+                for event in events { $0.agentStreamEvents.merge(event) }
                 if let last = events.last {
                     if case .completed = last {
                         $0.isAgentExecuting = false
@@ -564,16 +564,15 @@ final class TaskExecutionCoordinator {
 
         useCase.onToolStep = { [weak self] event in
             guard let self, self.lifecycleManager.hasActiveTask(for: serverID) else { return }
-            self.stateStore.updateState(for: serverID) {
-                switch event {
-                case .planned, .awaitingApproval: break
-                case .running: $0.liveToolOutput = ""
-                case .output(_, let text): $0.liveToolOutput = text
-                case .ended: $0.liveToolOutput = nil
-                }
-            }
+            self.stateStore.updateState(for: serverID) { $0.activeSteps.apply(event) }
             self.stateStore.scheduleNotify(for: serverID)
             self.continuedProcessing?.heartbeat(serverID: serverID)
+        }
+
+        useCase.onRetrying = { [weak self] active in
+            guard let self, self.lifecycleManager.hasActiveTask(for: serverID) else { return }
+            self.stateStore.updateState(for: serverID) { $0.isRetrying = active }
+            self.stateStore.scheduleNotify(for: serverID)
         }
 
         useCase.onContextCompressing = { [weak self] active in
@@ -589,10 +588,11 @@ final class TaskExecutionCoordinator {
             }
             self.stateStore.updateState(for: serverID) {
                 $0.latestIntermediateMessage = message
+                // 和消息一起推送，聊天里「进行中」直接变成结果，中间不会空一下
+                if let call = message.toolCall { $0.activeSteps.remove(callID: call.id) }
                 $0.activeContentText = ""
                 $0.activeReasoningText = ""
                 $0.isReasoningActive = false
-                $0.liveToolOutput = nil
                 $0.agentStreamEvents = []
             }
             self.notifyStateChange(for: serverID)

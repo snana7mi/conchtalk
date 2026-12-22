@@ -91,10 +91,9 @@ struct StreamingToolExecutorTests {
 
     @Test("非流式输出经过 strippingANSIEscapes 处理")
     func nonStreamingOutputIsProcessed() async throws {
-        // 验证非流式路径对输出调用了 strippingANSIEscapes()
         let mockTool = MockTool()
         mockTool._supportsStreaming = false
-        mockTool.executeResult = ToolExecutionResult(output: "plain text")
+        mockTool.executeResult = ToolExecutionResult(output: "\u{1B}[1;32mplain\u{1B}[0m text")
 
         let sshClient = MockSSHClient()
 
@@ -106,7 +105,6 @@ struct StreamingToolExecutorTests {
             onAgentEvents: { _ in }
         )
 
-        // 纯文本应原样通过
         #expect(result.output == "plain text")
     }
 
@@ -114,7 +112,7 @@ struct StreamingToolExecutorTests {
     func streamingOutputIsProcessed() async throws {
         let mockTool = MockTool()
         mockTool._supportsStreaming = true
-        mockTool.streamingOutput = ["plain output"]
+        mockTool.streamingOutput = ["\u{1B}[31mplain\u{1B}[0m output"]
 
         let sshClient = MockSSHClient()
 
@@ -127,6 +125,19 @@ struct StreamingToolExecutorTests {
         )
 
         #expect(result.output == "plain output")
+    }
+
+    @Test("去掉终端控制序列，不影响其他文字", arguments: [
+        ("\u{1B}[32mok\u{1B}[0m", "ok"),
+        ("\u{1B}[38;5;208mwarn\u{1B}[m", "warn"),
+        ("\u{1B}[2K\u{1B}[1Gdone\u{1B}[?25h", "done"),
+        ("\u{1B}]0;title\u{07}prompt", "prompt"),
+        ("\u{1B}]8;;https://a.example\u{1B}\\link\u{1B}]8;;\u{1B}\\", "link"),
+        ("\u{1B}(Btext", "text"),
+        ("array[0] = [31m 中文", "array[0] = [31m 中文"),
+    ])
+    func stripsTerminalSequences(raw: String, plain: String) {
+        #expect(raw.strippingANSIEscapes() == plain)
     }
 
     @Test("LastActivityTracker 追踪活动")

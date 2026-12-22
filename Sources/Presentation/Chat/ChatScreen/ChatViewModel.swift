@@ -42,9 +42,10 @@ final class ChatViewModel {
     var streamingScrollTrigger: UInt = 0
     /// 直连模式流式滚动节流任务，避免每个 chunk 都触发一次 UI 滚动更新。
     var directStreamScrollTask: Task<Void, Never>?
-    /// 工具执行过程中的实时输出文本，供 UI 在加载气泡中展示命令执行进度。
-    /// `nil` = 无工具执行，`""` = 工具已启动但尚无输出，非空 = 有输出内容。
-    var liveToolOutput: String? = nil
+    /// 正在处理、还没有结果的工具调用。
+    var activeSteps: [ActiveToolStep] = []
+    /// 与 AI 服务的连接出了问题，正在重试。
+    var isRetrying: Bool = false
     /// 编码代理流式事件（已解析）。
     var agentStreamEvents: [AgentStreamEvent] = []
     /// 是否正在执行编码代理。
@@ -172,12 +173,15 @@ final class ChatViewModel {
     /// 最后一条 contextBreak 消息在 messages 数组中的索引（转发 derivedState 缓存）。
     var lastContextBreakIndex: Int? { derivedState.lastContextBreakIndex }
 
+    /// 接在同一方的话或步骤后面、不重复显示头像的消息 ID（转发 derivedState 缓存）。
+    var idsWithoutAvatar: Set<UUID> { derivedState.idsWithoutAvatar }
+
     /// break 之前的消息 ID 集合（用于 UI 透明度判断），O(1) 查找（转发 derivedState 缓存）。
     var messageIDsBeforeBreak: Set<UUID> { derivedState.messageIDsBeforeBreak }
 
     /// 是否可以触发 context break
     var canTriggerContextBreak: Bool {
-        return !isProcessing && queuedMessageIDs.isEmpty
+        return !isProcessing && !isAgentExecuting && queuedMessageIDs.isEmpty
     }
 
     /// 触发上下文断点：将最近消息写入 Memory，插入分隔消息并持久化。
@@ -400,7 +404,8 @@ final class ChatViewModel {
         isReasoningActive = false
         activeReasoningText = ""
         activeContentText = ""
-        liveToolOutput = nil
+        activeSteps = []
+        isRetrying = false
         agentStreamEvents = []
         isAgentExecuting = false
         directStreamScrollTask?.cancel()
@@ -503,8 +508,15 @@ final class ChatViewModel {
             if msg.role == .assistant {
                 removeLoadingMessages()
             }
+            agentStreamEvents = []
             messages.append(msg)
             try? await store.addMessage(msg, toServer: serverID)
+            streamingScrollTrigger &+= 1
+        case .turnReady(let turn):
+            // 进行中的卡片换成保存下来的消息，一次替换，不会闪一下
+            messages = messages.filter { !$0.isLoading } + turn
+            agentStreamEvents = []
+            try? await store.addMessages(turn, toServer: serverID)
             streamingScrollTrigger &+= 1
         case .lifecycleChanged(let lifecycle):
             switch lifecycle {
@@ -531,15 +543,7 @@ final class ChatViewModel {
                 break
             }
         case .streamUpdate(let agentEvent):
-            if case .text(let text) = agentEvent,
-               case .text(let previous)? = agentStreamEvents.last {
-                agentStreamEvents[agentStreamEvents.count - 1] = .text(previous + text)
-            } else if case .thinking(let text) = agentEvent,
-                      case .thinking(let previous)? = agentStreamEvents.last {
-                agentStreamEvents[agentStreamEvents.count - 1] = .thinking(previous + text)
-            } else {
-                agentStreamEvents.append(agentEvent)
-            }
+            agentStreamEvents.merge(agentEvent)
             scheduleDirectStreamScroll()
         case .contextSummaryReady(let summary):
             let aiMsg = Message(role: .system, content: summary, systemMessageType: .aiContext)

@@ -5,6 +5,8 @@ import SwiftUI
 struct ThinkingBubbleView: View {
     let reasoningContent: String
     let isLiveStreaming: Bool
+    /// 工具步骤前的思考：和步骤对齐，只占一小行，不打断步骤列表。
+    var isCompact = false
 
     @State private var isExpanded = false
 
@@ -21,15 +23,17 @@ struct ThinkingBubbleView: View {
                         .foregroundStyle(.purple)
                         .font(.caption)
 
-                    Text(String(localized: "Thinking", bundle: LanguageSettings.currentBundle))
-                        .font(.callout)
-                        .foregroundStyle(.primary)
+                    Text(isLiveStreaming
+                        ? String(localized: "Thinking", bundle: LanguageSettings.currentBundle)
+                        : String(localized: "Thought process", bundle: LanguageSettings.currentBundle))
+                        .font(isCompact ? .caption : .callout)
+                        .foregroundStyle(isCompact ? .secondary : .primary)
 
                     if isLiveStreaming {
                         PulsingDot()
                     }
 
-                    Spacer()
+                    if !isCompact { Spacer() }
 
                     Image(systemName: "chevron.right")
                         .font(.caption2)
@@ -38,6 +42,7 @@ struct ThinkingBubbleView: View {
                 }
             }
             .buttonStyle(.plain)
+            .contentShape(Rectangle())
 
             if isExpanded {
                 Text(reasoningContent)
@@ -46,8 +51,9 @@ struct ThinkingBubbleView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(Theme.bubblePadding)
-        .background(Theme.reasoningBubbleColor)
+        .padding(.horizontal, isCompact ? 10 : Theme.bubblePadding)
+        .padding(.vertical, isCompact ? 4 : Theme.bubblePadding)
+        .background(isCompact && !isExpanded ? .clear : Theme.reasoningBubbleColor)
         .clipShape(RoundedRectangle(cornerRadius: Theme.bubbleCornerRadius))
         .onChange(of: isLiveStreaming) { oldValue, newValue in
             if !oldValue && newValue {

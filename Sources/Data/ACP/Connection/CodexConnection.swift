@@ -25,28 +25,14 @@ nonisolated enum CodexMessageTranslator {
             // reasoning 的 content 通常在 completed 中，started 无需处理
             return nil
 
-        case "commandExecution":
+        case "commandExecution", "fileChange", "webSearch", "mcpToolCall":
             return .toolCall(ToolCallUpdate(
                 toolCallId: item.id ?? "unknown",
                 status: .inProgress,
-                title: item.command ?? "command",
-                kind: .execute
-            ))
-
-        case "fileChange":
-            return .toolCall(ToolCallUpdate(
-                toolCallId: item.id ?? "unknown",
-                status: .inProgress,
-                title: "File change",
-                kind: .edit
-            ))
-
-        case "webSearch":
-            return .toolCall(ToolCallUpdate(
-                toolCallId: item.id ?? "unknown",
-                status: .inProgress,
-                title: item.query ?? "Web search",
-                kind: .fetch
+                title: title(of: item),
+                kind: kind(of: item),
+                rawInput: rawInput(of: item),
+                _meta: toolName(of: item)
             ))
 
         default:
@@ -65,32 +51,67 @@ nonisolated enum CodexMessageTranslator {
             // final_answer completed — 文本已通过 delta 发送，无需重复
             return nil
 
-        case "commandExecution":
-            let output = item.aggregatedOutput ?? item.text ?? ""
+        case "commandExecution", "fileChange", "webSearch", "mcpToolCall":
+            let output = item.aggregatedOutput ?? item.error?.message ?? item.result?.text ?? item.text ?? ""
+            let facts: [String: any Sendable] = [
+                "exit_code": item.exitCode.map { $0 as any Sendable },
+                "duration_ms": item.durationMs.map { $0 as any Sendable },
+            ].compactMapValues { $0 }
             return .toolCallUpdate(ToolCallUpdateDetails(
                 toolCallId: item.id ?? "unknown",
-                status: .completed,
-                title: item.command,
-                content: output.isEmpty ? nil : [.content(.text(TextContent(text: output)))]
-            ))
-
-        case "fileChange":
-            return .toolCallUpdate(ToolCallUpdateDetails(
-                toolCallId: item.id ?? "unknown",
-                status: .completed,
-                title: "File change",
-                content: item.text.map { [.content(.text(TextContent(text: $0)))] }
-            ))
-
-        case "webSearch":
-            return .toolCallUpdate(ToolCallUpdateDetails(
-                toolCallId: item.id ?? "unknown",
-                status: .completed,
-                title: item.query
+                status: ["failed", "declined"].contains(item.status) ? .failed : .completed,
+                kind: kind(of: item),
+                title: title(of: item),
+                content: output.isEmpty ? nil : [.content(.text(TextContent(text: output)))],
+                rawInput: rawInput(of: item),
+                rawOutput: facts.isEmpty ? nil : AnyCodable(facts),
+                _meta: toolName(of: item)
             ))
 
         default:
             return nil
+        }
+    }
+
+    // MARK: 工具调用的字段
+
+    private static func title(of item: CodexItem) -> String? {
+        switch item.type {
+        case "commandExecution": item.command ?? "command"
+        case "webSearch": item.query
+        case "mcpToolCall": [item.server, item.tool].compactMap { $0 }.joined(separator: " / ")
+        default: nil
+        }
+    }
+
+    private static func kind(of item: CodexItem) -> ToolKind {
+        switch item.type {
+        case "commandExecution": .execute
+        case "fileChange": .edit
+        case "webSearch": .fetch
+        default: .other
+        }
+    }
+
+    private static func toolName(of item: CodexItem) -> [String: AnyCodable]? {
+        switch item.type {
+        case "webSearch": [AgentToolStep.toolNameKey: AnyCodable("web_search")]
+        case "mcpToolCall": item.tool.map { [AgentToolStep.toolNameKey: AnyCodable($0)] }
+        default: nil
+        }
+    }
+
+    private static func rawInput(of item: CodexItem) -> AnyCodable? {
+        switch item.type {
+        case "commandExecution": return item.command.map { AnyCodable(["command": $0]) }
+        case "webSearch": return item.query.map { AnyCodable(["query": $0]) }
+        case "mcpToolCall": return item.arguments.map { AnyCodable($0.plainValue) }
+        default:
+            guard let changes = item.changes, !changes.isEmpty else { return nil }
+            let files: [any Sendable] = changes.map { change in
+                ["path": change.path, "kind": change.kind?.type ?? "update", "diff": change.diff ?? ""] as [String: any Sendable]
+            }
+            return AnyCodable(["changes": files] as [String: any Sendable])
         }
     }
 

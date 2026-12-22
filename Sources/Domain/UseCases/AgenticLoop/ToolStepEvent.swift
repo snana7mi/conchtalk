@@ -2,7 +2,7 @@
 import Foundation
 
 /// ToolStepEvent：
-/// 一次调用从开始到结束的过程。结束后的结果由 `onIntermediateMessage` 交出。
+/// 一次调用从排队到执行的过程。它的结果是一条消息，由 `onIntermediateMessage` 交出。
 nonisolated enum ToolStepEvent: Sendable {
     /// 模型一次回复里的全部调用，接下来会按顺序处理。
     case planned([ToolCall])
@@ -12,6 +12,6 @@ nonisolated enum ToolStepEvent: Sendable {
     case awaitingApproval(ToolCall)
     /// 到目前为止的输出。
     case output(callID: String, text: String)
-    /// 处理完了，或者不再执行。
-    case ended(callID: String)
+    /// 不再执行，也不会有结果消息。
+    case skipped(callID: String)
 }

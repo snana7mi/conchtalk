@@ -51,6 +51,28 @@ struct ChatDerivedStateTests {
         #expect(derived.lastContextBreakIndex == nil)
     }
 
+    @Test("接在同一方的话或步骤后面的步骤和加载行不重复显示头像")
+    func idsWithoutAvatar_coverStepsThatContinueAReply() {
+        func step(_ source: MessageSource? = nil) -> Message {
+            TestFixtures.makeMessage(role: .command, toolCall: TestFixtures.makeToolCall(), source: source)
+        }
+        let question = TestFixtures.makeMessage(role: .user, content: "q")
+        let first = step()
+        let second = step()
+        let text = TestFixtures.makeMessage(role: .assistant, content: "next")
+        let third = step()
+        let hidden = TestFixtures.makeMessage(role: .system, content: "context", systemMessageType: .aiContext)
+        let fourth = step()
+        let fromAgent = step(.directAgent(agentName: "Codex"))
+        let answer = TestFixtures.makeMessage(role: .assistant, content: "done")
+        let loading = TestFixtures.makeMessage(role: .assistant, content: "", isLoading: true)
+
+        let derived = ChatDerivedState(messages: [question, first, second, text, third, hidden, fourth, fromAgent, answer, loading])
+
+        // 问题后面的第一步、来自另一方的步骤、正式的回复都带头像
+        #expect(derived.idsWithoutAvatar == [second.id, third.id, fourth.id, loading.id])
+    }
+
     @Test("空消息列表产生空派生状态")
     func empty_messagesProduceEmptyDerived() {
         let derived = ChatDerivedState(messages: [])

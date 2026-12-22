@@ -21,6 +21,12 @@ nonisolated struct Message: Identifiable, Sendable {
     /// 它前面的内容在运行途中改写过，这条消息上的思考块已经对不上了。只在内存里。
     var hasStaleThinking = false
 
+    /// 直连代理执行的步骤。只给用户看：不是 ConchTalk 自己的工具调用，不能放进它的历史里。
+    var isDirectAgentStep: Bool {
+        guard toolCall != nil, case .directAgent = source else { return false }
+        return true
+    }
+
     /// MessageRole：定义消息在会话中的角色语义。
     enum MessageRole: String, Codable, Sendable {
         case user

@@ -141,7 +141,8 @@ extension ChatViewModel {
             guard let self else { return }
             self.activeReasoningText = state.activeReasoningText
             self.activeContentText = state.activeContentText
-            self.liveToolOutput = state.liveToolOutput
+            self.activeSteps = state.activeSteps
+            self.isRetrying = state.isRetrying
             self.agentStreamEvents = state.agentStreamEvents
             self.isAgentExecuting = state.isAgentExecuting
             self.isStreaming = state.isStreaming
@@ -156,14 +157,7 @@ extension ChatViewModel {
             // 中间消息实时追加（通过 ID 去重，确保每条消息只追加一次）
             if let intermediateMsg = state.latestIntermediateMessage,
                !self.messages.contains(where: { $0.id == intermediateMsg.id }) {
-                self.removeLoadingMessages()
-                self.messages.append(intermediateMsg)
-                // 若非最终回复，为下一轮添加 loading 指示器
-                if intermediateMsg.role != .assistant {
-                    self.isStreaming = true
-                    let loading = Message(id: UUID(), role: .assistant, content: "", isLoading: true)
-                    self.messages.append(loading)
-                }
+                self.appendIntermediate(intermediateMsg, moreToCome: !state.activeSteps.isEmpty)
             }
 
             // 首次同步跳过滚动触发，避免抖动
@@ -216,6 +210,19 @@ extension ChatViewModel {
                 }
             }
         }
+    }
+
+    /// 追加一条中间消息。后面还有内容时，加载行移到它下面并保持同一个 ID，进行中的步骤不会重新创建。
+    /// - Parameter moreToCome: 模型说完这段话后还有工具调用要执行。
+    private func appendIntermediate(_ message: Message, moreToCome: Bool) {
+        let loading = messages.first(where: \.isLoading) ?? Message(role: .assistant, content: "", isLoading: true)
+        var updated = messages.filter { !$0.isLoading }
+        updated.append(message)
+        if message.role != .assistant || moreToCome {
+            isStreaming = true
+            updated.append(loading)
+        }
+        messages = updated
     }
 
     /// 注销状态观察者（离开页面时调用，任务继续运行）。

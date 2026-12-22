@@ -1,7 +1,7 @@
 ---
 name: explorer
 description: Read-only exploration of the remote filesystem and system context. Use to locate files, map structure, and report findings without making changes.
-tools: read_file, glob, grep, web_fetch
+tools: read_file, find_files, grep_files, web_fetch
 metadata:
   displayName: 探索者
 ---

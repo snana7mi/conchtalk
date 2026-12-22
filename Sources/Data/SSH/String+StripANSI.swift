@@ -2,10 +2,14 @@
 import Foundation
 
 nonisolated extension String {
-    /// strippingANSIEscapes：移除常见 ANSI 转义序列，保留纯文本内容。
+    /// strippingANSIEscapes：移除终端控制序列，保留纯文本内容。
+    /// 包括颜色和光标（CSI）、窗口标题和超链接（OSC）、字符集切换。
     func strippingANSIEscapes() -> String {
-        replacingOccurrences(
-            of: #"\u{001B}\[[0-9;?]*[ -/]*[@-~]"#,
+        // 大多数输出里没有，不必扫描一遍
+        guard contains("\u{1B}") else { return self }
+        // 正则在原始字符串里，转义要写成 \u001B；\u{001B} 是 Swift 的写法，正则不认识
+        return replacingOccurrences(
+            of: #"\u001B(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001B]*(?:\u0007|\u001B\\)|[()][0-9A-Za-z])"#,
             with: "",
             options: .regularExpression
         )

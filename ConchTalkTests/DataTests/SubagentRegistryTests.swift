@@ -170,6 +170,19 @@ struct SubagentRegistryTests {
         #expect(!names.contains("code-reviewer"))
     }
 
+    @Test("预置角色声明的工具都存在，写错名字会让它少一个工具")
+    func bundledRolesUseRealTools() {
+        // 记忆工具按服务器注入，不在基础工具里
+        let known = Set(ToolRegistryFactory.makeBaseTools(
+            skillRegistry: SkillRegistry(preloaded: []), keychainService: MockKeychainService()
+        ).map(\.name)).union(["memory_read", "memory_write"])
+
+        for role in SubagentRegistry.loadSubagentsFromBundle() {
+            #expect(Set(role.allowedTools).subtracting(known).isEmpty, "\(role.name)")
+        }
+        #expect(ExecuteNaturalLanguageCommandUseCase.parallelSafeToolNames.subtracting(known).isEmpty)
+    }
+
     @Test("loadSubagents 从目录加载：仅 name 与目录名一致者，散文件跳过")
     func loadFromDirectory() throws {
         let fm = FileManager.default

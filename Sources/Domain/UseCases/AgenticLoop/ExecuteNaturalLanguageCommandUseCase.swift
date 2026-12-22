@@ -65,7 +65,7 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
     var onReasoningUpdate: (@MainActor @Sendable (String) -> Void)?
     /// 流式正文文本回调（传递当前累积全文，而非增量）。
     var onContentUpdate: (@MainActor @Sendable (String) -> Void)?
-    /// 工具调用排上队、开始、等待批准、有新输出、结束时回调。
+    /// 工具调用排上队、开始、等待批准、有新输出或被跳过时回调。
     var onToolStep: (@MainActor @Sendable (ToolStepEvent) -> Void)?
     /// ACP 编码代理流式事件批量回调（已在后台完成 JSON 解码）。
     /// 与 150ms 文本节流窗口对齐，每个窗口内解析出的事件一次性推送。
@@ -160,7 +160,9 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
 
         let capabilities = await sshClient.serverCapabilities
         var run = Run(
-            history: ToolResultContextPolicy.settled(Self.filterAfterLastContextBreak(conversationHistory)),
+            history: ToolResultContextPolicy.settled(
+                Self.filterAfterLastContextBreak(conversationHistory).filter { !$0.isDirectAgentStep }
+            ),
             budget: ContextBudget(
                 maxTokens: maxContextTokens,
                 fixedTokens: aiService.estimateRequestOverheadTokens(
@@ -430,7 +432,7 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
 
     /// 允许并行执行的只读工具（仍需本次参数被工具判定为 `.safe`）。
     static let parallelSafeToolNames: Set<String> = [
-        "read_file", "glob", "grep", "web_search", "web_fetch", "memory_read", "execute_ssh_command",
+        "read_file", "find_files", "grep_files", "web_search", "web_fetch", "memory_read", "execute_ssh_command",
         PollBackgroundCommandTool.toolName,
     ]
     /// 单批并行的最大调用数。
@@ -512,7 +514,6 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
     ) async {
         let wasRefused = outcome.status == .denied || outcome.status == .blocked
         run.lastResult = (call, output)
-        await onToolStep?(.ended(callID: call.id))
         await record(Message(
             role: wasRefused ? .system : .command,
             content: title ?? call.explanation,
@@ -560,7 +561,7 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
     /// 没有轮到的调用也要给模型一个交代。不显示也不保存。
     private func skip(_ calls: ArraySlice<ToolCall>, because reason: String, _ run: inout Run) async {
         for call in calls {
-            await onToolStep?(.ended(callID: call.id))
+            await onToolStep?(.skipped(callID: call.id))
             run.lastResult = (call, reason)
             run.history.append(Message(
                 role: .command,

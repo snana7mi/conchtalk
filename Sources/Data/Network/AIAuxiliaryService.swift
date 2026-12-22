@@ -14,7 +14,7 @@ nonisolated enum AIAuxiliaryService {
     ) -> [[String: Any]] {
         // 只取最近 ~10 条 user/assistant/command 消息，截断 content
         let sample = recentMessages
-            .filter { $0.role == .user || $0.role == .assistant || $0.role == .command }
+            .filter { !$0.isDirectAgentStep && ($0.role == .user || $0.role == .assistant || $0.role == .command) }
             .suffix(10)
 
         let existingBlock = Self.buildExistingMemoryBlock(
