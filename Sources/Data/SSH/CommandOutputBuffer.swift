@@ -29,7 +29,7 @@ nonisolated struct CommandOutputBuffer: Sendable {
         let kept = tail.suffix(Self.tailLimit)
         let omitted = byteCount - head.count - kept.count
         guard omitted > 0 else { return String(decoding: head + kept, as: UTF8.self) }
-        return Self.decodeWholeCharacters(head[...])
+        return Self.decodeWholeCharacters(head)
             + "\n… [\(omitted) bytes omitted] …\n"
             + Self.decodeWholeCharacters(kept)
     }
@@ -39,11 +39,12 @@ nonisolated struct CommandOutputBuffer: Sendable {
         let kept = tail.count >= Self.recentLimit
             ? tail.suffix(Self.recentLimit)
             : (head + tail).suffix(Self.recentLimit)
-        return Self.decodeWholeCharacters(ArraySlice(kept))
+        return Self.decodeWholeCharacters(kept)
     }
 
     /// 截断点可能落在一个多字节字符中间，去掉两端不完整的字节，避免出现乱码。
-    private static func decodeWholeCharacters(_ bytes: ArraySlice<UInt8>) -> String {
+    /// 中间不合法的字节换成 U+FFFD，不影响其余内容。
+    static func decodeWholeCharacters(_ bytes: some BidirectionalCollection<UInt8>) -> String {
         var slice = bytes.drop { $0 & 0xC0 == 0x80 }
         if let lead = slice.lastIndex(where: { $0 & 0xC0 != 0x80 }) {
             let length = switch slice[lead] {
@@ -52,7 +53,7 @@ nonisolated struct CommandOutputBuffer: Sendable {
             case 0xF0...: 4
             default: 1
             }
-            if slice.endIndex - lead < length { slice = slice[..<lead] }
+            if slice.distance(from: lead, to: slice.endIndex) < length { slice = slice[..<lead] }
         }
         return String(decoding: slice, as: UTF8.self)
     }

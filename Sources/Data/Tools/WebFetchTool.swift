@@ -261,6 +261,8 @@ nonisolated struct WebFetchTool: ToolProtocol, @unchecked Sendable {
     private func readTempFile(_ tmpFile: String, sshClient: SSHClientProtocol) async throws -> String {
         let safeTmp = shellEscape(tmpFile)
         let result = try await sshClient.execute(command: "head -c \(Self.maxOutputChars) \(safeTmp)")
+        // 图片、压缩包等转成文字只剩乱码，会白白占满模型的上下文
+        if result.contains("\0") { return "[Binary content, not shown]" }
         return result.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 

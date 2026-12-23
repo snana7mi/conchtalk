@@ -4,7 +4,6 @@ import Foundation
 import os
 @preconcurrency import ACPModel
 import NIOCore
-import NIOFoundationCompat
 import NIOSSH
 @preconcurrency import Citadel
 
@@ -148,35 +147,25 @@ actor SSHACPTransport: ACPTransport {
         continuation: AsyncThrowingStream<ACPMessage, Error>.Continuation,
         diagnosticLog: DiagnosticLog
     ) async {
-        var buffer = ""
+        var lineBuffer = LineBuffer()
         let decoder = JSONDecoder()
 
         do {
             for try await chunk in inbound {
-                let text: String
+                let buffer: ByteBuffer
                 switch chunk {
-                case .stdout(let buf):
-                    text = String(data: Data(buffer: buf), encoding: .utf8) ?? ""
-                case .stderr(let buf):
+                case .stdout(let stdout):
+                    buffer = stdout
+                case .stderr(let stderr):
                     // stderr 记录到诊断日志
-                    let stderrText = String(data: Data(buffer: buf), encoding: .utf8) ?? ""
-                    if !stderrText.isEmpty {
-                        print("[SSHACPTransport] Agent stderr: \(stderrText)")
-                        diagnosticLog.append("[stderr] \(stderrText.trimmingCharacters(in: .whitespacesAndNewlines))")
-                    }
+                    let text = String(decoding: stderr.readableBytesView, as: UTF8.self)
+                    print("[SSHACPTransport] Agent stderr: \(text)")
+                    diagnosticLog.append("[stderr] \(text.trimmingCharacters(in: .whitespacesAndNewlines))")
                     continue
                 }
-                guard !text.isEmpty else { continue }
 
-                // 剥离 PTY 的 \r，保持纯 \n 换行
-                let cleaned = text.replacingOccurrences(of: "\r", with: "")
-                buffer += cleaned
-
-                // 按换行分割，处理完整行
-                while let newlineIndex = buffer.firstIndex(of: "\n") {
-                    let line = String(buffer[buffer.startIndex..<newlineIndex]).trimmingCharacters(in: .whitespaces)
-                    buffer = String(buffer[buffer.index(after: newlineIndex)...])
-
+                for line in lineBuffer.append(buffer.readableBytesView) {
+                    let line = line.trimmingCharacters(in: .whitespaces)
                     guard !line.isEmpty else { continue }
 
                     // 非 JSON 行记录到诊断日志
@@ -196,8 +185,8 @@ actor SSHACPTransport: ACPTransport {
                 }
             }
             // SSH 通道流正常结束（代理进程退出）
-            if !buffer.isEmpty {
-                print("[SSHACPTransport] readLoop ended with unprocessed buffer: \(buffer.prefix(300))")
+            if lineBuffer.hasRemainder {
+                print("[SSHACPTransport] readLoop ended with unprocessed buffer")
             }
             print("[SSHACPTransport] readLoop ended normally (agent process exited)")
         } catch {

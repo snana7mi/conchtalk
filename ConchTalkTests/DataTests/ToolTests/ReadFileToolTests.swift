@@ -69,6 +69,20 @@ struct ReadFileToolTests {
         #expect(mockClient.executedCommands.first?.contains("cat ") != true)
     }
 
+    @Test("回退到 SSH 时，不是 UTF-8 的文件也拒绝读取，不返回乱码")
+    func undecodableFileIsRefusedOverSSH() async {
+        let mockClient = MockSSHClient()
+        mockClient.sftpFileSizeError = SSHError.commandFailed("sftp unavailable")
+        mockClient.executeResult = "caf\u{FFFD}\n"
+
+        await #expect(throws: ToolError.self) {
+            _ = try await sut.execute(
+                arguments: ["path": "/etc/latin1.conf", "explanation": "test"],
+                sshClient: mockClient
+            )
+        }
+    }
+
     @Test("指定起始行和结束行使用 sed 命令")
     func readWithLineRange() async throws {
         let mockClient = MockSSHClient()

@@ -87,8 +87,8 @@ nonisolated struct WriteFileTool: ToolProtocol, @unchecked Sendable {
                 _ = try await sshClient.execute(command: "mkdir -p \(shellEscape(dir))")
             }
             if append {
-                let existing = (try? await sshClient.sftpReadFile(path: path)) ?? Data()
-                dataToWrite = existing + contentData
+                let existing = try await RemoteFileHistory.existing(path) { try await sshClient.sftpReadFile(path: path) }
+                dataToWrite = (existing ?? Data()) + contentData
             } else {
                 dataToWrite = contentData
             }
@@ -97,17 +97,13 @@ nonisolated struct WriteFileTool: ToolProtocol, @unchecked Sendable {
         // 参数已经合法。改文件前先留会话快照，复制失败则不写入。
         let snapshot = try await RemoteFileHistory.capture(path: path, sshClient: sshClient, journal: journal)
 
-        // 写入前备份：用户显式开启时，备份失败必须可见，不能静默吞错。
-        if createBackup {
+        // 写入前备份：用户显式开启时，备份失败必须可见，不能静默吞错。新文件没有内容可备份。
+        if createBackup, snapshot.existed {
             do {
                 let existingData = try await sshClient.sftpReadFile(path: path)
                 try await sshClient.sftpWriteFile(path: path + ".bak", data: existingData)
             } catch {
-                // 读不到原文件通常意味着首次写入（文件不存在），此时无需备份；
-                // 但若文件确实存在（读/写 .bak 失败），属于真实备份失败，必须上报。
-                if (try? await sshClient.sftpFileSize(path: path)) != nil {
-                    throw ToolError.executionFailed("create_backup requested but backup failed: \(error.localizedDescription)")
-                }
+                throw ToolError.executionFailed("create_backup requested but backup failed: \(error.localizedDescription)")
             }
         }
 

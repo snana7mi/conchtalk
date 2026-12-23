@@ -32,13 +32,18 @@ nonisolated struct ServerAgentInstructions: Equatable, Sendable {
     static let skillPrefix = "<<<SKILL "
     static let skillSuffix = ">>>"
 
-    /// 只读探测命令：仅使用 head / printf / test，不写任何文件。
+    /// AGENTS.md 最多读取的字节数。一个字符最多 4 字节；多读一个字符，超出上限时才能注明还有内容。
+    private static let maxAgentsMarkdownBytes = 4 * (maxAgentsMarkdownChars + 1)
+    /// 每个 SKILL.md 最多读取的字节数，只读开头的 frontmatter。规范允许描述写 1024 个字符，中文约 3 KB，再加上其他字段。
+    private static let maxSkillBytes = 8_000
+
+    /// 只读探测命令：仅使用 head / sed / printf / test，不写任何文件。
     /// 用 `sh -c` 包裹，避免 zsh 的 nomatch 或 fish 语法差异；单引号内不含单引号。
     static let probeCommand = """
-    sh -c 'f="$HOME/AGENTS.md"; [ -f "$f" ] && head -c 12000 "$f"; \
+    sh -c 'f="$HOME/AGENTS.md"; [ -f "$f" ] && head -c \(maxAgentsMarkdownBytes) "$f"; \
     printf "\\n\(skillsMarker)\\n"; n=0; \
     for s in "$HOME"/.agents/skills/*/SKILL.md; do [ -f "$s" ] || continue; n=$((n+1)); [ $n -gt \(maxSkills) ] && break; \
-    printf "\(skillPrefix)%s\(skillSuffix)\\n" "$s"; head -n 40 "$s" | head -c 3000; printf "\\n"; done; exit 0' 2>/dev/null
+    printf "\(skillPrefix)%s\(skillSuffix)\\n" "$s"; head -n 40 "$s" | sed "1n;/^---/q" | head -c \(maxSkillBytes); printf "\\n"; done; exit 0' 2>/dev/null
     """
 
     /// 是否没有任何可注入内容。

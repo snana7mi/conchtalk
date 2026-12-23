@@ -9,10 +9,10 @@ struct RollbackFileToolTests {
     func rollbackNewFileRemovesIt() async throws {
         let journal = RemoteFileChangeJournal()
         let mock = MockSSHClient()
-        // 快照探测时文件还不存在；写入完成后再查大小应成功。
-        mock.sftpFileSizeSequence = [.failure(SSHError.commandFailed("missing"))]
-        mock.sftpFileSizeResult = 5
         let path = "/tmp/brand-new.txt"
+        // 快照探测时文件还不存在；写入完成后再查大小应成功。
+        mock.sftpFileSizeSequence = [.failure(SSHError.noSuchFile(path))]
+        mock.sftpFileSizeResult = 5
 
         let written = try await WriteFileTool(journal: journal).execute(
             arguments: ["path": path, "content": "hello", "explanation": "test"],
@@ -29,6 +29,24 @@ struct RollbackFileToolTests {
         #expect(mock.executedCommands.contains { $0.contains("rm -f") && $0.contains(path) })
         let left = await journal.peek(serverID: nil, path: path)
         #expect(left == nil)
+    }
+
+    /// 记成「新文件」的话，之后回滚会把用户的文件删掉。
+    @Test("查不到原文件时不写入，也不当成新文件记录")
+    func unknownFileIsNotTreatedAsNew() async throws {
+        let journal = RemoteFileChangeJournal()
+        let mock = MockSSHClient()
+        mock.sftpFileSizeError = SSHError.notConnected
+        let path = "/tmp/unknown.txt"
+
+        await #expect(throws: ToolError.self) {
+            _ = try await WriteFileTool(journal: journal).execute(
+                arguments: ["path": path, "content": "next", "explanation": "test"],
+                sshClient: mock
+            )
+        }
+        #expect(mock.writtenFiles.isEmpty)
+        #expect(await journal.peek(serverID: nil, path: path) == nil)
     }
 
     @Test("已有文件会 cp 快照，回滚时原子替换回来")

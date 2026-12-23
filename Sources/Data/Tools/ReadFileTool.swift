@@ -120,13 +120,15 @@ nonisolated struct ReadFileTool: ToolProtocol, @unchecked Sendable {
 
     /// SFTP 不可用时只取有限前缀，不再 `cat` 整个文件。
     private func readTextViaSSH(path: String, sshClient: SSHClientProtocol) async throws -> ToolExecutionResult {
-        let command = "head -c \(ReadFilePolicy.maxBytes + 1) \(shellEscape(path))"
+        // 末尾不完整的字符（最多 3 字节）会被去掉，多读 4 字节才能看出文件超限
+        let command = "head -c \(ReadFilePolicy.maxBytes + 4) \(shellEscape(path))"
         let output = try await sshClient.execute(command: command, timeout: 60, reclaimOnTimeout: true)
+        // 不合法的 UTF-8 已经换成 U+FFFD，和 SFTP 读取时一样拒绝，免得模型把乱码写回文件
+        if output.contains("\0") || output.unicodeScalars.contains("\u{FFFD}") {
+            throw ToolError.executionFailed(ReadFilePolicy.binaryMessage)
+        }
         if output.utf8.count > ReadFilePolicy.maxBytes {
             throw ToolError.executionFailed(ReadFilePolicy.tooLargeMessage(byteCount: UInt64(output.utf8.count)))
-        }
-        if output.contains("\0") {
-            throw ToolError.executionFailed(ReadFilePolicy.binaryMessage)
         }
         return ToolExecutionResult(output: output)
     }

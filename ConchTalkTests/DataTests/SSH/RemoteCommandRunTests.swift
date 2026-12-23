@@ -16,6 +16,18 @@ struct RemoteCommandRunTests {
         }
     }
 
+    @Test("有几个字节不是完整的 UTF-8 时，其余输出照常返回")
+    func undecodableBytesKeepTheRest() async throws {
+        try await withClient { client in
+            // 「你好」只收到前 4 个字节
+            let cut = try await client.execute(command: #"printf '\344\275\240\345'"#)
+            #expect(cut == "你")
+            // 中间夹着一个不合法的字节
+            let mixed = try await client.execute(command: #"printf 'a\377b'"#)
+            #expect(mixed == "a\u{FFFD}b")
+        }
+    }
+
     @Test("超时后保留已经收到的输出，不带内部标记")
     func timeoutKeepsPartialOutput() async throws {
         try await withClient { client in

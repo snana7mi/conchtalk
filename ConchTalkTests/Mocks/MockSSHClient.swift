@@ -15,6 +15,8 @@ final class MockSSHClient: SSHClientProtocol, @unchecked Sendable {
 
     private(set) var callHistory: [CallRecord] = []
     private(set) var executedCommands: [String] = []
+    /// 每个路径最后一次写入的内容。
+    private(set) var writtenFiles: [String: Data] = [:]
 
     // MARK: - 可配置行为
 
@@ -148,6 +150,7 @@ final class MockSSHClient: SSHClientProtocol, @unchecked Sendable {
     func sftpWriteFile(path: String, data: Data) async throws {
         callHistory.append(CallRecord(method: "sftpWriteFile", arguments: ["path": path]))
         if let error = sftpWriteError { throw error }
+        writtenFiles[path] = data
     }
 
     func sftpFileSize(path: String) async throws -> UInt64 {
@@ -182,6 +185,7 @@ final class MockSSHClient: SSHClientProtocol, @unchecked Sendable {
     func reset() {
         callHistory = []
         executedCommands = []
+        writtenFiles = [:]
         executeResultIndex = 0
         sftpReadIndex = 0
         connectError = nil

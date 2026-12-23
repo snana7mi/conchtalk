@@ -88,6 +88,57 @@ struct WriteFileToolTests {
         #expect(result.output.contains("Appended to") || result.output.contains("bytes"))
     }
 
+    @Test("追加时保留原内容；文件不存在时从空内容开始", arguments: [
+        (original: "old\n", written: "old\nnew\n"), (original: nil, written: "new\n"),
+    ] as [(String?, String)])
+    func appendKeepsTheOriginal(original: String?, written: String) async throws {
+        let mockClient = MockSSHClient()
+        if let original {
+            mockClient.sftpReadResult = Data(original.utf8)
+        } else {
+            mockClient.sftpReadError = SSHError.noSuchFile("/tmp/log.txt")
+            mockClient.sftpFileSizeSequence = [.failure(SSHError.noSuchFile("/tmp/log.txt"))]
+        }
+
+        _ = try await WriteFileTool(journal: RemoteFileChangeJournal()).execute(
+            arguments: ["path": "/tmp/log.txt", "content": "new\n", "append": true, "explanation": "test"],
+            sshClient: mockClient
+        )
+        #expect(mockClient.writtenFiles == ["/tmp/log.txt": Data(written.utf8)])
+    }
+
+    /// 当成空文件继续写，原来的内容就没了。
+    @Test("追加前读不到原文件时不写入，并说明没有写", arguments: [
+        SSHError.notConnected, .commandFailed("Permission denied"),
+    ])
+    func appendStopsWhenTheOriginalIsUnreadable(error: SSHError) async {
+        let mockClient = MockSSHClient()
+        mockClient.sftpReadError = error
+
+        let thrown = await #expect(throws: ToolError.self) {
+            _ = try await sut.execute(
+                arguments: ["path": "/tmp/log.txt", "content": "new\n", "append": true, "explanation": "test"],
+                sshClient: mockClient
+            )
+        }
+        #expect(thrown?.localizedDescription.contains("nothing was written") == true)
+        #expect(mockClient.writtenFiles.isEmpty)
+    }
+
+    @Test("要求备份时，备份失败就不写入")
+    func failedBackupStopsTheWrite() async {
+        let mockClient = MockSSHClient()
+        mockClient.sftpReadError = SSHError.commandFailed("Permission denied")
+
+        await #expect(throws: ToolError.self) {
+            _ = try await sut.execute(
+                arguments: ["path": "/tmp/app.conf", "content": "new", "create_backup": true, "explanation": "test"],
+                sshClient: mockClient
+            )
+        }
+        #expect(mockClient.writtenFiles.isEmpty)
+    }
+
     @Test("文本写入使用 SFTP 而非 heredoc")
     func textWriteUsesSFTP() async throws {
         let mockClient = MockSSHClient()

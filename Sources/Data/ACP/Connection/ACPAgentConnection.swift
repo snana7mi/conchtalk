@@ -13,9 +13,9 @@ actor ACPAgentConnection: AgentConnection {
     private var connection: ACPClientConnection?
     private var sessionId: SessionId?
 
-    private var updateHandler: (@Sendable (SessionUpdate) -> Void)?
-    private var disconnectHandler: (@Sendable () -> Void)?
-    private var configUpdateHandler: (@Sendable () -> Void)?
+    private var updateHandler: (@Sendable (SessionUpdate) async -> Void)?
+    private var disconnectHandler: (@Sendable () async -> Void)?
+    private var configUpdateHandler: (@Sendable () async -> Void)?
     private var permissionHandler: (@Sendable (ACPPermissionRequest) async -> Bool)?
 
     /// Agent 广播的 config/model/mode 状态。
@@ -29,15 +29,15 @@ actor ACPAgentConnection: AgentConnection {
         self.agentInfo = agentInfo
     }
 
-    func setUpdateHandler(_ handler: @escaping @Sendable (SessionUpdate) -> Void) {
+    func setUpdateHandler(_ handler: @escaping @Sendable (SessionUpdate) async -> Void) {
         updateHandler = handler
     }
 
-    func setDisconnectHandler(_ handler: @escaping @Sendable () -> Void) {
+    func setDisconnectHandler(_ handler: @escaping @Sendable () async -> Void) {
         disconnectHandler = handler
     }
 
-    func setConfigUpdateHandler(_ handler: @escaping @Sendable () -> Void) {
+    func setConfigUpdateHandler(_ handler: @escaping @Sendable () async -> Void) {
         configUpdateHandler = handler
     }
 
@@ -78,7 +78,7 @@ actor ACPAgentConnection: AgentConnection {
 
             // 必须在 connect() 前注册 handler，避免丢失握手期间的通知
             await candidateConnection.setUpdateHandler { [weak self] update in
-                Task { await self?.forwardUpdate(update) }
+                await self?.forwardUpdate(update)
             }
             // 与 setUpdateHandler 同点位：connect() 前注册，避免丢失握手期间的权限请求
             if let permissionHandler = await self?.permissionHandler {
@@ -166,7 +166,7 @@ actor ACPAgentConnection: AgentConnection {
             _ = try await conn.prompt(sessionId: sid, text: text)
         } catch {
             if case ACPConnectionError.disconnected = error {
-                disconnectHandler?()
+                await disconnectHandler?()
             }
             throw error
         }
@@ -224,22 +224,22 @@ actor ACPAgentConnection: AgentConnection {
     }
 
     /// 转发 ACP 更新，拦截 config 状态。
-    private func forwardUpdate(_ update: SessionUpdate) {
+    private func forwardUpdate(_ update: SessionUpdate) async {
         switch update {
         case .configOptionUpdate(let options):
             configOptions = options
-            configUpdateHandler?()
+            await configUpdateHandler?()
         case .availableCommandsUpdate(let commands):
             availableCommands = commands
-            configUpdateHandler?()
+            await configUpdateHandler?()
         case .currentModeUpdate(let modeId):
             if let modes = modesInfo {
                 modesInfo = ModesInfo(currentModeId: modeId, availableModes: modes.availableModes)
-                configUpdateHandler?()
+                await configUpdateHandler?()
             }
         default:
             break
         }
-        updateHandler?(update)
+        await updateHandler?(update)
     }
 }

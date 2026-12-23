@@ -73,6 +73,31 @@ struct ServerAgentInstructionsTests {
         #expect(parsed.skills.first?.description.count == ServerAgentInstructions.maxSkillDescriptionChars)
     }
 
+    @Test("中文说明和技能很长时，经 SSH 也能完整读到，超出上限会注明", arguments: [
+        (notes: 7_801, isCut: false), (notes: 12_001, isCut: true),
+    ])
+    func longChineseContentOverSSH(notes count: Int, isCut: Bool) async throws {
+        // 开头放一个 ASCII 字符，按字节截断的位置就会落在汉字中间
+        let notes = "#" + String(repeating: "服务器约定。", count: (count - 1) / 6)
+        let skillDescription = String(repeating: "部署", count: 512)
+        let skill = "---\nname: deploy\ndescription: \(skillDescription)\n---\n" + String(repeating: "步骤", count: 2_000)
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("home-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let skillDirectory = home.appendingPathComponent(".agents/skills/deploy")
+        try FileManager.default.createDirectory(at: skillDirectory, withIntermediateDirectories: true)
+        try Data(notes.utf8).write(to: home.appendingPathComponent("AGENTS.md"))
+        try Data(skill.utf8).write(to: skillDirectory.appendingPathComponent("SKILL.md"))
+
+        let fixture = try await LoopbackSSHFixture(home: home.path)
+        try await fixture.connectAccepting()
+        let instructions = try #require(await fixture.manager.agentInstructions(for: fixture.server.id))
+        await fixture.tearDown()
+
+        let expected = isCut ? "\(notes.prefix(8_000))\n… [AGENTS.md truncated; read the file for the rest]" : notes
+        #expect(instructions.agentsMarkdown == expected)
+        #expect(instructions.skills.map(\.description) == ["\(skillDescription.prefix(199))…"])
+    }
+
     @Test("技能数量受上限约束")
     func skillLimit() throws {
         var output = "\n<<<CONCHTALK_SKILLS>>>\n"

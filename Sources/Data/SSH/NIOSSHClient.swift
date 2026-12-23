@@ -347,8 +347,8 @@ actor NIOSSHClient: SSHClientProtocol {
             print("[SSH] TTYSTDError for command: \(command)")
             throw SSHError.commandFailed("Command produced error output")
         } catch let error as SSHClient.CommandFailed {
-            let stdoutStr = String(data: Data(buffer: stdout), encoding: .utf8) ?? ""
-            let stderrStr = String(data: Data(buffer: stderr), encoding: .utf8) ?? ""
+            let stdoutStr = CommandOutputBuffer.decodeWholeCharacters(stdout.readableBytesView)
+            let stderrStr = CommandOutputBuffer.decodeWholeCharacters(stderr.readableBytesView)
             if let timeoutExitCode,
                RemoteCommandSupervisor.isTimeoutResult(exitCode: error.exitCode, stdout: stdoutStr, stderr: stderrStr),
                error.exitCode == timeoutExitCode {
@@ -365,8 +365,8 @@ actor NIOSSHClient: SSHClientProtocol {
             )
         }
 
-        let stdoutStr = String(data: Data(buffer: stdout), encoding: .utf8) ?? ""
-        let stderrStr = String(data: Data(buffer: stderr), encoding: .utf8) ?? ""
+        let stdoutStr = CommandOutputBuffer.decodeWholeCharacters(stdout.readableBytesView)
+        let stderrStr = CommandOutputBuffer.decodeWholeCharacters(stderr.readableBytesView)
 
         if !stderrStr.isEmpty {
             print("[SSH stderr] \(command): \(stderrStr)")
@@ -578,13 +578,25 @@ actor NIOSSHClient: SSHClientProtocol {
 
     // MARK: - SFTP
 
-    /// 通过 SFTP 读取远端文件内容。
-    func sftpReadFile(path: String) async throws -> Data {
+    /// 通过 SFTP 查看远端文件，并把服务器答复的失败原因换成 `SSHError`。
+    /// 「文件不存在」单独区分，写文件前要靠它判断能不能从空内容开始。
+    private func inspectOverSFTP<Value: Sendable>(
+        _ path: String,
+        _ body: @escaping @Sendable (SFTPClient) async throws -> Value
+    ) async throws -> Value {
         guard _isConnected, let client else {
             throw SSHError.notConnected
         }
+        do {
+            return try await client.withSFTP(body)
+        } catch let status as SFTPMessage.Status {
+            throw status.errorCode == .noSuchFile ? SSHError.noSuchFile(path) : SSHError.commandFailed(status.message)
+        }
+    }
 
-        return try await client.withSFTP { sftp in
+    /// 通过 SFTP 读取远端文件内容。
+    func sftpReadFile(path: String) async throws -> Data {
+        try await inspectOverSFTP(path) { sftp in
             let data = try await sftp.withFile(filePath: path, flags: .read) { file in
                 try await file.readAll()
             }
@@ -599,12 +611,9 @@ actor NIOSSHClient: SSHClientProtocol {
 
     /// 只读取文件前缀，避免为了判断二进制而把整个文件拉进内存。
     func sftpReadPrefix(path: String, maxBytes: Int) async throws -> Data {
-        guard _isConnected, let client else {
-            throw SSHError.notConnected
-        }
         if maxBytes <= 0 { return Data() }
         let length = UInt32(min(maxBytes, Int(UInt32.max)))
-        return try await client.withSFTP { sftp in
+        return try await inspectOverSFTP(path) { sftp in
             try await sftp.withFile(filePath: path, flags: .read) { file in
                 let buffer = try await file.read(from: 0, length: length)
                 return Data(buffer: buffer)
@@ -614,11 +623,7 @@ actor NIOSSHClient: SSHClientProtocol {
 
     /// 通过 SFTP 获取远端文件大小（字节）。
     func sftpFileSize(path: String) async throws -> UInt64 {
-        guard _isConnected, let client else {
-            throw SSHError.notConnected
-        }
-
-        return try await client.withSFTP { sftp in
+        try await inspectOverSFTP(path) { sftp in
             let attributes = try await sftp.getAttributes(at: path)
             guard let size = attributes.size else {
                 throw SSHError.commandFailed("Unable to get file size")
@@ -831,6 +836,8 @@ enum SSHError: LocalizedError, Equatable {
     case connectionFailed(String)
     case authenticationFailed
     case commandFailed(String)
+    /// 服务器答复没有这个文件。断线、没有权限等读不到的情况不算。
+    case noSuchFile(String)
     case timeout
     case hostKeyMismatch(host: String, stored: String, received: String)
     /// 用户拒绝了这枚主机密钥。`stored == nil` 表示首次连接。
@@ -854,6 +861,7 @@ enum SSHError: LocalizedError, Equatable {
         case .connectionFailed(let msg): return String(localized: "Connection failed: \(msg)")
         case .authenticationFailed: return String(localized: "Authentication failed. Please check your username and password/key.")
         case .commandFailed(let msg): return String(localized: "Command failed: \(msg)")
+        case .noSuchFile(let path): return String(localized: "No such file: \(path)", bundle: LanguageSettings.currentBundle)
         case .timeout: return String(localized: "Connection timed out. Please check your network and server address.")
         case .hostKeyMismatch(let host, let stored, let received):
             return String(

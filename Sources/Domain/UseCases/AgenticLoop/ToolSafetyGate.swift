@@ -156,6 +156,8 @@ nonisolated enum ToolSafetyGate {
             "Could not connect to the server, so nothing was run: \(reason)"
         case SSHError.commandFailed(let reason):
             reason
+        case SSHError.noSuchFile(let path):
+            "No such file: \(path)"
         case SSHError.timeout:
             "No result within the time limit. It may have partly run, so check the current state before running it again."
         default:

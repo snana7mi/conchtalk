@@ -86,6 +86,19 @@ struct WebFetchToolSafetyTests {
             #expect(result.output == "URL: https://1.1.1.1/\nContent-Type: text/plain\nFormat: markdown\n---\nhello")
         }
 
+        @Test("图片等二进制内容只说明一句，不把乱码交给模型")
+        func binaryContentIsNotReturned() async throws {
+            let mock = MockSSHClient()
+            mock.executeResults = [
+                "none", "/tmp/conchtalk_wf.test\n200\nimage/png", "\u{FFFD}PNG\r\n\u{1A}\n\0\0\0\rIHDR", "",
+            ]
+            let result = try await WebFetchTool().execute(
+                arguments: ["url": "https://1.1.1.1/logo.png", "explanation": "test"],
+                sshClient: mock
+            )
+            #expect(result.output.hasSuffix("---\n[Binary content, not shown]"))
+        }
+
         @Test("HTTP 错误按失败处理")
         func httpErrorIsAFailure() async throws {
             let mock = MockSSHClient()

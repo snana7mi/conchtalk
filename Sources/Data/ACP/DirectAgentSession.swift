@@ -145,13 +145,13 @@ actor DirectAgentSession: DirectAgentSessionType {
 
         // 设置回调（必须在 connect() 前注册，避免丢失握手期间的通知）
         await connection.setUpdateHandler { [weak self] update in
-            Task { await self?.forwardUpdate(update) }
+            await self?.forwardUpdate(update)
         }
         await connection.setDisconnectHandler { [weak self] in
-            Task { await self?.handleDisconnect() }
+            await self?.handleDisconnect()
         }
         await connection.setConfigUpdateHandler { [weak self] in
-            Task { await self?.handleConfigUpdate() }
+            await self?.handleConfigUpdate()
         }
         if let permissionHandler {
             await connection.setPermissionHandler(permissionHandler)

@@ -9,7 +9,7 @@ nonisolated struct ShellResult: Sendable {
 
 /// 启动 `/bin/sh -c script`，标准输出和标准错误写到指定的描述符，其他描述符都不继承。
 /// 模拟器里的测试进程就是 macOS 进程，可以直接启动 /bin/sh。
-nonisolated func spawnShell(_ script: String, stdout: Int32, stderr: Int32) throws -> pid_t {
+nonisolated func spawnShell(_ script: String, stdout: Int32, stderr: Int32, home: String? = nil) throws -> pid_t {
     var actions: posix_spawn_file_actions_t?
     posix_spawn_file_actions_init(&actions)
     defer { posix_spawn_file_actions_destroy(&actions) }
@@ -28,7 +28,8 @@ nonisolated func spawnShell(_ script: String, stdout: Int32, stderr: Int32) thro
     posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_CLOEXEC_DEFAULT))
 
     let arguments: [UnsafeMutablePointer<CChar>?] = [strdup("/bin/sh"), strdup("-c"), strdup(script), nil]
-    let environment: [UnsafeMutablePointer<CChar>?] = [strdup("PATH=/usr/bin:/bin"), nil]
+    let variables = ["PATH=/usr/bin:/bin"] + (home.map { ["HOME=\($0)"] } ?? [])
+    let environment: [UnsafeMutablePointer<CChar>?] = variables.map { strdup($0) } + [nil]
     defer { (arguments + environment).forEach { free($0) } }
 
     var pid: pid_t = 0

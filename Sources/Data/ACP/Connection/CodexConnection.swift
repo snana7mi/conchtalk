@@ -139,8 +139,8 @@ actor CodexConnection: AgentConnection {
     private var isDrainingCanceledTurn = false
     private var canceledTurnDrainTask: Task<Void, Never>?
 
-    private var updateHandler: (@Sendable (SessionUpdate) -> Void)?
-    private var disconnectHandler: (@Sendable () -> Void)?
+    private var updateHandler: (@Sendable (SessionUpdate) async -> Void)?
+    private var disconnectHandler: (@Sendable () async -> Void)?
     /// 权限请求回调：由 DirectAgentSession 设置，桥接到 UI 审批流程。
     private var permissionRequestHandler: (@Sendable (ACPPermissionRequest) async -> Bool)?
     private(set) var configOptions: [SessionConfigOption] = []
@@ -155,15 +155,15 @@ actor CodexConnection: AgentConnection {
         self.sshClient = sshClient
     }
 
-    func setUpdateHandler(_ handler: @escaping @Sendable (SessionUpdate) -> Void) {
+    func setUpdateHandler(_ handler: @escaping @Sendable (SessionUpdate) async -> Void) {
         updateHandler = handler
     }
 
-    func setDisconnectHandler(_ handler: @escaping @Sendable () -> Void) {
+    func setDisconnectHandler(_ handler: @escaping @Sendable () async -> Void) {
         disconnectHandler = handler
     }
 
-    func setConfigUpdateHandler(_ handler: @escaping @Sendable () -> Void) {}
+    func setConfigUpdateHandler(_ handler: @escaping @Sendable () async -> Void) {}
 
     /// Codex 的命令执行 / 文件修改审批以服务端 JSON-RPC 请求下发
     /// （item/commandExecution/requestApproval、item/fileChange/requestApproval），经此回调交给 App 权限 UI。
@@ -467,19 +467,19 @@ actor CodexConnection: AgentConnection {
         case "item/started":
             guard let item = try? notif.decodeItemParams() else { return }
             if let update = CodexMessageTranslator.translateItemStarted(item) {
-                updateHandler?(update)
+                await updateHandler?(update)
             }
 
         case "item/completed":
             guard let item = try? notif.decodeItemParams() else { return }
             if let update = CodexMessageTranslator.translateItemCompleted(item) {
-                updateHandler?(update)
+                await updateHandler?(update)
             }
 
         case "item/agentMessage/delta":
             guard let delta = try? notif.decodeDelta(), !delta.isEmpty else { return }
             let update = CodexMessageTranslator.translateDelta(delta)
-            updateHandler?(update)
+            await updateHandler?(update)
 
         case "turn/completed":
             if isDrainingCanceledTurn {
@@ -523,7 +523,7 @@ actor CodexConnection: AgentConnection {
             await buffer.fail(ACPConnectionError.disconnected)
         }
         pendingRPC.removeAll()
-        disconnectHandler?()
+        await disconnectHandler?()
     }
 
     private func finishCanceledTurnDrainIfNeeded() async {

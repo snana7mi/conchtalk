@@ -108,8 +108,8 @@ actor ClaudeCodeConnection: AgentConnection {
     private var isDrainingCanceledTurn = false
     private var canceledTurnDrainTask: Task<Void, Never>?
 
-    private var updateHandler: (@Sendable (SessionUpdate) -> Void)?
-    private var disconnectHandler: (@Sendable () -> Void)?
+    private var updateHandler: (@Sendable (SessionUpdate) async -> Void)?
+    private var disconnectHandler: (@Sendable () async -> Void)?
 
     /// 权限请求回调：由 DirectAgentSession 设置，桥接到 UI 审批流程。
     var permissionRequestHandler: (@Sendable (ACPPermissionRequest) async -> Bool)?
@@ -124,15 +124,15 @@ actor ClaudeCodeConnection: AgentConnection {
         self.sshClient = sshClient
     }
 
-    func setUpdateHandler(_ handler: @escaping @Sendable (SessionUpdate) -> Void) {
+    func setUpdateHandler(_ handler: @escaping @Sendable (SessionUpdate) async -> Void) {
         updateHandler = handler
     }
 
-    func setDisconnectHandler(_ handler: @escaping @Sendable () -> Void) {
+    func setDisconnectHandler(_ handler: @escaping @Sendable () async -> Void) {
         disconnectHandler = handler
     }
 
-    func setConfigUpdateHandler(_ handler: @escaping @Sendable () -> Void) {}
+    func setConfigUpdateHandler(_ handler: @escaping @Sendable () async -> Void) {}
 
     func setPermissionHandler(_ handler: @escaping @Sendable (ACPPermissionRequest) async -> Bool) {
         permissionRequestHandler = handler
@@ -343,14 +343,14 @@ actor ClaudeCodeConnection: AgentConnection {
         case .assistant(let assistantMsg):
             for block in assistantMsg.message.content {
                 let update = ClaudeCodeMessageTranslator.translateContentBlock(block)
-                updateHandler?(update)
+                await updateHandler?(update)
             }
 
         case .user(let userMsg):
             if let content = userMsg.message?.content {
                 for item in content where item.type == "tool_result" {
                     let update = ClaudeCodeMessageTranslator.translateToolResult(item)
-                    updateHandler?(update)
+                    await updateHandler?(update)
                 }
             }
 
@@ -398,7 +398,7 @@ actor ClaudeCodeConnection: AgentConnection {
             title: description,
             kind: .execute
         ))
-        updateHandler?(update)
+        await updateHandler?(update)
 
         let permRequest = ACPPermissionRequest(
             description: description,
@@ -434,7 +434,7 @@ actor ClaudeCodeConnection: AgentConnection {
         if turnToken > 0 {
             await promptCompletionSignal.fail(ACPConnectionError.disconnected, for: turnToken)
         }
-        disconnectHandler?()
+        await disconnectHandler?()
     }
 
     private func finishCanceledTurnDrainIfNeeded() async {

@@ -4078,6 +4078,22 @@
         }
       }
     },
+    "No such file: %@" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ファイルが見つかりません：%@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "找不到文件：%@"
+          }
+        }
+      }
+    },
     "No subdirectories" : {
       "localizations" : {
         "en" : {

@@ -54,12 +54,12 @@ protocol AgentConnection: Actor, Sendable {
     func cancelPrompt() async
     /// 断开连接。
     func disconnect() async
-    /// 设置流式更新回调。
-    func setUpdateHandler(_ handler: @escaping @Sendable (SessionUpdate) -> Void)
+    /// 设置流式更新回调。连接等它处理完一条才读下一条消息，所以更新不会乱序，也不会晚于这一轮的结束。
+    func setUpdateHandler(_ handler: @escaping @Sendable (SessionUpdate) async -> Void)
     /// 设置断开回调。
-    func setDisconnectHandler(_ handler: @escaping @Sendable () -> Void)
+    func setDisconnectHandler(_ handler: @escaping @Sendable () async -> Void)
     /// 设置 config 更新回调。
-    func setConfigUpdateHandler(_ handler: @escaping @Sendable () -> Void)
+    func setConfigUpdateHandler(_ handler: @escaping @Sendable () async -> Void)
     /// 设置权限请求回调（代理请求用户审批工具调用时触发）。
     func setPermissionHandler(_ handler: @escaping @Sendable (ACPPermissionRequest) async -> Bool)
 }

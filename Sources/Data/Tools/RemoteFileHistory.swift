@@ -8,6 +8,20 @@ nonisolated enum RemoteFileHistory {
     /// 单次快照复制上限。再大的文件仍允许写入，但这次变更不能回滚。
     static let maxSnapshotBytes: UInt64 = 32 * 1024 * 1024
 
+    /// 写入前查看原文件，文件不存在时返回 nil。
+    /// 断线、没有权限等其他错误一律中止写入：当成不存在的话，追加会清掉原内容，回滚会删掉原文件。
+    static func existing<Value>(_ path: String, read: () async throws -> Value) async throws -> Value? {
+        do {
+            return try await read()
+        } catch SSHError.noSuchFile {
+            return nil
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw ToolError.executionFailed("Could not read \(path), so nothing was written: \(error.localizedDescription)")
+        }
+    }
+
     /// 写入前记录原文件。返回值要附在工具结果里，方便模型调用 rollback_file。
     static func capture(
         path rawPath: String,
@@ -18,7 +32,7 @@ nonisolated enum RemoteFileHistory {
         let serverID = await sshClient.serverID
         let id = UUID().uuidString
         let snapshot: RemoteFileChangeJournal.Snapshot
-        if let size = try? await sshClient.sftpFileSize(path: path) {
+        if let size = try await existing(path, read: { try await sshClient.sftpFileSize(path: path) }) {
             if size > maxSnapshotBytes {
                 snapshot = RemoteFileChangeJournal.Snapshot(
                     id: id, path: path, snapshotPath: nil, existed: true, byteCount: size, restorable: false

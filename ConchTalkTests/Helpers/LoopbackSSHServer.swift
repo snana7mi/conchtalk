@@ -9,13 +9,20 @@ import os
 
 /// LoopbackSSHServer：
 /// 只监听 127.0.0.1 的随机端口，接受任意密码，收到的命令交给本机 /bin/sh 执行，
-/// 让测试不依赖外部服务器就能跑完整的 SSH 流程。
+/// 打开的 shell 由 `agent` 应答，让测试不依赖外部服务器就能跑完整的 SSH 流程。
 nonisolated final class LoopbackSSHServer: Sendable {
     private struct State {
         var hostKey = Curve25519.Signing.PrivateKey()
         var connections: [ObjectIdentifier: any Channel] = [:]
         var totalConnections = 0
     }
+
+    /// 代理收到一行输入后的反应：写回这些行，`exits` 为真时随后退出。
+    struct AgentReply: Sendable {
+        var lines: [String]
+        var exits = false
+    }
+    typealias Agent = @Sendable (_ line: String) -> AgentReply
 
     let port: Int
     private let listener: any Channel
@@ -27,7 +34,10 @@ nonisolated final class LoopbackSSHServer: Sendable {
         self.state = state
     }
 
-    static func start() async throws -> LoopbackSSHServer {
+    /// - Parameters:
+    ///   - home: 命令看到的 `$HOME`，不给就没有这个变量。
+    ///   - agent: 代替 shell 里启动的代理应答，不给就拒绝打开 shell。
+    static func start(home: String? = nil, agent: Agent? = nil) async throws -> LoopbackSSHServer {
         let state = OSAllocatedUnfairLock(uncheckedState: State())
         let listener = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .childChannelInitializer { channel in
@@ -47,7 +57,7 @@ nonisolated final class LoopbackSSHServer: Sendable {
                         )),
                         allocator: channel.allocator,
                         inboundChildChannelInitializer: { child, _ in
-                            child.pipeline.addHandler(ShellExecHandler())
+                            child.pipeline.addHandler(SessionHandler(home: home, agent: agent))
                         }
                     ))
                 }
@@ -99,37 +109,63 @@ nonisolated private struct AcceptAnyPassword: NIOSSHServerUserAuthenticationDele
 
 /// 执行客户端发来的命令。与 OpenSSH 一样：进程一退出就发退出码，
 /// 但要等所有占着输出的进程都结束才关闭通道。
-nonisolated private final class ShellExecHandler: ChannelInboundHandler, Sendable {
+nonisolated private final class SessionHandler: ChannelInboundHandler, Sendable {
     typealias InboundIn = SSHChannelData
+
+    private let home: String?
+    private let agent: LoopbackSSHServer.Agent?
+    private let input = LockedBox(LineBuffer())
+
+    init(home: String?, agent: LoopbackSSHServer.Agent?) {
+        self.home = home
+        self.agent = agent
+    }
 
     func handlerAdded(context: ChannelHandlerContext) {
         context.channel.setOption(ChannelOptions.allowRemoteHalfClosure, value: true).whenFailure { _ in }
     }
 
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
-        guard let request = event as? SSHChannelRequestEvent.ExecRequest else {
-            return context.fireUserInboundEventTriggered(event)
-        }
         let channel = context.channel
-        do {
-            try Self.run(request.command, on: channel)
+        switch event {
+        case let request as SSHChannelRequestEvent.ExecRequest:
+            do {
+                try run(request.command, on: channel)
+                channel.triggerUserOutboundEvent(ChannelSuccessEvent(), promise: nil)
+            } catch {
+                channel.triggerUserOutboundEvent(ChannelFailureEvent(), promise: nil)
+            }
+        case is SSHChannelRequestEvent.ShellRequest where agent != nil:
             channel.triggerUserOutboundEvent(ChannelSuccessEvent(), promise: nil)
-        } catch {
-            channel.triggerUserOutboundEvent(ChannelFailureEvent(), promise: nil)
+        default:
+            context.fireUserInboundEventTriggered(event)
         }
     }
 
-    private static func run(_ command: String, on channel: any Channel) throws {
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        guard let agent, case .byteBuffer(let bytes) = unwrapInboundIn(data).data else { return }
+        for line in input.withValue({ $0.append(bytes.readableBytesView) }) {
+            let reply = agent(line)
+            var output = ByteBuffer(string: reply.lines.map { $0 + "\n" }.joined())
+            // 每条 SSH 消息只带 97 字节，断开的位置经常落在一个汉字中间
+            while let piece = output.readSlice(length: min(97, output.readableBytes)), piece.readableBytes > 0 {
+                context.channel.writeAndFlush(SSHChannelData(type: .channel, data: .byteBuffer(piece)), promise: nil)
+            }
+            if reply.exits { context.channel.close(promise: nil) }
+        }
+    }
+
+    private func run(_ command: String, on channel: any Channel) throws {
         let stdout = try makePipe()
         let stderr = try makePipe()
-        let pid = try spawnShell(command, stdout: stdout.write, stderr: stderr.write)
+        let pid = try spawnShell(command, stdout: stdout.write, stderr: stderr.write, home: home)
         close(stdout.write)
         close(stderr.write)
 
         let finished = DispatchGroup()
         let queue = DispatchQueue(label: "loopback-exec", attributes: .concurrent)
-        queue.async(group: finished) { forward(stdout.read, as: .channel, to: channel) }
-        queue.async(group: finished) { forward(stderr.read, as: .stdErr, to: channel) }
+        queue.async(group: finished) { Self.forward(stdout.read, as: .channel, to: channel) }
+        queue.async(group: finished) { Self.forward(stderr.read, as: .stdErr, to: channel) }
         queue.async(group: finished) {
             let status = SSHChannelRequestEvent.ExitStatus(exitStatus: Int(waitForExit(of: pid)))
             channel.triggerUserOutboundEvent(status, promise: nil)

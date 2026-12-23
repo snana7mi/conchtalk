@@ -77,13 +77,13 @@ actor ACPClientConnection {
     /// session/load 回放期间丢弃 session/update：历史已在本地聊天记录中，重复渲染会造成消息翻倍。
     private var suppressSessionUpdates = false
 
-    /// 会话更新回调：代理发送流式更新时调用。
-    var sessionUpdateHandler: (@Sendable (SessionUpdate) -> Void)?
+    /// 会话更新回调：代理发送流式更新时调用。处理完一条才读下一条消息。
+    var sessionUpdateHandler: (@Sendable (SessionUpdate) async -> Void)?
 
     /// 权限请求回调：代理请求用户审批时调用。
     var permissionRequestHandler: (@Sendable (ACPPermissionRequest) async -> Bool)?
 
-    func setUpdateHandler(_ handler: @escaping @Sendable (SessionUpdate) -> Void) {
+    func setUpdateHandler(_ handler: @escaping @Sendable (SessionUpdate) async -> Void) {
         sessionUpdateHandler = handler
     }
 
@@ -255,7 +255,7 @@ actor ACPClientConnection {
     }
 
     /// 路由单条消息到对应处理器。
-    private func routeMessage(_ message: ACPMessage) {
+    private func routeMessage(_ message: ACPMessage) async {
         lastInboundActivity = .now
         #if DEBUG
         switch message {
@@ -289,7 +289,7 @@ actor ACPClientConnection {
             }
 
         case .notification(let notification):
-            handleNotification(method: notification.method, params: notification.params)
+            await handleNotification(method: notification.method, params: notification.params)
 
         case .request(let request):
             handleAgentRequest(id: request.id, method: request.method, params: request.params)
@@ -297,14 +297,14 @@ actor ACPClientConnection {
     }
 
     /// 处理代理发来的通知。
-    private func handleNotification(method: String, params: AnyCodable?) {
+    private func handleNotification(method: String, params: AnyCodable?) async {
         guard method == "session/update", let params else { return }
         do {
             let data = try JSONEncoder().encode(params)
             // 优先尝试 ACPModel 标准解码
             do {
                 let notification = try JSONDecoder().decode(SessionUpdateNotification.self, from: data)
-                deliver(notification.update)
+                await deliver(notification.update)
                 return
             } catch {
                 #if DEBUG
@@ -314,7 +314,7 @@ actor ACPClientConnection {
             // Fallback：处理非标准 update 类型（thinking_chunk, text_chunk, turn_complete, end_turn 等）
             // 以及标准类型但 ContentBlock 解码失败的情况（如未知 content type）
             if let fallbackUpdate = Self.decodeFallbackUpdate(from: data) {
-                deliver(fallbackUpdate)
+                await deliver(fallbackUpdate)
             } else {
                 #if DEBUG
                 let preview = String(data: data, encoding: .utf8)?.prefix(300) ?? "nil"
@@ -327,9 +327,9 @@ actor ACPClientConnection {
     }
 
     /// 分发 update；session/load 回放期间丢弃历史内容类 update，但保留命令 / 配置 / 模式等状态类 update。
-    private func deliver(_ update: SessionUpdate) {
+    private func deliver(_ update: SessionUpdate) async {
         if suppressSessionUpdates && Self.isReplayedContent(update) { return }
-        sessionUpdateHandler?(update)
+        await sessionUpdateHandler?(update)
     }
 
     /// 是否为会话内容类 update（session/load 回放的历史消息、思考、工具调用、计划）。

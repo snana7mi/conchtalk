@@ -17,9 +17,9 @@ actor MockAgentConnection: AgentConnection {
     var configOptions: [SessionConfigOption] = []
     var availableCommands: [AvailableCommand] = []
 
-    private var updateHandler: (@Sendable (SessionUpdate) -> Void)?
-    private(set) var disconnectHandler: (@Sendable () -> Void)?
-    private var configUpdateHandler: (@Sendable () -> Void)?
+    private var updateHandler: (@Sendable (SessionUpdate) async -> Void)?
+    private(set) var disconnectHandler: (@Sendable () async -> Void)?
+    private var configUpdateHandler: (@Sendable () async -> Void)?
 
     func connect(cwd: String) async throws -> AgentConnectionInfo {
         connectCalled = true
@@ -44,15 +44,15 @@ actor MockAgentConnection: AgentConnection {
         isConnected = false
     }
 
-    func setUpdateHandler(_ handler: @escaping @Sendable (SessionUpdate) -> Void) {
+    func setUpdateHandler(_ handler: @escaping @Sendable (SessionUpdate) async -> Void) {
         updateHandler = handler
     }
 
-    func setDisconnectHandler(_ handler: @escaping @Sendable () -> Void) {
+    func setDisconnectHandler(_ handler: @escaping @Sendable () async -> Void) {
         disconnectHandler = handler
     }
 
-    func setConfigUpdateHandler(_ handler: @escaping @Sendable () -> Void) {
+    func setConfigUpdateHandler(_ handler: @escaping @Sendable () async -> Void) {
         configUpdateHandler = handler
     }
 
@@ -68,9 +68,9 @@ actor MockAgentConnection: AgentConnection {
     }
 
     /// 模拟异常断开，触发 disconnectHandler。
-    func simulateDisconnect() {
+    func simulateDisconnect() async {
         isConnected = false
-        disconnectHandler?()
+        await disconnectHandler?()
     }
 
     func setMetadata(
@@ -90,14 +90,14 @@ actor MockAgentConnection: AgentConnection {
         modes: ModesInfo?,
         configOptions: [SessionConfigOption],
         commands: [AvailableCommand]
-    ) {
+    ) async {
         setMetadata(
             models: models,
             modes: modes,
             configOptions: configOptions,
             commands: commands
         )
-        configUpdateHandler?()
+        await configUpdateHandler?()
     }
 }
 

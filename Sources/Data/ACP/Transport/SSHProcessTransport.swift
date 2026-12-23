@@ -3,33 +3,8 @@
 import Foundation
 import os
 import NIOCore
-import NIOFoundationCompat
 import NIOSSH
 @preconcurrency import Citadel
-
-/// LineBuffer：行缓冲工具，将数据块分割为完整行。
-nonisolated struct LineBuffer: Sendable {
-    private var buffer = ""
-
-    /// 追加数据，返回完整行（不含换行符）。不完整的尾部保留到下次调用。
-    mutating func append(_ text: String) -> [String] {
-        // 剥离 PTY 的 \r
-        let cleaned = text.replacingOccurrences(of: "\r", with: "")
-        buffer += cleaned
-
-        var lines: [String] = []
-        while let idx = buffer.firstIndex(of: "\n") {
-            let line = String(buffer[buffer.startIndex..<idx])
-            buffer = String(buffer[buffer.index(after: idx)...])
-            guard !line.isEmpty else { continue }
-            lines.append(line)
-        }
-        return lines
-    }
-
-    /// 是否有未处理的残留数据。
-    var hasRemainder: Bool { !buffer.isEmpty }
-}
 
 /// SSHProcessTransport：通过 SSH 通道启动远端进程，以行为单位收发文本。
 /// 与 SSHACPTransport 不同，本类输出原始字符串行（非 ACPMessage），
@@ -206,26 +181,18 @@ actor SSHProcessTransport {
         do {
             print("[SSHProcessTransport] readLoop started, awaiting first chunk...")
             for try await chunk in inbound {
-                let text: String
                 switch chunk {
-                case .stdout(let buf):
-                    text = String(data: Data(buffer: buf), encoding: .utf8) ?? ""
-                    print("[SSHProcessTransport] stdout chunk: \(text.count) bytes, first80=\(text.prefix(80))")
-                case .stderr(let buf):
-                    // stderr 记录到诊断日志
-                    let stderrText = String(data: Data(buffer: buf), encoding: .utf8) ?? ""
-                    if !stderrText.isEmpty {
-                        print("[SSHProcessTransport] stderr: \(stderrText.prefix(200))")
-                        diagnosticLog.append("[stderr] \(stderrText.trimmingCharacters(in: .whitespacesAndNewlines))")
+                case .stdout(let buffer):
+                    print("[SSHProcessTransport] stdout chunk: \(buffer.readableBytes) bytes")
+                    for line in lineBuffer.append(buffer.readableBytesView) {
+                        print("[SSHProcessTransport] yielding line: \(line.count) chars, first80=\(line.prefix(80))")
+                        continuation.yield(line)
                     }
-                    continue
-                }
-                guard !text.isEmpty else { continue }
-
-                let lines = lineBuffer.append(text)
-                for line in lines {
-                    print("[SSHProcessTransport] yielding line: \(line.count) chars")
-                    continuation.yield(line)
+                case .stderr(let buffer):
+                    // stderr 记录到诊断日志
+                    let text = String(decoding: buffer.readableBytesView, as: UTF8.self)
+                    print("[SSHProcessTransport] stderr: \(text.prefix(200))")
+                    diagnosticLog.append("[stderr] \(text.trimmingCharacters(in: .whitespacesAndNewlines))")
                 }
             }
             // SSH 通道流正常结束（进程退出）
