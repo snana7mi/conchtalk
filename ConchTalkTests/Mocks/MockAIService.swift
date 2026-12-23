@@ -27,12 +27,10 @@ final class MockAIService: AIServiceProtocol, @unchecked Sendable {
     var streamingResponses: [[StreamingDelta]] = []
     private var streamingResponseIndex = 0
 
-    /// generateMemorySummary 的返回值。
-    var memorySummaryResult = MemorySummaryResult(conversationMemory: nil, serverMemory: nil, globalMemory: nil)
-    var memorySummaryError: Error?
-
     /// sendSimpleMessage 的返回值。
     var simpleMessageResult: String = ""
+    /// 设置后由它决定 sendSimpleMessage 的返回值。
+    var simpleMessageHandler: (@Sendable (String) async throws -> String)?
     var simpleMessageError: Error?
 
     // MARK: - AIServiceProtocol
@@ -64,20 +62,10 @@ final class MockAIService: AIServiceProtocol, @unchecked Sendable {
         return makeStream()
     }
 
-    func generateMemorySummary(
-        recentMessages: [Message],
-        existingConversationMemory: String?,
-        existingServerMemory: String?,
-        existingGlobalMemory: String?
-    ) async throws -> MemorySummaryResult {
-        recordCall(CallRecord(method: "generateMemorySummary", message: nil))
-        if let error = memorySummaryError { throw error }
-        return memorySummaryResult
-    }
-
-    func sendSimpleMessage(_ prompt: String) async throws -> String {
+    func sendSimpleMessage(_ prompt: String, maxTokens: Int) async throws -> String {
         recordCall(CallRecord(method: "sendSimpleMessage", message: prompt))
         if let error = simpleMessageError { throw error }
+        if let simpleMessageHandler { return try await simpleMessageHandler(prompt) }
         return simpleMessageResult
     }
 
@@ -126,10 +114,9 @@ final class MockAIService: AIServiceProtocol, @unchecked Sendable {
         streamingResponses = []
         streamingResponseIndex = 0
         throwCancellationAfterYielding = false
-        memorySummaryResult = MemorySummaryResult(conversationMemory: nil, serverMemory: nil, globalMemory: nil)
-        memorySummaryError = nil
         simpleMessageResult = ""
         simpleMessageError = nil
+        simpleMessageHandler = nil
     }
 
     func didCall(_ method: String) -> Bool {

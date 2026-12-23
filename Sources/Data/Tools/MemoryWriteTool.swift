@@ -1,102 +1,61 @@
-/// 文件说明：MemoryWriteTool，提供更新核心记忆或添加记忆条目的 AI 工具。
+/// 文件说明：MemoryWriteTool，用户要求记住、更正或忘掉某件事时使用的工具。
 import Foundation
 
 /// MemoryWriteTool：
-/// 统一的记忆写入工具，支持两种模式：
-/// - type: "core" + content：更新核心记忆（需用户确认）。
-/// - type: "entry" + content + 可选 tags/entities：添加记忆条目（自动执行）。
+/// 只在用户提出要求时使用；对话里发现的其他事实由 `MemoryService.learn` 自动整理。
+/// 只改动 App 自己的记忆，不碰服务器，并且聊天里看得到这一步，所以不需要审批。
 nonisolated struct MemoryWriteTool: ToolProtocol, @unchecked Sendable {
-    let name = "memory_write"
-    let description = "Write to memory for the current server. Use type 'core' to update the core memory (replaces existing), or type 'entry' to add a specific fact/observation as a memory entry."
+    static let toolName = "memory_write"
+    let name = MemoryWriteTool.toolName
+    let description = """
+    Save, correct or forget a fact about this server for later conversations. Call it when the user asks you to remember, change or forget something. \
+    Do not call it on your own for things you find out while working. \
+    Never tell the user that something is remembered for later unless this call succeeded.
+    """
 
     private let serverID: UUID
-    private let memoryWriter: any MemoryWriter
-    private let entryStore: any MemoryEntryStore
+    private let memoryService: MemoryService
 
-    init(serverID: UUID, memoryWriter: any MemoryWriter, entryStore: any MemoryEntryStore) {
+    init(serverID: UUID, memoryService: MemoryService) {
         self.serverID = serverID
-        self.memoryWriter = memoryWriter
-        self.entryStore = entryStore
+        self.memoryService = memoryService
     }
 
     let parametersSchema: [String: Any] = [
         "type": "object",
         "properties": [
-            "type": [
-                "type": "string",
-                "enum": ["core", "entry"],
-                "description": "The type of memory to write. 'core' updates the server's core memory (replaces existing). 'entry' adds a new fact/observation as a memory entry.",
-            ] as [String: Any],
             "content": [
                 "type": "string",
-                "description": "The content to write. For 'core': the full core memory text. For 'entry': a self-contained fact or observation.",
+                "description": "The fact to save: one sentence that is complete on its own, in the user's language, written as a fact and not as an order. Never include passwords, keys or tokens. Leave out to only forget something.",
             ] as [String: String],
-            "tags": [
+            "forget": [
                 "type": "array",
                 "items": ["type": "string"],
-                "description": "Category tags for a memory entry (only used when type is 'entry', e.g. ['nginx', 'web', 'config']).",
-            ] as [String: Any],
-            "entities": [
-                "type": "array",
-                "items": ["type": "string"],
-                "description": "Named entities mentioned in a memory entry (only used when type is 'entry', e.g. service names, file paths, usernames).",
+                "description": "IDs, shown in brackets in the Memory section, of saved facts to delete: the old version when correcting a fact, or what the user wants forgotten.",
             ] as [String: Any],
             "explanation": [
                 "type": "string",
-                "description": "A brief explanation of what you are storing and why",
+                "description": "A brief explanation of what you are saving or forgetting",
             ] as [String: String],
         ] as [String: Any],
-        "required": ["type", "content", "explanation"],
+        "required": ["explanation"],
     ]
 
-    func validateSafety(arguments: [String: Any]) -> SafetyLevel {
-        let type = arguments["type"] as? String
-        // 核心记忆更新需要用户确认，条目添加为安全操作
-        if type == "core" {
-            return .needsConfirmation
-        }
-        return .safe
-    }
+    func validateSafety(arguments: [String: Any]) -> SafetyLevel { .safe }
 
     func execute(arguments: [String: Any], sshClient: SSHClientProtocol) async throws -> ToolExecutionResult {
-        guard let type = arguments["type"] as? String else {
-            throw ToolError.missingParameter("type")
+        let content = (arguments["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let references = arguments["forget"] as? [String] ?? []
+        guard !content.isEmpty || !references.isEmpty else { throw ToolError.missingParameter("content") }
+        do {
+            guard !content.isEmpty else {
+                let forgotten = try await memoryService.forget(references, for: serverID, source: .user)
+                return ToolExecutionResult(output: "Forgotten:\n" + forgotten.map { "- \($0.content)" }.joined(separator: "\n"))
+            }
+            let entry = try await memoryService.remember(content, for: serverID, source: .user, forgetting: references)
+            return ToolExecutionResult(output: "Saved as [\(entry.reference)]. Later conversations about this server will see it.")
+        } catch let error as MemoryError {
+            return ToolExecutionResult(output: "NOT SAVED: \(error.localizedDescription)", isSuccess: false)
         }
-        guard let content = arguments["content"] as? String, !content.isEmpty else {
-            throw ToolError.missingParameter("content")
-        }
-
-        switch type {
-        case "core":
-            return try await updateCoreMemory(content: content)
-        case "entry":
-            return try await addEntry(content: content, arguments: arguments)
-        default:
-            throw ToolError.invalidArguments("type must be 'core' or 'entry'")
-        }
-    }
-
-    /// 更新核心记忆
-    private func updateCoreMemory(content: String) async throws -> ToolExecutionResult {
-        let memory = Memory(serverID: serverID, content: content)
-        try await memoryWriter.upsertMemory(memory)
-        return ToolExecutionResult(output: "Core memory updated successfully.")
-    }
-
-    /// 添加记忆条目
-    private func addEntry(content: String, arguments: [String: Any]) async throws -> ToolExecutionResult {
-        let tags = arguments["tags"] as? [String] ?? []
-        let entities = arguments["entities"] as? [String] ?? []
-
-        let entry = MemoryEntry(
-            serverID: serverID,
-            content: content,
-            tags: tags,
-            entities: entities,
-            source: "ai_tool"
-        )
-
-        try await entryStore.addMemoryEntry(entry)
-        return ToolExecutionResult(output: "Memory entry added successfully.")
     }
 }

@@ -49,15 +49,7 @@ struct ExecuteNaturalLanguageCommandUseCaseTests {
             }
         }
 
-        func generateMemorySummary(
-            recentMessages: [Message],
-            existingConversationMemory: String?,
-            existingServerMemory: String?,
-            existingGlobalMemory: String?
-        ) async throws -> MemorySummaryResult {
-            MemorySummaryResult(conversationMemory: nil, serverMemory: nil, globalMemory: nil)
-        }
-        func sendSimpleMessage(_ prompt: String) async throws -> String { "" }
+        func sendSimpleMessage(_ prompt: String, maxTokens: Int) async throws -> String { "" }
     }
 
     private actor Counter {
@@ -668,41 +660,6 @@ struct ExecuteNaturalLanguageCommandUseCaseTests {
 
     // MARK: - 循环内压缩（问题 6a）
 
-    @Test("初始预算估算不重复读取已注入的记忆")
-    func initialBudgetDoesNotReloadMemory() async throws {
-        let aiService = MockAIService()
-        aiService.streamingResponses = [[.content("done"), .done]]
-        let useCase = ExecuteNaturalLanguageCommandUseCase(
-            aiService: aiService,
-            sshClient: MockSSHClient(),
-            toolRegistry: MockToolRegistry(),
-            serverID: UUID(),
-            permissionLevel: .standard
-        )
-        let memoryService = MockMemoryService()
-        useCase.contextCompactor = makeCompactor(aiService: aiService, memoryService: memoryService)
-
-        _ = try await useCase.execute(
-            userMessage: "go",
-            conversationHistory: [],
-            serverContext: "server context\n\nremembered once"
-        )
-
-        #expect(await memoryService.buildMemoryContextCallCount == 0)
-    }
-
-    private func makeCompactor(aiService: MockAIService, memoryService: MockMemoryService) -> ContextCompactor {
-        let entryStore = MockMemoryEntryStore()
-        return ContextCompactor(
-            aiService: aiService,
-            retainService: RetainService(
-                aiService: aiService, memoryWriter: memoryService, entryStore: entryStore),
-            reflectService: ReflectService(
-                aiService: aiService, entryStore: entryStore,
-                memoryWriter: memoryService, memoryReader: memoryService)
-        )
-    }
-
     /// 构造带压缩依赖的用例：MockTool 每轮回大输出，注入小 maxContextTokens，靠轮数累积把历史推过压缩阈值。
     private func makeCompactingUseCase(
         toolOutputChars: Int,
@@ -734,7 +691,7 @@ struct ExecuteNaturalLanguageCommandUseCaseTests {
             serverID: UUID(),  // 压缩链路需要 serverID
             permissionLevel: .standard
         )
-        useCase.contextCompactor = makeCompactor(aiService: aiService, memoryService: MockMemoryService())
+        useCase.contextCompactor = ContextCompactor(aiService: aiService, memoryService: nil)
         useCase.maxContextTokens = maxContextTokens
         return (useCase, aiService)
     }
@@ -771,6 +728,28 @@ struct ExecuteNaturalLanguageCommandUseCaseTests {
         // 任务仍正常收敛到文本回复
         #expect(messages.last?.role == .assistant)
         #expect(messages.last?.content == "done")
+    }
+
+    @Test("交接说明随聊天记录保存，下一条消息从它接着，不用再写一份")
+    func nextMessageContinuesFromNote() async throws {
+        let (useCase, aiService) = makeCompactingUseCase(toolOutputChars: 7_900, maxContextTokens: 20_000, rounds: 15)
+        let request = Message(role: .user, content: "do heavy work")
+        let recorded = try await useCase.execute(userMessage: request.content, conversationHistory: [], serverContext: "ctx")
+        let note = try #require(recorded.last { $0.isHandoffNote })
+        // 聊天记录按时间排序，说明仍然在它代替的步骤和留下的步骤之间
+        let stored = ([request] + recorded).sorted { $0.timestamp < $1.timestamp }
+        #expect(ExecuteNaturalLanguageCommandUseCase.currentContext(in: stored).first?.id == note.id)
+
+        let requestsSoFar = aiService.callHistory.count
+        aiService.streamingResponses.append([.content("next answer"), .done])
+        let next = try await useCase.execute(userMessage: "and now?", conversationHistory: stored, serverContext: "ctx")
+        #expect(next.map(\.content) == ["next answer"])
+        #expect(aiService.callHistory.count == requestsSoFar + 1)
+        let history = try #require(aiService.callHistory.last?.history)
+        #expect(history.first?.id == note.id)
+        // 说明之后的步骤和回答一个不少
+        #expect(history.count == stored.count - (stored.firstIndex { $0.id == note.id } ?? 0))
+        #expect(history.last?.content == "done")
     }
 
     @Test("空间不够时先写交接说明，不会悄悄缩短旧输出；写不成才缩短，而且不反复去写", arguments: [true, false])

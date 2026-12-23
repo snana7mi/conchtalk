@@ -43,7 +43,7 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
     /// 写操作预览协作者：确认前构建 Diff/影响预览。
     let approvalPreviewBuilder: ApprovalPreviewProviding
 
-    /// 上下文压缩器（可选）：缩短旧输出仍不够时，把较早的对话压成交接说明。
+    /// 上下文压缩器（可选）：空间不够时，把较早的对话压成交接说明。
     var contextCompactor: ContextCompactor?
     /// 模型上下文窗口可用的 token 数。
     var maxContextTokens: Int = 100_000
@@ -161,7 +161,7 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         let capabilities = await sshClient.serverCapabilities
         var run = Run(
             history: ToolResultContextPolicy.settled(
-                Self.filterAfterLastContextBreak(conversationHistory).filter { !$0.isDirectAgentStep }
+                Self.currentContext(in: conversationHistory).filter { !$0.isDirectAgentStep }
             ),
             budget: ContextBudget(
                 maxTokens: maxContextTokens,
@@ -196,13 +196,10 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         return try await wrapUp(&run)
     }
 
-    /// 过滤掉最后一个 contextBreak 之前的所有消息，仅保留断点之后的内容。
-    /// 若不存在 contextBreak，则返回全部消息。
-    static func filterAfterLastContextBreak(_ messages: [Message]) -> [Message] {
-        guard let lastBreakIndex = messages.lastIndex(where: { $0.systemMessageType == .contextBreak }) else {
-            return messages
-        }
-        return Array(messages.suffix(from: messages.index(after: lastBreakIndex)))
+    /// 聊天记录里模型还看得到的部分：用户上次清理上下文之后的消息；之后又压缩过的，从交接说明开始。
+    static func currentContext(in messages: [Message]) -> [Message] {
+        guard let start = messages.lastIndex(where: { $0.systemMessageType == .contextBreak || $0.isHandoffNote }) else { return messages }
+        return Array(messages[(messages[start].isHandoffNote ? start : start + 1)...])
     }
 
     /// 按顺序处理模型一次回复里的全部调用。
@@ -452,7 +449,7 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
 
     /// 允许并行执行的只读工具（仍需本次参数被工具判定为 `.safe`）。
     static let parallelSafeToolNames: Set<String> = [
-        "read_file", "find_files", "grep_files", "web_search", "web_fetch", "memory_read", "execute_ssh_command",
+        "read_file", "find_files", "grep_files", "web_search", "web_fetch", "execute_ssh_command",
         PollBackgroundCommandTool.toolName,
     ]
     /// 单批并行的最大调用数。
@@ -642,21 +639,22 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
 
     /// 空间不够时把较早的对话压成交接说明，还用得上的数值会记在里面。
     /// 写不成时才直接缩短较早的大段输出：模型看不到缺了什么，有的会重新去查，有的会编一个。
+    /// 缩短以后还是不够，最后才删掉较早的对话。
     /// - Parameter mustShrink: 模型已经因为内容太长拒绝了请求。
     /// - Returns: 历史是否变短了。
     @discardableResult
     private func makeRoom(_ run: inout Run, mustShrink: Bool = false) async -> Bool {
         let reserve = run.budget.reserve
         guard mustShrink || run.budget.remaining(after: run.history) < reserve else { return false }
-        if !mustShrink, !run.summaryFailed {
+        if !run.summaryFailed {
             if await compact(&run, mustShrink: false) { return true }
             run.summaryFailed = true
         }
 
         let shortened = ToolResultContextPolicy.clearingOldOutputs(in: run.history)
         run.history = shortened ?? run.history
-        guard mustShrink || run.budget.remaining(after: run.history) < reserve / 2 else { return shortened != nil }
-        // 交接说明按原文写，刚缩短的输出里需要的内容也会记下来
+        // 已经被拒绝过一次时不知道超了多少，要多腾一些
+        guard run.budget.remaining(after: run.history) < (mustShrink ? reserve : reserve / 2) else { return shortened != nil }
         return await compact(&run, mustShrink: true) || shortened != nil
     }
 
@@ -665,8 +663,13 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         await onContextCompressing?(true)
         let compacted = await contextCompactor.compact(serverID: serverID, messages: run.history, budget: run.budget, mustShrink: mustShrink)
         await onContextCompressing?(false)
-        run.history = compacted ?? run.history
-        return compacted != nil
+        guard let compacted else { return false }
+        run.history = compacted
+        // 交接说明随聊天记录保存（聊天里不显示），用户的下一条消息从它接着，不用再压缩一遍
+        if let note = compacted.first(where: \.isHandoffNote), !recordedMessages.contains(where: { $0.id == note.id }) {
+            recordedMessages.append(note)
+        }
+        return true
     }
 }
 

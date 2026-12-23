@@ -34,7 +34,7 @@ Sources/
 │   ├── BackgroundTask/     # 后台任务编排（Coordinator 模式）
 │   ├── Chat/               # ChatMessageRepository 等聊天数据层
 │   ├── Context/            # Token 预算与上下文压缩
-│   ├── Memory/             # AI 记忆
+│   ├── Memory/             # 每台服务器的长期记忆
 │   ├── Network/            # API 调用
 │   ├── Persistence/        # SwiftData Models + SwiftDataStore
 │   ├── Security/           # Keychain
@@ -174,7 +174,7 @@ ChatViewModel
       → PerServerTaskQueue.enqueue()
       → dequeueAndExecuteNext()
         → TaskLifecycleManager.registerTask()
-        → TaskExecutionContextFactory.makeTaskToolRegistry() / getSSHClient() / resolvePermissionLevel()
+        → TaskExecutionContextFactory.makeTaskTools() / getSSHClient() / resolvePermissionLevel()
         → ExecuteNaturalLanguageCommandUseCase.execute()
 
 AI 循环（每轮）:
@@ -251,9 +251,25 @@ ChatMessageRepository
     → SwiftDataStore.fetchMessages()                [SwiftData 读取]
 
 上下文过滤:
-ExecuteNaturalLanguageCommandUseCase.filterAfterLastContextBreak()
-  → 只取最后一个 contextBreak 之后的消息作为对话历史
+ExecuteNaturalLanguageCommandUseCase.currentContext()
+  → 从最后一个 contextBreak 之后，或最后一份交接说明开始，作为对话历史
 ```
+
+### 长期记忆
+
+```
+读取:
+TaskExecutionContextFactory.buildServerContext()
+  → MemoryService.promptSection()                  [整份清单放进提示词；上一段对话还在整理时最多等 8 秒]
+
+写入:
+用户要求: MemoryWriteTool → MemoryService.remember() / forget()    [来源 user，自动整理不能删]
+自动整理: 清理上下文（ChatViewModel.triggerContextBreak）或压缩（ContextCompactor.compact）
+  → MemoryService.learn() → MemoryExtraction       [带上已有事实再请求一次模型，来源 learned]
+  → MemoryContentPolicy                            [密码、密钥一律不存]
+```
+
+任务专用的工具要通过 `makeTaskTools()` 同时交给工具表和 AI 服务：模型看到的工具来自 AI 服务，只加进工具表的工具模型不知道。
 
 ### 用户自有 AI 路线
 
@@ -276,7 +292,7 @@ UserAIService.currentConfig()
 所有实体删除操作使用软删除（`isDeleted = true`），不直接调用 `modelContext.delete()`：
 - 删除时设置 `modifiedAt` 并保留 tombstone，供本地恢复与延迟物理清理
 - 所有 UI 层 fetch 方法过滤 `isDeleted == false`
-- `upsertMemory`/`upsertSystemProfile` 写入时恢复软删除记录（`isDeleted = false`）
+- `upsertSystemProfile` 写入时恢复软删除记录（`isDeleted = false`）
 - 所有 insert 方法（`saveServer`/`addMessage`/`addMessages` 等）检查同 ID 软删除记录，恢复而非新建
 - `deleteGroup` 先解除下属 server 的 group 引用并更新本地修订字段
 - 物理清理由本地持久化维护流程执行（30 天保留期）

@@ -9,24 +9,7 @@ struct ContextCompactorTests {
     /// 构造可触发压缩的 ContextCompactor 及全内存依赖。
     private func makeCompactor(summaryText: String, aiService: MockAIService = MockAIService()) -> ContextCompactor {
         aiService.simpleMessageResult = summaryText
-        let memoryService = MockMemoryService()
-        let entryStore = MockMemoryEntryStore()
-        let retainService = RetainService(
-            aiService: aiService,
-            memoryWriter: memoryService,
-            entryStore: entryStore
-        )
-        let reflectService = ReflectService(
-            aiService: aiService,
-            entryStore: entryStore,
-            memoryWriter: memoryService,
-            memoryReader: memoryService
-        )
-        return ContextCompactor(
-            aiService: aiService,
-            retainService: retainService,
-            reflectService: reflectService
-        )
+        return ContextCompactor(aiService: aiService, memoryService: nil)
     }
 
     /// 预留 20_000 token，最近这么多内容保持原样。
@@ -54,6 +37,23 @@ struct ContextCompactorTests {
         #expect(compacted.count < history.count)
         #expect(compacted.dropFirst().map(\.id) == history.suffix(compacted.count - 1).map(\.id))
         #expect(compacted.dropFirst().allSatisfy { $0.hasStaleThinking })
+        // 聊天记录按时间排序，说明必须正好落在它代替的和留下的中间
+        let replaced = history.count - (compacted.count - 1)
+        #expect(history[replaced - 1].timestamp < note.timestamp)
+        #expect(note.timestamp < history[replaced].timestamp)
+    }
+
+    @Test("被压缩的对话里值得长期记住的内容整理进记忆")
+    @MainActor
+    func learnsFromReplacedMessages() async throws {
+        let aiService = MockAIService()
+        aiService.simpleMessageHandler = { $0.contains("long-term memory") ? #"{"save": ["App runs on port 3017"]}"# : "NOTE" }
+        let memory = MemoryService(store: try ChatViewModelTestSupport.makeInMemoryStore(), aiService: aiService)
+        let serverID = UUID()
+        let compactor = ContextCompactor(aiService: aiService, memoryService: memory)
+        _ = try #require(await compactor.compact(serverID: serverID, messages: makeLargeHistory(), budget: budget))
+        for _ in 0..<100 where try await memory.facts(for: serverID).isEmpty { try await Task.sleep(for: .milliseconds(20)) }
+        #expect(try await memory.facts(for: serverID).map(\.content) == ["App runs on port 3017"])
     }
 
     @Test("内容不多时没有可以压缩的")
@@ -68,6 +68,12 @@ struct ContextCompactorTests {
         #expect(await compactor.compact(serverID: UUID(), messages: makeLargeHistory(), budget: budget) == nil)
         let compacted = try #require(await compactor.compact(serverID: UUID(), messages: makeLargeHistory(), budget: budget, mustShrink: true))
         #expect(compacted[0].content.contains("could not be summarised"))
+
+        // 上一份交接说明还在，不能跟着一起丢掉
+        let note = Message(role: .system, content: "\(Message.handoffNoteHeading)\nEARLIER NOTE", systemMessageType: .aiContext)
+        let again = try #require(await compactor.compact(serverID: UUID(), messages: [note] + makeLargeHistory(), budget: budget, mustShrink: true))
+        #expect(again[0].id == note.id)
+        #expect(again[1].content.contains("could not be summarised"))
     }
 
     /// 一个问题之后连续很多步：问题本身落在被压缩的那一段。
@@ -105,6 +111,16 @@ struct ContextCompactorTests {
         #expect(prompt.contains("CODE-0"))
         #expect(prompt.contains("CODE-1"))
         #expect(!prompt.contains("omitted from the middle"))
+    }
+
+    @Test("放不下全部原文时，先每条少带一点，再考虑之前缩短过的版本")
+    func noteWriterPrefersOriginals() async throws {
+        // 每条原文约 6_000 token，要压缩的约有 7 条，超过能带的 32_000
+        var history = [Message(role: .user, content: "collect the codes")] + (0..<10).map { fileRead($0, length: 24_000) }
+        for index in 1...3 { history[index].resultForModel = "[Older read_file output shortened]" }
+        let prompt = try await notePrompt(for: history, maxTokens: 60_000)
+        #expect(prompt.contains("omitted from the middle"))
+        #expect(!prompt.contains("[Older read_file output shortened]"))
     }
 
     @Test("输出太多时缩短每一条，不超出窗口")

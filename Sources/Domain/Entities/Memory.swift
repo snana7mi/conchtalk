@@ -1,8 +1,8 @@
-/// 文件说明：Memory，定义服务器级记忆的领域实体模型。
+/// 文件说明：Memory，1.1.0 及更早版本保存的整段记忆。
 import Foundation
 
 /// Memory：
-/// 表示 AI 跨对话记忆的单条记录，以服务器为维度存储。
+/// 每台服务器一段文字。现在只用来读出旧数据，由 `MemoryService` 拆成一条条 `MemoryEntry`。
 nonisolated struct Memory: Identifiable, Sendable {
     let id: UUID
     /// 关联的服务器 ID。

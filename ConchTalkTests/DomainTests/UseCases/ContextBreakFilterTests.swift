@@ -6,7 +6,7 @@ import Testing
 @Suite("Context Break Filter")
 struct ContextBreakFilterTests {
 
-    // MARK: - filterAfterLastContextBreak
+    // MARK: - currentContext
 
     @Test("有 contextBreak 时只返回断点之后的消息")
     func filterMessagesAfterContextBreak() {
@@ -15,7 +15,7 @@ struct ContextBreakFilterTests {
         let newMsg = TestFixtures.makeMessage(role: .user, content: "new message")
         let messages = [oldMsg, breakMsg, newMsg]
 
-        let result = ExecuteNaturalLanguageCommandUseCase.filterAfterLastContextBreak(messages)
+        let result = ExecuteNaturalLanguageCommandUseCase.currentContext(in: messages)
 
         #expect(result.count == 1)
         #expect(result[0].content == "new message")
@@ -27,7 +27,7 @@ struct ContextBreakFilterTests {
         let msg2 = TestFixtures.makeMessage(role: .assistant, content: "second")
         let messages = [msg1, msg2]
 
-        let result = ExecuteNaturalLanguageCommandUseCase.filterAfterLastContextBreak(messages)
+        let result = ExecuteNaturalLanguageCommandUseCase.currentContext(in: messages)
 
         #expect(result.count == 2)
         #expect(result[0].content == "first")
@@ -43,10 +43,24 @@ struct ContextBreakFilterTests {
         let newMsg = TestFixtures.makeMessage(role: .user, content: "new")
         let messages = [oldMsg, break1, middleMsg, break2, newMsg]
 
-        let result = ExecuteNaturalLanguageCommandUseCase.filterAfterLastContextBreak(messages)
+        let result = ExecuteNaturalLanguageCommandUseCase.currentContext(in: messages)
 
         #expect(result.count == 1)
         #expect(result[0].content == "new")
+    }
+
+    @Test("压缩过的对话从最后一份交接说明开始；之后又清理过的，从清理处开始")
+    func startsAtLastHandoffNote() {
+        let note = Message(role: .system, content: "\(Message.handoffNoteHeading)\nGoal: x", systemMessageType: .aiContext)
+        let otherContext = Message(role: .system, content: "Agent finished", systemMessageType: .aiContext)
+        let contextBreak = Message(role: .system, content: "", systemMessageType: .contextBreak)
+        let new = Message(role: .user, content: "new")
+        let old = Message(role: .user, content: "old")
+        func context(_ messages: Message...) -> [UUID] { ExecuteNaturalLanguageCommandUseCase.currentContext(in: messages).map(\.id) }
+
+        #expect(context(old, note, otherContext, new) == [note.id, otherContext.id, new.id])
+        #expect(context(old, contextBreak, old, note, new) == [note.id, new.id])
+        #expect(context(old, note, old, contextBreak, new) == [new.id])
     }
 
     @Test("contextBreak 在末尾时返回空数组")
@@ -55,7 +69,7 @@ struct ContextBreakFilterTests {
         let breakMsg = TestFixtures.makeMessage(role: .system, content: "", systemMessageType: .contextBreak)
         let messages = [msg, breakMsg]
 
-        let result = ExecuteNaturalLanguageCommandUseCase.filterAfterLastContextBreak(messages)
+        let result = ExecuteNaturalLanguageCommandUseCase.currentContext(in: messages)
 
         #expect(result.isEmpty)
     }

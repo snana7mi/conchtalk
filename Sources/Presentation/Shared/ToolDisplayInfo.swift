@@ -30,7 +30,7 @@ enum ToolDisplayInfo {
         case "find_files": return "doc.text.magnifyingglass"
         case "grep_files": return "text.magnifyingglass"
         case "web_search": return "magnifyingglass"
-        case "memory_read", "memory_write": return "bookmark"
+        case MemoryWriteTool.toolName: return "bookmark"
         case "activate_skill": return "wand.and.stars"
         case "dispatch_subagent": return "person.2"
         case "suggest_agent_connection": return "bolt"
@@ -54,7 +54,7 @@ enum ToolDisplayInfo {
         if call.toolName == "execute_ssh_command" {
             return (try? call.decodedArguments())?["is_destructive"] as? Bool == true
         }
-        if call.toolName == "memory_write" { return false }
+        if call.toolName == MemoryWriteTool.toolName { return false }
         let name = call.toolName.lowercased()
         return ["write", "edit", "rollback", "upload", "delete", "move", "patch", "file change"].contains { name.contains($0) }
     }

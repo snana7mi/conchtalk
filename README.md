@@ -20,7 +20,7 @@ ConchTalk is fully bring-your-own-service and has no ConchTalk-operated backend.
 - Built-in safety model for read, write, and dangerous operations
 - Background task execution with queueing and recovery
 - Direct agent mode for compatible remote coding agents
-- Cross-session memory support for server-specific context
+- Per-server memory you can read, correct, delete, and switch off
 - Voice input with on-device speech recognition and silence detection
 - Multi-language UI: English, Simplified Chinese, Japanese
 - No ConchTalk-operated backend, account/sign-in, subscription, managed gateway, request relay, or cloud sync
@@ -75,11 +75,11 @@ None of these flows passes through a ConchTalk account, gateway, relay, or cloud
 - Keep long-running work alive with Live Activity-powered background execution (iOS) and native background task fallback
 - Schedule health checks for disk, load, and optional service status. iOS background refresh decides the real time: not more often than about 15 minutes, one server per wake, and it can be delayed or skipped
 - Suggest switching into direct agent mode when a better remote agent is available
-- Persist server metadata, chat history, and memory for follow-up tasks
+- Remember each server across conversations: ask the agent to remember, correct, or forget something, or let it pick out lasting facts (ports, paths, decisions, your preferences) when you clear the context. See [Memory](#memory)
 - Show a live plan checklist for multi-step work (`update_plan`) and ask you a question with tappable answer choices when it needs a decision (`ask_user`)
 - Keep a task running after you leave the app: tasks you start in the foreground are handed to iOS continued processing (`BGContinuedProcessingTask`, iOS 26+), with progress and a Stop button in the system UI
 - Read `~/AGENTS.md` and the `name`/`description` of `~/.agents/skills/*/SKILL.md` on the server (read-only, once per connection) and include them as server reference context
-- Keep working through long tasks: large tool outputs keep their head and tail, older results are shortened only when a new turn starts or space runs out (stable for prompt caching), and when that is not enough the earlier conversation is replaced with a handoff note that keeps the goal, your limits, what was changed, what was found, and the next step. The context budget is capped to the model's context window minus the reply budget
+- Keep working through long tasks: large tool outputs keep their head and tail, and results from earlier turns are shortened only when a new turn starts (stable for prompt caching). When space runs out, the earlier conversation is replaced with a handoff note that keeps the goal, your limits, what was changed, what was found, and the next step, and your next message continues from that note. Only if no note can be written are older outputs shortened, and as a last resort dropped. The context budget is capped to the model's context window minus the reply budget
 - Recover from interruptions: a dropped connection is reported to the model as "may or may not have finished", so it checks the server before running anything again; AI requests are retried with backoff, and steps that already ran are kept when you stop a task or a request fails
 - Run consecutive read-only tool calls from one model response in parallel (up to 4), while writes, approvals, and special tools stay serial and in order
 - Set a per-server command allow list and deny list, and revoke saved always-allow rules from the same screen
@@ -97,7 +97,7 @@ None of these flows passes through a ConchTalk account, gateway, relay, or cloud
 
 ## Built-in Tools
 
-ConchTalk ships with a core tool registry for remote task execution. Depending on context, runtime memory tools may also be injected.
+ConchTalk ships with a core tool registry for remote task execution.
 
 Core tools include:
 
@@ -117,11 +117,16 @@ Core tools include:
 - `dispatch_subagent`
 - `update_plan` (shows the agent's plan as a checklist in the chat; no approval needed)
 - `ask_user` (asks you one question, optionally with up to 6 answer choices, and ends the turn until you reply)
+- `memory_write` (saves, corrects, or forgets a fact about the server when you ask for it; no approval needed, and the step is visible in the chat)
 
-Contextual memory tools:
+## Memory
 
-- `memory_read`
-- `memory_write`
+Each server has a short list of dated facts, such as where a service runs, a decision and its reason, or a limit you stated. The list goes with every request about that server, so the agent knows it in any language without having to look it up. If it outgrows its space (about 2,000 tokens), the facts you asked for and the newest ones go first.
+
+- **On request**: say "remember …", "that has changed to …", or "forget …". These facts always outrank the automatic ones.
+- **Automatic**: when you clear the context, or a long conversation is compacted, that conversation is sent to your AI provider once more to pick out facts worth keeping and to replace outdated ones. Often there is nothing to save. Command output is left out of this step, because it may contain text written by someone else.
+- **In your hands**: open the book menu in a chat and choose *Assistant Memory* to read everything, delete single facts or all of them, or switch the automatic part off.
+- **Limits**: facts stay on the device and only leave it as part of requests to the AI provider you configured. Passwords, keys, and tokens that ConchTalk recognizes are not saved. Facts never count as permission: approvals work as always.
 
 ## Subagents
 
@@ -129,7 +134,7 @@ The main agent can offload focused subtasks to subagents via the `dispatch_subag
 
 - **Specialized roles**: `explorer` (read-only remote filesystem and system investigation), `ops-diagnostician` (read-only remote diagnosis), and a `general-purpose` role for everything else
 - **Parallel execution**: independent subtasks run concurrently under a bounded concurrency cap
-- **Inherited permissions**: a subagent inherits the parent's tools (minus `dispatch_subagent`, `update_plan`, and `ask_user`, which only the main agent may use) and permission level
+- **Inherited permissions**: a subagent inherits the parent's tools (minus `dispatch_subagent`, `update_plan`, `ask_user`, and `memory_write`, which only the main agent may use) and permission level
 - **Serialized confirmations**: when parallel subagents need approval, requests are funneled one at a time into the same approval UI, labeled by source
 - **Context isolation**: only the final per-subagent conclusion is written back to the main conversation as a result card
 
@@ -175,7 +180,7 @@ Sources/
 │   ├── BackgroundTask/     # Task orchestration (facade + coordinator pattern)
 │   ├── Chat/               # ChatMessageRepository and chat data layer
 │   ├── Context/            # Token budgeting and context compaction
-│   ├── Memory/             # Retain / Recall / Reflect memory services
+│   ├── Memory/             # Per-server facts: saving, learning from conversations, prompt section
 │   ├── Network/            # Direct user-configured AI API clients and format adapters
 │   ├── Persistence/        # SwiftData models and storage
 │   ├── Security/           # Keychain

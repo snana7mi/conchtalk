@@ -261,6 +261,8 @@ struct ChatMessageListView: View {
     @Binding var isNearBottom: Bool
     /// 点击服务器头像时的回调
     var onServerAvatarTap: (() -> Void)? = nil
+    /// 点击「已记住几条」时的回调
+    var onShowMemory: () -> Void = {}
 
     private static let bubbleRetractDuration: Double = 0.2
     private static let bubbleBurstDuration: TimeInterval = BubblePullInteraction.membraneBurstDuration
@@ -296,7 +298,11 @@ struct ChatMessageListView: View {
                 }
                 ForEach(viewModel.displayMessages) { message in
                     if message.systemMessageType == .contextBreak {
-                        ContextBreakView(timestamp: message.timestamp)
+                        ContextBreakView(
+                            timestamp: message.timestamp,
+                            savedFacts: viewModel.savedFacts.map { $0.breakID == message.id ? $0.count : 0 } ?? 0,
+                            onShowMemory: onShowMemory
+                        )
                             .id(message.id)
                     } else {
                         let isBeforeBreak = viewModel.messageIDsBeforeBreak.contains(message.id)

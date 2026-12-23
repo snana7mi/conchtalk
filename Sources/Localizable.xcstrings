@@ -385,6 +385,22 @@
         }
       }
     },
+    "Added to memory: %lld" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%lld 件を記憶しました"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "已记住 %lld 条内容"
+          }
+        }
+      }
+    },
     "Agent Permission Request" : {
       "localizations" : {
         "ja" : {
@@ -776,6 +792,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "确定要删除“%@”吗？此操作无法撤销。"
+          }
+        }
+      }
+    },
+    "Ask the assistant to remember something about this server, and it will show up here." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このサーバーについてアシスタントに覚えてもらうと、ここに表示されます。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "让助手记住关于这台服务器的事，内容会出现在这里。"
+          }
+        }
+      }
+    },
+    "Assistant Memory" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "アシスタントの記憶"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "助手记忆"
           }
         }
       }
@@ -1792,6 +1840,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "删除"
+          }
+        }
+      }
+    },
+    "Delete All" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "すべて削除"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "全部删除"
+          }
+        }
+      }
+    },
+    "Delete everything the assistant remembers about this server?" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このサーバーについてアシスタントが記憶した内容をすべて削除しますか？"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "删除助手记住的关于这台服务器的全部内容？"
           }
         }
       }
@@ -3714,6 +3794,22 @@
         }
       }
     },
+    "Nothing saved yet" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "まだ何も記憶していません"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "还没有记住任何内容"
+          }
+        }
+      }
+    },
     "Off: allow only this exact file." : {
       "comment" : "An explanation shown when the recursive toggle of a path rule is off.",
       "localizations" : {
@@ -4201,22 +4297,6 @@
         }
       }
     },
-    "Read memory" : {
-      "localizations" : {
-        "ja" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "記憶を読み取り"
-          }
-        },
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "读取记忆"
-          }
-        }
-      }
-    },
     "Reads and writes auto-execute, dangerous commands need confirmation" : {
       "extractionState" : "stale",
       "localizations" : {
@@ -4347,6 +4427,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "松手清理上下文"
+          }
+        }
+      }
+    },
+    "Remove from memory" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "記憶から削除"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "从记忆中删除"
           }
         }
       }
@@ -4662,6 +4758,22 @@
         }
       }
     },
+    "Runbooks and Memory" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "ランブックとアシスタントの記憶"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "操作手册和助手记忆"
+          }
+        }
+      }
+    },
     "Running..." : {
       "localizations" : {
         "en" : {
@@ -4728,6 +4840,38 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "保存到记忆"
+          }
+        }
+      }
+    },
+    "Save useful facts automatically" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "役立つ内容を自動で記憶"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动记住有用的内容"
+          }
+        }
+      }
+    },
+    "Saved at your request" : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "依頼により保存"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "应你的要求保存"
           }
         }
       }
@@ -6103,6 +6247,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "验证主机密钥"
+          }
+        }
+      }
+    },
+    "When you clear the context, or a long conversation is shortened, the conversation is sent to your AI provider once more to pick out facts worth keeping. Saved facts stay on this device and are included in later requests about this server. Passwords and keys that ConchTalk recognizes are not saved." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "コンテキストをクリアしたときや長い会話を圧縮したときに、その会話をもう一度 AI プロバイダーに送信し、残す価値のある内容を選び出します。内容はこのデバイスに保存され、以後このサーバーに関するリクエストに含まれます。認識できたパスワードやキーは保存されません。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "清理上下文或压缩长对话时，会把这段对话再发给你的 AI 服务商一次，挑出值得记住的内容。这些内容保存在本机，之后关于这台服务器的请求都会带上。能识别出来的密码和密钥不会保存。"
           }
         }
       }

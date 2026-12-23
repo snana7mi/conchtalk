@@ -175,7 +175,7 @@ struct SubagentRegistryTests {
         // 记忆工具按服务器注入，不在基础工具里
         let known = Set(ToolRegistryFactory.makeBaseTools(
             skillRegistry: SkillRegistry(preloaded: []), keychainService: MockKeychainService()
-        ).map(\.name)).union(["memory_read", "memory_write"])
+        ).map(\.name)).union([MemoryWriteTool.toolName])
 
         for role in SubagentRegistry.loadSubagentsFromBundle() {
             #expect(Set(role.allowedTools).subtracting(known).isEmpty, "\(role.name)")

@@ -158,28 +158,7 @@ nonisolated final class UserAIService: AIServiceProtocol, @unchecked Sendable {
 
     // MARK: - 后台请求
 
-    /// 使用轻量级非流式请求，从最近消息中提取三层记忆总结。
-    func generateMemorySummary(
-        recentMessages: [Message],
-        existingConversationMemory: String?,
-        existingServerMemory: String?,
-        existingGlobalMemory: String?
-    ) async throws -> MemorySummaryResult {
-        let messages = AIAuxiliaryService.memorySummaryMessages(
-            recentMessages: recentMessages,
-            existingConversationMemory: existingConversationMemory,
-            existingServerMemory: existingServerMemory,
-            existingGlobalMemory: existingGlobalMemory
-        )
-        return AIAuxiliaryService.parseMemorySummary(from: try await complete(messages, maxTokens: 1_000))
-    }
-
-    /// 发送简单的非流式 AI 请求，返回文本回复。
-    /// 适用于记忆提取、简单摘要等不需要流式输出的场景。
-    func sendSimpleMessage(_ prompt: String) async throws -> String {
-        try await sendSimpleMessage(prompt, maxTokens: 1_000)
-    }
-
+    /// 发送简单的非流式 AI 请求，返回文本回复。用于整理记忆、写交接说明等不需要边收边显示的场景。
     func sendSimpleMessage(_ prompt: String, maxTokens: Int) async throws -> String {
         try await complete([["role": "user", "content": prompt]], maxTokens: maxTokens)
     }

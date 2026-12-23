@@ -391,12 +391,12 @@ final class TaskExecutionCoordinator {
         // 解析权限
         let effectivePermissionLevel = contextFactory.resolvePermissionLevel(server: server)
 
-        // 构建任务级工具注册表
-        let effectiveToolRegistry = contextFactory.makeTaskToolRegistry(serverID: serverID)
+        // 构建任务级工具，模型看到的和实际能执行的是同一份
+        let (effectiveToolRegistry, taskAIService) = contextFactory.makeTaskTools(serverID: serverID, aiService: aiService)
 
         // 创建用例
         let useCase = ExecuteNaturalLanguageCommandUseCase(
-            aiService: aiService,
+            aiService: taskAIService,
             sshClient: sshClient,
             toolRegistry: effectiveToolRegistry,
             serverID: serverID,
@@ -413,8 +413,7 @@ final class TaskExecutionCoordinator {
         // 构建服务器上下文
         let serverContext = await contextFactory.buildServerContext(
             serverID: serverID,
-            server: server,
-            userInput: text
+            server: server
         )
 
         // 注入 subagent 编排器：复用主审批通道（parentConfirm = handleToolCallConfirmation），
@@ -783,7 +782,7 @@ final class TaskExecutionCoordinator {
     /// 一次运行最后说的话：AI 的回复、ask_user 的问题，或者没有得到答案时的说明。
     /// 步骤之间说的话不算，它们不是结果。
     nonisolated static func closingText(of resultMessages: [Message]) -> String? {
-        guard let last = resultMessages.last else { return nil }
+        guard let last = resultMessages.last(where: { $0.systemMessageType != .aiContext }) else { return nil }
         if last.role == .command {
             return last.toolCall.flatMap { UserQuestion.from(toolCall: $0) }?.question
         }

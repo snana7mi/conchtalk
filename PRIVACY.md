@@ -1,6 +1,6 @@
 # ConchTalk Privacy Policy
 
-_Last updated: August 6, 2026_
+_Last updated: December 23, 2026_
 
 ConchTalk ("the app", "we", "us") is an AI-assisted SSH client for iOS. We do not operate a ConchTalk backend for the app. There is no ConchTalk account or sign-in, subscription or billing system, managed AI/search gateway, request relay, or cloud sync. Data stays on your device or is sent directly from the app to the services and remote machines described below.
 
@@ -24,6 +24,8 @@ The app stores server connection details, chat history, memories, system profile
 ### 2. AI processing
 
 When you ask ConchTalk to perform a task, your prompt and relevant context are sent directly from the app to the AI endpoint you configured. ConchTalk does not provide a managed AI endpoint or fallback route. Your chosen provider may process and retain this data according to its own privacy policy and your agreement with that provider. Any account, subscription, or billing relationship used to obtain that provider's API access is between you and the provider, not ConchTalk.
+
+ConchTalk keeps a list of facts about each server ("memories"), stored on your device. The memories about a server are included in your AI requests about that server. A fact is saved when you ask for it. In addition, when you clear the context of a chat, or when a long conversation is shortened to make room, that conversation is sent once more to the AI endpoint you configured to pick out facts worth keeping. You can view and delete memories in the app, and switch off the automatic part. Passwords, keys, and tokens that the app recognizes are not saved as memories, but this check cannot catch every case.
 
 ### 3. SSH and direct-agent connections
 
@@ -52,7 +54,7 @@ The app may use local iOS features such as notifications, Live Activities, and o
 
 ## Data Retention and Deletion
 
-Local data remains on your device until you delete it or uninstall the app. When you delete supported records in the app, they may remain as locally stored deletion records for up to 30 days before physical cleanup. Copies contained in device backups are governed by your Apple backup settings. Data sent to your AI provider, selected web-search provider, Country API, or remote servers is retained according to the policies and configuration of those services, which ConchTalk does not control.
+Local data remains on your device until you delete it or uninstall the app. When you delete a server, its chat history and memories are deleted with it. When you delete supported records in the app, they may remain as locally stored deletion records for up to 30 days before physical cleanup. Copies contained in device backups are governed by your Apple backup settings. Data sent to your AI provider, selected web-search provider, Country API, or remote servers is retained according to the policies and configuration of those services, which ConchTalk does not control.
 
 ## Security
 

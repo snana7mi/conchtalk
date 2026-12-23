@@ -459,6 +459,37 @@ struct ChatViewModelTaskFlowTests {
         #expect(viewModel.canTriggerContextBreak)
     }
 
+    @Test("清理上下文：整段对话都用来整理记忆，包括没有加载到界面上的")
+    func contextBreakLearnsFromWholeConversation() async throws {
+        let store = try ChatViewModelTestSupport.makeInMemoryStore()
+        let server = TestFixtures.makeServer()
+        try await store.saveServer(server)
+        let start = Date(timeIntervalSinceNow: -1_000)
+        try await store.addMessages((0..<120).map {
+            Message(role: $0 % 2 == 0 ? .user : .assistant, content: "message-\($0)-", timestamp: start.addingTimeInterval(Double($0)))
+        }, toServer: server.id)
+        let aiService = MockAIService()
+        aiService.simpleMessageResult = #"{"save": ["App runs on port 3017"], "forget": []}"#
+
+        let viewModel = ChatViewModelTestSupport.makeViewModel(server: server, store: store, aiService: aiService)
+        await viewModel.loadMessages()
+        #expect(viewModel.hasOlderMessages)
+        await viewModel.triggerContextBreak()
+        try await waitUntil { viewModel.savedFacts != nil }
+
+        #expect(viewModel.savedFacts?.count == 1)
+        #expect(viewModel.savedFacts?.breakID == viewModel.messages.last?.id)
+        let prompt = try #require(aiService.callHistory.last?.message)
+        #expect(prompt.contains("message-0-") && prompt.contains("message-119-"))
+        #expect(await viewModel.memoryService.promptSection(for: server.id).contains("App runs on port 3017"))
+
+        // 再清理一次，中间没有说过话：没有可整理的，不再请求
+        let requests = aiService.callHistory.count
+        await viewModel.triggerContextBreak()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(aiService.callHistory.count == requests)
+    }
+
     @Test("重进页面自愈：无活动任务且队列为空时复位 stale 排队状态")
     func loadMessages_resetsStaleQueuedState_whenNoActiveTaskAndEmptyQueue() async throws {
         let store = try ChatViewModelTestSupport.makeInMemoryStore()

@@ -42,8 +42,10 @@ struct ToolCallSummary {
         case "grep_files": String(localized: "Search in files", bundle: bundle)
         case "web_search": String(localized: "Search the web", bundle: bundle)
         case "web_fetch": String(localized: "Open web page", bundle: bundle)
-        case "memory_read": String(localized: "Read memory", bundle: bundle)
-        case "memory_write": String(localized: "Save to memory", bundle: bundle)
+        case MemoryWriteTool.toolName:
+            arguments["content"] is String
+                ? String(localized: "Save to memory", bundle: bundle)
+                : String(localized: "Remove from memory", bundle: bundle)
         case "activate_skill": String(localized: "Load skill", bundle: bundle)
         case "suggest_agent_connection": String(localized: "Connect a coding agent", bundle: bundle)
         case DispatchSubagentTool.toolName:
@@ -70,7 +72,7 @@ struct ToolCallSummary {
             return [text("filename"), text("remote_path")].compactMap { $0 }.joined(separator: " → ")
         case "activate_skill":
             return [text("skill_name"), text("reference_path")].compactMap { $0 }.joined(separator: " / ")
-        case "memory_write":
+        case MemoryWriteTool.toolName:
             return text("content") ?? ""
         case DispatchSubagentTool.toolName:
             let tasks = arguments["tasks"] as? [[String: Any]] ?? []

@@ -2,27 +2,19 @@
 import Foundation
 
 /// ContextCompactor：
-/// 上下文快用完时，先把较早对话里的事实写入记忆，再让模型写一份交接说明代替那段对话。
+/// 上下文快用完时，让模型写一份交接说明代替较早的对话，并把值得长期记住的整理进记忆。
 /// 用户最近一次的要求和最近的步骤保持原样。
 actor ContextCompactor {
     private let aiService: any AIServiceProtocol
-    private let retainService: RetainService
-    private let reflectService: ReflectService
-    private let tokenEstimator: TokenEstimator
+    private let memoryService: MemoryService?
+    private let tokenEstimator = TokenEstimator()
 
     /// 交接说明的输出上限。模型实际只写几百字，留余量是因为有的模型会先思考。
     private static let summaryMaxTokens = 8_000
 
-    init(
-        aiService: any AIServiceProtocol,
-        retainService: RetainService,
-        reflectService: ReflectService,
-        tokenEstimator: TokenEstimator = TokenEstimator()
-    ) {
+    init(aiService: any AIServiceProtocol, memoryService: MemoryService?) {
         self.aiService = aiService
-        self.retainService = retainService
-        self.reflectService = reflectService
-        self.tokenEstimator = tokenEstimator
+        self.memoryService = memoryService
     }
 
     /// 压缩较早的对话。
@@ -30,7 +22,7 @@ actor ContextCompactor {
     ///   - messages: 当前历史，调用方已去掉上下文断点之前的部分。
     ///   - budget: 上下文预算。
     ///   - mustShrink: 不压缩就无法继续时为 true：写不出交接说明也要删掉较早的对话。
-    /// - Returns: 压缩后的历史；没有可以压缩的内容，或交接说明没写成而又不是必须压缩时为 nil。
+    /// - Returns: 压缩后的历史，写成了交接说明时它是第一条；没有可以压缩的内容，或交接说明没写成而又不是必须压缩时为 nil。
     func compact(
         serverID: UUID,
         messages: [Message],
@@ -42,32 +34,28 @@ actor ContextCompactor {
         // 只剩上一份交接说明和用户的要求时，再压缩也腾不出空间
         guard old.contains(where: { $0.role != .user && $0.systemMessageType != .aiContext }) else { return nil }
 
-        // 提取事实写入记忆不影响这次压缩，不等它完成
-        Task.detached { [retainService] in
-            await retainService.retain(serverID: serverID, recentMessages: messages)
-        }
-
-        let note: String
+        let replacement: [Message]
         if let summary = await summary(of: old, budget: budget) {
-            note = "[Context compacted — handoff note replacing the earlier conversation]\n\(summary)"
+            var note = Message(role: .system, content: "\(Message.handoffNoteHeading)\n\(summary)", systemMessageType: .aiContext)
+            // 聊天记录按时间排序，说明要紧跟在它代替的最后一条后面
+            note.timestamp = Date(timeIntervalSinceReferenceDate: messages[split - 1].timestamp.timeIntervalSinceReferenceDate.nextUp)
+            replacement = [note]
+            // 这一段以后看不到了，值得长期记住的趁现在整理出来。不等它完成
+            if let memoryService {
+                Task { await memoryService.learn(from: old + [note], for: serverID) }
+            }
         } else if mustShrink {
-            note = "[Context compacted — \(old.count) earlier messages were removed to make room and could not be summarised. Check the server, or ask the user, if something is missing.]"
+            let notice = "[\(old.count) earlier messages were removed to make room and could not be summarised. Check the server, or ask the user, if something is missing.]"
+            replacement = [old.last(where: \.isHandoffNote), Message(role: .system, content: notice, systemMessageType: .aiContext)].compactMap { $0 }
         } else {
             return nil
-        }
-
-        let compactionDate = Date()
-        Task.detached { [reflectService] in
-            await reflectService.reflectRecent(serverID: serverID, since: compactionDate)
         }
 
         // 用户最近一次的要求必须原样留着，它可能在被压缩的那一段里
         let request = old.last { $0.role == .user }.flatMap { message in
             messages[split...].contains { $0.role == .user } ? nil : message
         }
-        return [Message(role: .system, content: note, systemMessageType: .aiContext)]
-            + [request].compactMap { $0 }
-            + messages[split...].map(ToolResultContextPolicy.markingThinkingStale)
+        return replacement + [request].compactMap { $0 } + messages[split...].map(ToolResultContextPolicy.markingThinkingStale)
     }
 
     // MARK: - 划分
@@ -112,7 +100,7 @@ actor ContextCompactor {
     }
 
     /// 要压缩的对话写成文本。空间够就带上完整的工具输出，需要的内容可能在中间；
-    /// 太长时逐步缩短每条输出，仍然太长再截掉中间。
+    /// 太长时先逐步缩短每条原文，再用之前缩短过的版本，仍然太长才截掉中间。
     private func transcript(of messages: [Message], tokenLimit: Int) -> String {
         // 之前为了省空间缩短过的输出，这里换回原文
         let originals = messages.map { message in
@@ -121,7 +109,7 @@ actor ContextCompactor {
             return original
         }
         let full = ToolResultContextPolicy.maxToolOutputChars
-        let attempts = [(originals, full)] + [full, 8_000, 2_000, 600, 200].map { (messages, $0) }
+        let attempts = [full, 16_000, 8_000].map { (originals, $0) } + [full, 8_000, 2_000, 600, 200].map { (messages, $0) }
         var text = ""
         for (messages, outputLimit) in attempts {
             text = messages.compactMap { Self.line(for: $0, outputLimit: outputLimit) }.joined(separator: "\n\n")

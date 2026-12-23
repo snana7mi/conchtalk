@@ -472,27 +472,6 @@ actor SwiftDataStore {
         return try modelContext.fetch(descriptor).first?.toDomain()
     }
 
-    /// Upsert 记忆：按 serverID 查找，存在则更新，否则插入。
-    /// - Parameter memory: 记忆实体。
-    /// - Throws: SwiftData 查询/保存失败时抛出。
-    func upsertMemory(_ memory: Memory) async throws {
-        let sid = memory.serverID
-        // 查找所有记录（含软删除的），用于 upsert 语义
-        let predicate = #Predicate<MemoryModel> { $0.serverID == sid }
-        let descriptor = FetchDescriptor(predicate: predicate)
-        if let existing = try modelContext.fetch(descriptor).first {
-            existing.isDeleted = false  // 恢复可能被软删除的记录
-            existing.content = memory.content
-            existing.updatedAt = memory.updatedAt
-            existing.modifiedAt = Date()
-        } else {
-            let model = MemoryModel.fromDomain(memory)
-            model.modifiedAt = Date()
-            modelContext.insert(model)
-        }
-        try modelContext.save()
-    }
-
     /// 删除指定服务器的记忆。目标不存在时静默成功（幂等）。
     /// - Parameter serverID: 服务器标识。
     /// - Throws: SwiftData 查询/保存失败时抛出。
@@ -518,8 +497,8 @@ actor SwiftDataStore {
         if let existing = try modelContext.fetch(FetchDescriptor(predicate: predicate)).first {
             guard existing.isDeleted else { return }
             existing.isDeleted = false
-            existing.content = entry.content; existing.tags = entry.tags
-            existing.entities = entry.entities; existing.source = entry.source
+            existing.content = entry.content
+            existing.source = entry.source.rawValue
             existing.modifiedAt = Date()
             try modelContext.save()
             return
@@ -559,18 +538,6 @@ actor SwiftDataStore {
         if !models.isEmpty {
             try modelContext.save()
         }
-    }
-
-    /// 返回指定服务器的记忆条目数量。
-    /// - Parameter serverID: 服务器标识。
-    /// - Returns: 条目总数。
-    /// - Throws: SwiftData 查询失败时抛出。
-    func memoryEntryCount(forServer serverID: UUID) throws -> Int {
-        let sid = serverID
-        let descriptor = FetchDescriptor<MemoryEntryModel>(
-            predicate: #Predicate { $0.serverID == sid && $0.isDeleted == false }
-        )
-        return try modelContext.fetchCount(descriptor)
     }
 
     // MARK: - Approval Rules
@@ -786,6 +753,11 @@ actor SwiftDataStore {
             model.isDeleted = true
             model.modifiedAt = Date()
         }
+        let entries = FetchDescriptor<MemoryEntryModel>(predicate: #Predicate { $0.serverID == sid && $0.isDeleted == false })
+        for entry in try modelContext.fetch(entries) {
+            entry.isDeleted = true
+            entry.modifiedAt = Date()
+        }
     }
 
     /// 软删除指定服务器的系统配置。
@@ -827,6 +799,10 @@ actor SwiftDataStore {
         // MemoryEntry
         let entryDesc = FetchDescriptor<MemoryEntryModel>(predicate: #Predicate { $0.isDeleted == true && $0.modifiedAt < cutoff })
         for model in try modelContext.fetch(entryDesc) { modelContext.delete(model) }
+        // 1.1.0 删除服务器时漏掉了它的记忆，这里补上
+        let servers = Set(try modelContext.fetch(FetchDescriptor<ServerModel>(predicate: #Predicate { $0.isDeleted == false })).map(\.id))
+        let activeEntries = FetchDescriptor<MemoryEntryModel>(predicate: #Predicate { $0.isDeleted == false })
+        for model in try modelContext.fetch(activeEntries) where !servers.contains(model.serverID) { modelContext.delete(model) }
 
         // SystemProfile
         let profDesc = FetchDescriptor<SystemProfileModel>(predicate: #Predicate { $0.isDeleted == true && $0.modifiedAt < cutoff })

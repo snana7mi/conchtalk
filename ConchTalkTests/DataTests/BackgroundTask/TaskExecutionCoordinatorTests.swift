@@ -38,13 +38,11 @@ struct TaskExecutionCoordinatorTests {
         sshManager.store = store
 
         let toolRegistry = MockToolRegistry()
-        let memoryService = MockMemoryService()
         let notificationService = NotificationService()
 
         let contextFactory = TaskExecutionContextFactory(
             sshManager: sshManager,
             toolRegistry: toolRegistry,
-            memoryContextProvider: memoryService,
             memoryService: nil,
             store: store
         )
@@ -285,6 +283,13 @@ struct TaskExecutionCoordinatorTests {
         let history = TaskExecutionCoordinator.conversationHistory(before: queued.id, in: [first, queued, step, later, answer])
 
         #expect(history.map(\.id) == [first.id, step.id, answer.id])
+    }
+
+    @Test("交接说明不算最后说的话")
+    func closingText_skipsHandoffNote() {
+        let answer = Message(role: .assistant, content: "Done.")
+        let note = Message(role: .system, content: Message.handoffNoteHeading, systemMessageType: .aiContext)
+        #expect(TaskExecutionCoordinator.closingText(of: [answer, note]) == "Done.")
     }
 
     @Test("找不到当前任务消息时不使用边界不明的历史")

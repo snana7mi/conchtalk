@@ -44,7 +44,7 @@ struct AgentLoopTests {
 
     private func makeUseCase(maxIterations: Int = 50) -> ExecuteNaturalLanguageCommandUseCase {
         ExecuteNaturalLanguageCommandUseCase(
-            aiService: ai, sshClient: MockSSHClient(), toolRegistry: registry, maxIterations: maxIterations
+            aiService: ai, sshClient: MockSSHClient(), toolRegistry: registry, serverID: UUID(), maxIterations: maxIterations
         )
     }
 
@@ -284,9 +284,10 @@ struct AgentLoopTests {
 
     // MARK: - 内容超长
 
-    private func longHistory(results: Int) -> [Message] {
+    /// 最早的三条输出可以另外指定长度。
+    private func longHistory(results: Int, oldestLength: Int = 5_000) -> [Message] {
         [Message(role: .user, content: "earlier")] + (0..<results).map { index in
-            Message(role: .command, content: "", toolCall: call("old\(index)"), toolOutput: String(repeating: "x", count: 5_000))
+            Message(role: .command, content: "", toolCall: call("old\(index)"), toolOutput: String(repeating: "x", count: index < 3 ? oldestLength : 5_000))
         }
     }
 
@@ -300,6 +301,29 @@ struct AgentLoopTests {
         #expect(try results(inRequest: 0)["old1"]?.count == 5_000)
         #expect(try results(inRequest: 1)["old1"]?.hasPrefix("[Older read_file output shortened") == true)
         #expect(try results(inRequest: 1)["old10"]?.count == 5_000)
+    }
+
+    @Test("模型说内容太长时先写交接说明；没写成就缩短旧输出，不删掉步骤", arguments: [true, false])
+    func writesNoteAfterOverflow(canSummarize: Bool) async throws {
+        ai.streamingResponses = [[.error(AIServiceError.apiError(statusCode: 413, message: "too large"))], reply(text: "ok")]
+        ai.simpleMessageResult = canSummarize ? "HANDOFF" : " "
+        let useCase = makeUseCase()
+        useCase.contextCompactor = ContextCompactor(aiService: ai, memoryService: nil)
+        useCase.maxContextTokens = 40_000
+        let history = longHistory(results: 11, oldestLength: 20_000)
+        let messages = try await useCase.execute(userMessage: "go", conversationHistory: history, serverContext: "")
+
+        #expect(messages.last?.content == "ok")
+        #expect(messages.contains(where: \.isHandoffNote) == canSummarize)
+        let retry = try #require(ai.callHistory.last?.history)
+        #expect(retry.contains { $0.content.contains("HANDOFF") } == canSummarize)
+        #expect(!retry.contains { $0.content.contains("could not be summarised") })
+        if !canSummarize {
+            let results = try results(inRequest: ai.callHistory.count - 1)
+            #expect(results.count == 11)
+            #expect(results["old0"]?.hasPrefix("[Older read_file output shortened") == true)
+            #expect(results["old10"]?.count == 5_000)
+        }
     }
 
     @Test("没有可以缩短的内容时，把错误告诉用户")

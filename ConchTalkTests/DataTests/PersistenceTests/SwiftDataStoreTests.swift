@@ -81,6 +81,23 @@ struct SwiftDataStoreTests {
         #expect(try container.mainContext.fetch(descriptor).isEmpty)
     }
 
+    @Test("删除服务器时一起删掉它的记忆；1.1.0 漏删的由本地维护清掉")
+    func deletingServerDeletesItsMemory() async throws {
+        let (store, container) = try makeInMemoryStore()
+        let kept = TestFixtures.makeServer(id: UUID(), name: "kept"), deleted = TestFixtures.makeServer(id: UUID(), name: "deleted")
+        for server in [kept, deleted] {
+            try await store.saveServer(server)
+            try await store.addMemoryEntry(MemoryEntry(serverID: server.id, content: "fact about \(server.name)"))
+        }
+        try await store.addMemoryEntry(MemoryEntry(serverID: UUID(), content: "left over from 1.1.0"))
+
+        try await store.deleteServer(deleted.id)
+        #expect(try await store.fetchMemoryEntries(forServer: deleted.id).isEmpty)
+
+        try await store.purgeSoftDeletedEntities(olderThan: -1)
+        #expect(try container.mainContext.fetch(FetchDescriptor<MemoryEntryModel>()).map(\.content) == ["fact about kept"])
+    }
+
     @Test("upsertSystemProfile 会更新同 serverID 的已存在记录")
     func upsertSystemProfileUpdatesExistingRecord() async throws {
         let (store, _) = try makeInMemoryStore()

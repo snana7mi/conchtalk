@@ -91,16 +91,15 @@ struct SubagentRunnerTests {
         #expect(registryForRole.tool(named: "dispatch_subagent") == nil)
     }
 
-    @Test("空白名单继承父工具，但仍剔除 dispatch_subagent")
+    @Test("空白名单继承父工具，但仍剔除派生子 agent 和改动记忆的工具")
     func emptyWhitelistInherits() async {
         let ai = MockAIService()
         let registry = SubagentRegistry(preloaded: [def("general-purpose")])
-        let base: [ToolProtocol] = [MockTool(name: "read_file"), MockTool(name: "dispatch_subagent")]
+        let base: [ToolProtocol] = [MockTool(name: "read_file"), MockTool(name: "dispatch_subagent"), MockTool(name: MemoryWriteTool.toolName)]
         let runner = makeRunner(aiService: ai, baseTools: base, registry: registry)
 
         let restricted = runner.makeRestrictedRegistry(for: def("general-purpose"))
-        #expect(restricted.tool(named: "read_file") != nil)
-        #expect(restricted.tool(named: "dispatch_subagent") == nil)
+        #expect(restricted.tools.map(\.name) == ["read_file"])
     }
 
     @Test("多个任务全部返回结果（并发上限内）")
@@ -239,16 +238,8 @@ private final class ConcurrencyTrackingAIService: AIServiceProtocol, @unchecked 
         }
     }
 
-    func generateMemorySummary(
-        recentMessages: [Message],
-        existingConversationMemory: String?,
-        existingServerMemory: String?,
-        existingGlobalMemory: String?
-    ) async throws -> MemorySummaryResult {
-        MemorySummaryResult(conversationMemory: nil, serverMemory: nil, globalMemory: nil)
-    }
 
-    func sendSimpleMessage(_ prompt: String) async throws -> String { "" }
+    func sendSimpleMessage(_ prompt: String, maxTokens: Int) async throws -> String { "" }
 }
 
 @Suite("DispatchSubagentTool")

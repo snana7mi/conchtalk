@@ -32,12 +32,10 @@ struct TaskExecutionCoordinatorCancelTests {
 
         let toolRegistry = MockToolRegistry()
         let notificationService = NotificationService()
-        let memoryService = MockMemoryService()
 
         let contextFactory = TaskExecutionContextFactory(
             sshManager: sshManager,
             toolRegistry: toolRegistry,
-            memoryContextProvider: memoryService,
             memoryService: nil,
             store: store
         )

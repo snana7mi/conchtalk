@@ -75,6 +75,13 @@ struct ToolCallSummaryTests {
         #expect(summary("memory_write", ["content": "note"]).changes.isEmpty)
     }
 
+    @Test("记忆：保存时显示内容，只删除时说明是删除")
+    func memoryTitles() {
+        let saved = summary("memory_write", ["content": "应用在 3020 端口", "forget": ["ab12cd"]])
+        #expect(saved.target == "应用在 3020 端口")
+        #expect(saved.title != summary("memory_write", ["forget": ["ab12cd"]]).title)
+    }
+
     @Test("很长的改动不逐行比较，直接列出删除和新增")
     func longEditsAreListedWithoutComparing() {
         let old = (1...300).map { "old \($0)" }.joined(separator: "\n")

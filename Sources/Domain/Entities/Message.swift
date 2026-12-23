@@ -27,6 +27,10 @@ nonisolated struct Message: Identifiable, Sendable {
         return true
     }
 
+    /// 压缩上下文时写的交接说明，代替它前面的全部对话（见 `ContextCompactor`）。
+    var isHandoffNote: Bool { systemMessageType == .aiContext && content.hasPrefix(Self.handoffNoteHeading) }
+    static let handoffNoteHeading = "[Context compacted — handoff note replacing the earlier conversation]"
+
     /// MessageRole：定义消息在会话中的角色语义。
     enum MessageRole: String, Codable, Sendable {
         case user

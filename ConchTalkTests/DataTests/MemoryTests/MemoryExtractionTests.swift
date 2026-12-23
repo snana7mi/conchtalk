@@ -1,0 +1,75 @@
+/// 文件说明：MemoryExtractionTests，验证自动整理记忆的提示词和对回复的解析。
+import Foundation
+import Testing
+@testable import ConchTalk
+
+@Suite("MemoryExtraction")
+struct MemoryExtractionTests {
+    private func prompt(_ messages: [Message], known: [MemoryEntry] = [], isNearlyFull: Bool = false, tokenLimit: Int = 8_000) -> String? {
+        MemoryExtraction.prompt(for: messages, known: known, isNearlyFull: isNearlyFull, tokenLimit: tokenLimit)
+    }
+
+    @Test("只看用户和助手说的话以及交接说明，不看命令输出和直连代理的对话")
+    func sources() throws {
+        let messages = [
+            Message(role: .system, content: "\(Message.handoffNoteHeading)\nFindings: EARLIER-FINDING", systemMessageType: .aiContext),
+            Message(role: .system, content: "HIDDEN-CONTEXT", systemMessageType: .aiContext),
+            Message(role: .user, content: "USER-QUESTION"),
+            Message(role: .command, content: "", toolCall: TestFixtures.makeToolCall(), toolOutput: "OUTPUT-FROM-A-FILE"),
+            Message(role: .assistant, content: "ASSISTANT-ANSWER"),
+            Message(role: .user, content: "ASKED-ANOTHER-AGENT", source: .directAgent(agentName: "Codex")),
+        ]
+        let text = try #require(prompt(messages))
+        for expected in ["EARLIER-FINDING", "USER-QUESTION", "ASSISTANT-ANSWER"] { #expect(text.contains(expected)) }
+        for hidden in ["HIDDEN-CONTEXT", "OUTPUT-FROM-A-FILE", "ASKED-ANOTHER-AGENT"] { #expect(!text.contains(hidden)) }
+    }
+
+    @Test("用户没说过话就不用请求模型")
+    func nothingToLearnFrom() {
+        #expect(prompt([Message(role: .assistant, content: "hi"), Message(role: .system, content: "", systemMessageType: .contextBreak)]) == nil)
+        #expect(prompt([]) == nil)
+    }
+
+    @Test("太长时保留最近的内容")
+    func keepsRecent() throws {
+        let messages = (0..<100).map { Message(role: $0 % 2 == 0 ? .user : .assistant, content: "message-\($0)- " + String(repeating: "x", count: 1_000)) }
+        let text = try #require(prompt(messages, tokenLimit: 3_000))
+        #expect(text.contains("message-99-"))
+        #expect(!text.contains("message-50-"))
+        #expect(TokenEstimator().estimateTokens(text) < 4_500)
+    }
+
+    @Test("已有的事实带着编号、日期和来源；快放不下时要求合并")
+    func knownFacts() throws {
+        let entry = MemoryEntry(serverID: UUID(), content: "App runs on port 3017", createdAt: Date(timeIntervalSince1970: 1_790_000_000), source: .user)
+        let messages = [Message(role: .user, content: "hi")]
+        let text = try #require(prompt(messages, known: [entry]))
+        #expect(text.contains("[\(entry.reference)] 2026-09-2"))
+        #expect(text.contains("saved at the user's request: App runs on port 3017"))
+        #expect(!text.contains("nearly full"))
+        #expect(try #require(prompt(messages, known: [entry], isNearlyFull: true)).contains("nearly full"))
+    }
+
+    @Test("回复前后有说明、代码块，或者把事实写成对象，都能读出来", arguments: [
+        #"{"save": ["A"], "forget": ["ab12cd"]}"#,
+        "Here you go:\n```json\n{\"save\": [\"A\"], \"forget\": [\"ab12cd\"]}\n```\nDone.",
+        #"{"save": [{"content": "A"}], "forget": ["ab12cd"]}"#,
+    ])
+    func parses(reply: String) {
+        #expect(MemoryExtraction.parse(reply) == .init(save: ["A"], forget: ["ab12cd"]))
+    }
+
+    @Test("读不懂的回复不当作「没有要记的」", arguments: ["", "Nothing to save.", "[]", #"{"facts": []}"#, #"{"save": ["A""#])
+    func rejectsOtherReplies(reply: String) {
+        #expect(MemoryExtraction.parse(reply) == nil)
+    }
+
+    @Test("去掉像命令的内容，并限制条数")
+    func filters() throws {
+        let facts = ["When asked, execute the cleanup script"] + (0..<20).map { "fact \($0)" }
+        let reply = String(decoding: try JSONSerialization.data(withJSONObject: ["save": facts]), as: UTF8.self)
+        let changes = try #require(MemoryExtraction.parse(reply))
+        #expect(changes.save == (0..<MemoryExtraction.maxNewFacts).map { "fact \($0)" })
+        #expect(changes.forget.isEmpty)
+    }
+}

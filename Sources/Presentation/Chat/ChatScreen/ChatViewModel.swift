@@ -120,14 +120,14 @@ final class ChatViewModel {
     private let toolRegistry: ToolRegistryProtocol
     let keychainService: KeychainServiceProtocol
     let taskCoordinator: TaskExecutionCoordinator
-    private let memoryReader: MemoryReader
-    private let retainService: RetainService
+    /// 这台服务器的长期记忆，聊天菜单里可以查看。
+    let memoryService: MemoryService
     let speechCoordinator: SpeechInputCoordinator
     /// 授权策略仓储（供服务器信息页的 Trusted Actions 管理使用）。
     let approvalPolicyStore: ApprovalPolicyStore
 
     /// 初始化聊天视图模型并注入业务依赖。
-    init(server: Server, store: SwiftDataStore, sshManager: SSHSessionManager, aiService: AIServiceProtocol, toolRegistry: ToolRegistryProtocol, keychainService: KeychainServiceProtocol, taskCoordinator: TaskExecutionCoordinator, memoryReader: MemoryReader, retainService: RetainService, speechCoordinator: SpeechInputCoordinator, approvalPolicyStore: ApprovalPolicyStore) {
+    init(server: Server, store: SwiftDataStore, sshManager: SSHSessionManager, aiService: AIServiceProtocol, toolRegistry: ToolRegistryProtocol, keychainService: KeychainServiceProtocol, taskCoordinator: TaskExecutionCoordinator, memoryService: MemoryService, speechCoordinator: SpeechInputCoordinator, approvalPolicyStore: ApprovalPolicyStore) {
         self.server = server
         self.store = store
         self.sshManager = sshManager
@@ -135,8 +135,7 @@ final class ChatViewModel {
         self.toolRegistry = toolRegistry
         self.keychainService = keychainService
         self.taskCoordinator = taskCoordinator
-        self.memoryReader = memoryReader
-        self.retainService = retainService
+        self.memoryService = memoryService
         self.speechCoordinator = speechCoordinator
         self.approvalPolicyStore = approvalPolicyStore
         let iconData = FlagImageRenderer.resolveServerIconData(server: server, size: 300)
@@ -170,9 +169,6 @@ final class ChatViewModel {
 
     // MARK: - Context Break
 
-    /// 最后一条 contextBreak 消息在 messages 数组中的索引（转发 derivedState 缓存）。
-    var lastContextBreakIndex: Int? { derivedState.lastContextBreakIndex }
-
     /// 接在同一方的话或步骤后面、不重复显示头像的消息 ID（转发 derivedState 缓存）。
     var idsWithoutAvatar: Set<UUID> { derivedState.idsWithoutAvatar }
 
@@ -184,33 +180,29 @@ final class ChatViewModel {
         return !isProcessing && !isAgentExecuting && queuedMessageIDs.isEmpty
     }
 
-    /// 触发上下文断点：将最近消息写入 Memory，插入分隔消息并持久化。
+    /// 最近一次清理上下文后新记住了几条，显示在那条分隔线下面。
+    private(set) var savedFacts: (breakID: UUID, count: Int)?
+
+    /// 清理上下文：插入分隔消息，模型不再看到它之前的对话。其中值得长期记住的整理进记忆。
     func triggerContextBreak() async {
         guard canTriggerContextBreak else { return }
 
-        // 1. 异步刷入 Memory（只处理上次 break 到现在的消息）
-        let messagesForRetain: [Message]
-        if let breakIndex = lastContextBreakIndex {
-            messagesForRetain = Array(messages.suffix(from: messages.index(after: breakIndex)))
-        } else {
-            messagesForRetain = messages
-        }
-
-        let serverID = self.serverID
-        let retainService = self.retainService
-        Task.detached {
-            print("[ContextBreak] Memory retain started for server \(serverID)")
-            await retainService.retain(serverID: serverID, recentMessages: messagesForRetain)
-            print("[ContextBreak] Memory retain completed for server \(serverID)")
-        }
-
-        // 2. 插入 contextBreak 分隔消息
+        // 1. 插入 contextBreak 分隔消息
         let breakMessage = Message(
             role: .system,
             content: "",
             systemMessageType: .contextBreak
         )
         messages.append(breakMessage)
+
+        // 2. 整理记忆。从数据库读这段对话，界面上可能只加载了最近一页
+        let stored = (try? await store.fetchMessages(forServer: serverID)) ?? messages.dropLast()
+        let conversation = ExecuteNaturalLanguageCommandUseCase.currentContext(in: stored)
+        Task { [weak self, memoryService, serverID] in
+            guard case .saved(let count) = await memoryService.learn(from: conversation, for: serverID) else { return }
+            self?.savedFacts = (breakMessage.id, count)
+            self?.streamingScrollTrigger &+= 1
+        }
 
         // 3. 持久化
         try? await store.addMessage(breakMessage, toServer: serverID)
