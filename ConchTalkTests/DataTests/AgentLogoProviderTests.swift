@@ -13,21 +13,14 @@ struct AgentLogoProviderTests {
         }
     }
 
-    #if canImport(AppKit)
-    @Test("每个 AgentType 的 logo asset 在 bundle 中存在")
+    @Test("每个 AgentType 都有 logo asset，没有的有系统图标")
     func logoAssetsExistInBundle() {
         for agentType in AgentType.allCases {
-            let image = NSImage(named: agentType.logoAssetName)
-            #expect(image != nil, "Missing logo asset for \(agentType): \(agentType.logoAssetName)")
+            if let asset = agentType.logoAssetName {
+                #expect(UIImage(named: asset) != nil, "Missing logo asset for \(agentType): \(asset)")
+            } else {
+                #expect(agentType.systemIcon.flatMap { UIImage(systemName: $0) } != nil, "Missing symbol for \(agentType)")
+            }
         }
     }
-    #elseif canImport(UIKit)
-    @Test("每个 AgentType 的 logo asset 在 bundle 中存在")
-    func logoAssetsExistInBundle() {
-        for agentType in AgentType.allCases {
-            let image = UIImage(named: agentType.logoAssetName)
-            #expect(image != nil, "Missing logo asset for \(agentType): \(agentType.logoAssetName)")
-        }
-    }
-    #endif
 }

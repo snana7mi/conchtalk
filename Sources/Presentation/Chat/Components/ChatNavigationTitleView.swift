@@ -9,8 +9,16 @@ struct ChatNavigationTitleView: View {
     let isReconnecting: Bool
     let countryCode: String?
     let presentationState: DirectModePresentationState
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let accentColor = presentationState.modeColors.barAccentColor(in: colorScheme)
+        let statusColor = Self.statusColor(
+            isConnected: isConnected,
+            isReconnecting: isReconnecting,
+            presentationState: presentationState,
+            colorScheme: colorScheme
+        )
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 6) {
                 if presentationState.isActive {
@@ -19,9 +27,9 @@ struct ChatNavigationTitleView: View {
                         .kerning(0.6)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(presentationState.modeColors.accentColor.opacity(0.18))
+                        .background(accentColor.opacity(0.18))
                         .clipShape(Capsule())
-                        .foregroundStyle(presentationState.modeColors.accentColor)
+                        .foregroundStyle(accentColor)
                         .transition(.opacity.combined(with: .scale(scale: 0.9)))
                 }
 
@@ -31,11 +39,7 @@ struct ChatNavigationTitleView: View {
             }
             HStack(spacing: 4) {
                 Circle()
-                    .fill(Self.statusColor(
-                        isConnected: isConnected,
-                        isReconnecting: isReconnecting,
-                        presentationState: presentationState
-                    ))
+                    .fill(statusColor)
                     .frame(width: 8, height: 8)
                 Text(Self.subtitleText(
                     isConnected: isConnected,
@@ -44,11 +48,7 @@ struct ChatNavigationTitleView: View {
                     presentationState: presentationState
                 ))
                     .font(.caption)
-                    .foregroundStyle(Self.statusColor(
-                        isConnected: isConnected,
-                        isReconnecting: isReconnecting,
-                        presentationState: presentationState
-                    ))
+                    .foregroundStyle(statusColor)
                     .lineLimit(1)
             }
         }
@@ -130,17 +130,17 @@ struct ChatNavigationTitleView: View {
     static func statusColor(
         isConnected: Bool,
         isReconnecting: Bool,
-        presentationState: DirectModePresentationState
+        presentationState: DirectModePresentationState,
+        colorScheme: ColorScheme = .light
     ) -> Color {
         if isReconnecting { return .orange }
         if presentationState.isActive {
+            let accentColor = presentationState.modeColors.barAccentColor(in: colorScheme)
             switch presentationState.statusBar.status {
             case .connecting:
-                return presentationState.modeColors.accentColor.opacity(0.85)
-            case .connected:
-                return presentationState.modeColors.accentColor
-            case .executing:
-                return presentationState.modeColors.accentColor
+                return accentColor.opacity(0.85)
+            case .connected, .executing:
+                return accentColor
             case .disconnecting:
                 return .secondary
             case .failed:

@@ -302,6 +302,55 @@ struct DirectSessionCoordinatorTests {
         #expect(turns(in: events).first?.map(\.content) == ["ls", "Done"])
     }
 
+    @Test("代理没说完就停下时，最后说明原因，不写 Done", arguments: [
+        StopReason.maxTokens, .maxTurnRequests, .refusal, .cancelled,
+    ])
+    func earlyStopIsExplained(reason: StopReason) async throws {
+        let (events, coordinator) = try await run(.stream([toolCall("1", "npm test")], stopReason: reason))
+        let turn = try #require(turns(in: events).first)
+        #expect(turn.map(\.role) == [.command, .system])
+        #expect(turn[0].toolCall?.outcome?.status == .cancelled)
+        #expect(turn[1].systemMessageType == .info)
+        // 聊天记录按时间排序，说明要排在这一轮的最后
+        #expect(turn[0].timestamp < turn[1].timestamp)
+        #expect(coordinator.state.lifecycle == .connected)
+    }
+
+    @Test("设置没有改成时说明原因", arguments: ["model", "mode", "option"])
+    func refusedSettingIsExplained(setting: String) async throws {
+        let (events, _) = try await run(.waitForDisconnect) { coordinator, session in
+            await session.refuseSettings(TestSessionError(message: "Not allowed"))
+            switch setting {
+            case "model": coordinator.setModel(modelId: "x")
+            case "mode": coordinator.setMode(modeId: "x")
+            default: coordinator.setConfigOption(configId: SessionConfigId("x"), value: .boolean(true))
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let errors = events.compactMap { if case .error(let text) = $0 { text } else { nil } }
+        #expect(errors.count == 1)
+        #expect(errors.first?.hasSuffix("Not allowed") == true)
+    }
+
+    @Test("模型和模式已经在选项里时，不再单独显示一次")
+    func optionsReplaceModelsAndModes() {
+        var metadata = DirectModeMetadata(
+            models: ModelsInfo(currentModelId: "a", availableModels: [ModelInfo(modelId: "a", name: "A"), ModelInfo(modelId: "b", name: "B")]),
+            modes: ModesInfo(currentModeId: "build", availableModes: [ModeInfo(id: "build", name: "Build"), ModeInfo(id: "plan", name: "Plan")])
+        )
+        #expect(metadata.modelsBesidesOptions != nil && metadata.modesBesidesOptions != nil)
+
+        let isOn = SessionConfigKind.boolean(SessionConfigBoolean(currentValue: true))
+        metadata.configOptions = [
+            SessionConfigOption(id: SessionConfigId("fast"), name: "Fast", kind: isOn),
+            SessionConfigOption(id: SessionConfigId("llm"), name: "Model", category: "model", kind: isOn),
+        ]
+        #expect(metadata.modelsBesidesOptions == nil && metadata.modesBesidesOptions != nil)
+
+        metadata.configOptions = [SessionConfigOption(id: SessionConfigId("mode"), name: "Mode", kind: isOn)]
+        #expect(metadata.modelsBesidesOptions != nil && metadata.modesBesidesOptions == nil)
+    }
+
     @Test("取消时留下已经做的步骤，没做完的标为已取消")
     func cancelKeepsWhatWasDone() async throws {
         let (events, coordinator) = try await run(.waitForDisconnect) { coordinator, session in

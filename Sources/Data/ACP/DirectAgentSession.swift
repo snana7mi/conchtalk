@@ -20,7 +20,7 @@ actor DirectAgentSession: DirectAgentSessionType {
     /// 会话断开回调，用于通知 ChatViewModel 自动退出直连模式。
     private var disconnectHandler: (@Sendable () -> Void)?
     /// 当前正在执行的 prompt Task，用于取消。
-    private var activePromptTask: Task<Void, Error>?
+    private var activePromptTask: Task<StopReason, Error>?
 
     private(set) var isConnected = false
     /// Agent 广播的 config options（通用配置，来自 session/new 或 configOptionUpdate）。
@@ -184,7 +184,8 @@ actor DirectAgentSession: DirectAgentSessionType {
     }
 
     /// 发送 prompt 并等待代理完成回复。支持通过 cancelCurrentPrompt() 取消。
-    func sendPrompt(_ text: String) async throws {
+    @discardableResult
+    func sendPrompt(_ text: String) async throws -> StopReason {
         guard let conn = agentConnection else {
             throw ACPConnectionError.notConnected
         }
@@ -197,7 +198,7 @@ actor DirectAgentSession: DirectAgentSessionType {
         defer { if activePromptTask == task { activePromptTask = nil } }
 
         do {
-            try await task.value
+            return try await task.value
         } catch {
             if case ACPConnectionError.disconnected = error {
                 await handleDisconnect()
@@ -216,14 +217,8 @@ actor DirectAgentSession: DirectAgentSessionType {
 
     // MARK: - Config（仅 ACP 代理支持）
 
-    /// 设置 config option（select 类型）。仅 ACP 代理支持。
-    func setConfigOption(configId: SessionConfigId, value: SessionConfigValueId) async throws {
-        guard let acpConn = agentConnection as? ACPAgentConnection else { return }
-        try await acpConn.setConfigOption(configId: configId, value: value)
-    }
-
-    /// 设置 config option（boolean 类型）。仅 ACP 代理支持。
-    func setConfigOption(configId: SessionConfigId, value: Bool) async throws {
+    /// 设置 config option。仅 ACP 代理支持。
+    func setConfigOption(configId: SessionConfigId, value: SessionConfigOptionValue) async throws {
         guard let acpConn = agentConnection as? ACPAgentConnection else { return }
         try await acpConn.setConfigOption(configId: configId, value: value)
     }

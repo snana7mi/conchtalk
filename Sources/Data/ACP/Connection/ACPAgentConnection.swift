@@ -60,8 +60,9 @@ actor ACPAgentConnection: AgentConnection {
         let commandCandidates = DirectAgentSession.acpCommandCandidates(for: agentInfo)
         var nextCommandIndex = 0
 
+        let agentType = agentInfo.type
         let outcome = try await DirectAgentSession.executeConnectWithRetry(
-            agentType: agentInfo.type
+            agentType: agentType
         ) { [weak self, sshClient] in
             let command = commandCandidates[min(nextCommandIndex, commandCandidates.count - 1)]
             nextCommandIndex += 1
@@ -70,7 +71,7 @@ actor ACPAgentConnection: AgentConnection {
                 throw ACPConnectionError.notConnected
             }
             let transport: any ACPTransport = SSHACPTransport(sshClient: sshClient, agentCommand: command)
-            let requestTimeoutSeconds: TimeInterval = self?.agentInfo.type == .gemini ? 240 : 120
+            let requestTimeoutSeconds: TimeInterval = agentType == .gemini ? 240 : 120
             let candidateConnection = ACPClientConnection(
                 transport: transport,
                 requestTimeoutSeconds: requestTimeoutSeconds
@@ -87,6 +88,7 @@ actor ACPAgentConnection: AgentConnection {
 
             do {
                 let initResult = try await candidateConnection.connect()
+                if agentType == .grok { try await Self.signInToGrok(candidateConnection) }
                 if let resumeSessionId,
                    let restored = await Self.restoreSession(
                        resumeSessionId,
@@ -94,13 +96,13 @@ actor ACPAgentConnection: AgentConnection {
                        capabilities: initResult.agentCapabilities,
                        connection: candidateConnection
                    ) {
-                    return (connection: candidateConnection, initResult: initResult, session: restored, resumed: true)
+                    return (connection: candidateConnection, session: restored, resumed: true)
                 }
                 let session = try await candidateConnection.createSession(cwd: cwd)
-                return (connection: candidateConnection, initResult: initResult, session: session, resumed: false)
+                return (connection: candidateConnection, session: session, resumed: false)
             } catch {
                 await candidateConnection.disconnect()
-                throw error
+                throw await Self.explained(error, from: candidateConnection, type: agentType)
             }
         }
 
@@ -111,9 +113,9 @@ actor ACPAgentConnection: AgentConnection {
         self.modesInfo = outcome.session.modes
         self.configOptions = outcome.session.configOptions ?? []
 
-        let displayName = outcome.initResult.agentInfo?.name ?? agentInfo.type.rawValue
         return AgentConnectionInfo(
-            displayName: displayName,
+            // 代理自报的名字常常是程序名，例如 "gemini-cli"
+            displayName: agentType.displayName,
             models: modelsInfo,
             modes: modesInfo,
             configOptions: configOptions,
@@ -135,22 +137,8 @@ actor ACPAgentConnection: AgentConnection {
         }
         do {
             switch method {
-            case .resume:
-                let response = try await connection.resumeSession(sessionId: sessionId, cwd: cwd)
-                return NewSessionResponse(
-                    sessionId: SessionId(sessionId),
-                    modes: response.modes,
-                    models: response.models,
-                    configOptions: response.configOptions
-                )
-            case .load:
-                let response = try await connection.loadSession(sessionId: sessionId, cwd: cwd)
-                return NewSessionResponse(
-                    sessionId: response.sessionId ?? SessionId(sessionId),
-                    modes: response.modes,
-                    models: response.models,
-                    configOptions: response.configOptions
-                )
+            case .resume: return try await connection.resumeSession(sessionId: sessionId, cwd: cwd)
+            case .load: return try await connection.loadSession(sessionId: sessionId, cwd: cwd)
             }
         } catch {
             print("[ACPAgentConnection] Failed to restore session \(sessionId) via \(method): \(error); starting a new session")
@@ -158,17 +146,18 @@ actor ACPAgentConnection: AgentConnection {
         }
     }
 
-    func sendPrompt(_ text: String) async throws {
+    @discardableResult
+    func sendPrompt(_ text: String) async throws -> StopReason {
         guard let conn = connection, let sid = sessionId else {
             throw ACPConnectionError.notConnected
         }
         do {
-            _ = try await conn.prompt(sessionId: sid, text: text)
+            return try await conn.prompt(sessionId: sid, text: text)
         } catch {
             if case ACPConnectionError.disconnected = error {
                 await disconnectHandler?()
             }
-            throw error
+            throw await Self.explained(error, from: conn, type: agentInfo.type)
         }
     }
 
@@ -189,22 +178,44 @@ actor ACPAgentConnection: AgentConnection {
         modesInfo = nil
     }
 
-    // MARK: - ACP 专有配置操作
+    // MARK: - 登录
 
-    /// 设置 config option（select 类型）。
-    func setConfigOption(configId: SessionConfigId, value: SessionConfigValueId) async throws {
-        guard let conn = connection, let sid = sessionId else {
-            throw ACPConnectionError.notConnected
+    /// Grok 每次都要先调用 `authenticate` 才能新建会话。
+    /// 这两种方式用的是服务器上已有的登录和 XAI_API_KEY，不需要用户操作。
+    private static func signInToGrok(_ connection: ACPClientConnection) async throws {
+        let offered = await connection.authMethods.map(\.id)
+        // 什么方式都没有给出，就是不需要登录
+        guard !offered.isEmpty else { return }
+        var refusal: String?
+        for method in ["cached_token", "xai.api_key"] where offered.contains(method) {
+            do {
+                return try await connection.authenticate(methodId: method)
+            } catch ACPConnectionError.agentError(_, let message, _) {
+                refusal = message
+            }
         }
-        try await conn.setConfigOption(sessionId: sid, configId: configId, value: .select(value))
+        throw AgentSignInError(type: .grok, detail: refusal)
     }
 
-    /// 设置 config option（boolean 类型）。
-    func setConfigOption(configId: SessionConfigId, value: Bool) async throws {
+    /// 代理要求登录时，换成说明怎么登录的错误。
+    private static func explained(_ error: any Error, from connection: ACPClientConnection, type: AgentType) async -> any Error {
+        guard case ACPConnectionError.agentError(ACPConnectionError.signInRequiredCode, let message, _) = error else {
+            return error
+        }
+        return AgentSignInError(type: type, methods: await connection.authMethods, detail: message)
+    }
+
+    // MARK: - ACP 专有配置操作
+
+    /// 设置 config option，然后采用代理回答的新状态。
+    func setConfigOption(configId: SessionConfigId, value: SessionConfigOptionValue) async throws {
         guard let conn = connection, let sid = sessionId else {
             throw ACPConnectionError.notConnected
         }
-        try await conn.setConfigOption(sessionId: sid, configId: configId, value: .boolean(value))
+        if let options = try await conn.setConfigOption(sessionId: sid, configId: configId, value: value) {
+            configOptions = options
+            await configUpdateHandler?()
+        }
     }
 
     /// 切换 model。

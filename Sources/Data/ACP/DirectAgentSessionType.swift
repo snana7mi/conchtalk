@@ -24,10 +24,11 @@ protocol DirectAgentSessionType: Actor {
     var agentSessionId: String? { get async }
     /// 最近一次 connect 是否恢复了既有会话。
     var didResumeSession: Bool { get async }
-    func sendPrompt(_ text: String) async throws
+    /// 发送 prompt 并等这一轮结束，返回为什么结束。
+    @discardableResult
+    func sendPrompt(_ text: String) async throws -> StopReason
     func cancelCurrentPrompt() async
-    func setConfigOption(configId: SessionConfigId, value: SessionConfigValueId) async throws
-    func setConfigOption(configId: SessionConfigId, value: Bool) async throws
+    func setConfigOption(configId: SessionConfigId, value: SessionConfigOptionValue) async throws
     func setModel(modelId: String) async throws
     func setMode(modeId: String) async throws
     func disconnect() async

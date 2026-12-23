@@ -7571,6 +7571,142 @@
         }
       }
     },
+    "%@ is not signed in on this server. Run “%@” there, then connect again." : {
+      "comment" : "Error shown when a coding agent is not signed in on the server. The arguments are the agent name and the command that signs in.",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ はこのサーバーでサインインしていません。サーバーで「%2$@」を実行してから、もう一度接続してください。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@ 在这台服务器上还没有登录。请在服务器上运行“%2$@”，然后重新连接。"
+          }
+        }
+      }
+    },
+    "%@ is not signed in on this server. Sign in there, then connect again." : {
+      "comment" : "Error shown when a coding agent is not signed in on the server and the command that signs in is not known. The argument is the agent name.",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ はこのサーバーでサインインしていません。サーバーでサインインしてから、もう一度接続してください。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%@ 在这台服务器上还没有登录。请在服务器上登录，然后重新连接。"
+          }
+        }
+      }
+    },
+    "This agent needs version %lld of the agent protocol, which ConchTalk does not support yet." : {
+      "comment" : "Error shown when a coding agent only supports a newer version of the Agent Client Protocol.",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "このエージェントにはエージェントプロトコルのバージョン %lld が必要ですが、ConchTalk はまだ対応していません。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这个代理需要第 %lld 版代理协议，ConchTalk 还不支持。"
+          }
+        }
+      }
+    },
+    "The agent stopped early because the model reached its token limit." : {
+      "comment" : "System message after a turn of a coding agent that ended because of the token limit.",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "モデルがトークンの上限に達したため、エージェントは途中で停止しました。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "模型达到了 token 上限，代理提前停下了。"
+          }
+        }
+      }
+    },
+    "The agent stopped early because it used up the steps allowed in one turn. Send another message to let it continue." : {
+      "comment" : "System message after a turn of a coding agent that ended because of the limit of model requests per turn.",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "1 回のターンで許可されたステップを使い切ったため、エージェントは途中で停止しました。続けるには、もう一度メッセージを送信してください。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "这一轮允许的步数已经用完，代理提前停下了。再发一条消息，它就会继续。"
+          }
+        }
+      }
+    },
+    "The agent refused to continue and will not remember your last message." : {
+      "comment" : "System message after a turn that a coding agent refused.",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "エージェントは続行を拒否しました。直前のメッセージは記憶されません。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "代理拒绝继续，也不会记住你的上一条消息。"
+          }
+        }
+      }
+    },
+    "The agent cancelled this turn before finishing." : {
+      "comment" : "System message after a turn that a coding agent cancelled by itself.",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "エージェントは完了する前にこのターンを取り消しました。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "代理没有做完就取消了这一轮。"
+          }
+        }
+      }
+    },
+    "Could not change the setting: %@" : {
+      "comment" : "Error shown in the chat when a coding agent did not accept a new model, mode or option. The argument is the reason.",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "設定を変更できませんでした：%@"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "设置没有改成功：%@"
+          }
+        }
+      }
+    },
     "Context Used" : {
       "comment" : "Section header in the direct agent settings sheet showing how much of the agent's context window is used.",
       "localizations" : {

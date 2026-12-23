@@ -19,46 +19,12 @@ struct ACPDirectModeIntegrationTests {
     // MARK: - 辅助方法
 
     /// 通过 SSH 探测远端服务器上安装的代理，返回 AgentInfo 列表。
-    /// 与生产代码 `SystemProfile.toCapabilities()` 逻辑对齐。
     private func discoverInstalledAgents(nioClient: NIOSSHClient) async throws -> [AgentInfo] {
-        let agentTypes = AgentType.allCases
-
-        // 探测代理二进制
-        let checkScript = agentTypes.map { type in
-            let name = type.binaryName
-            return """
-            if command -v \(name) >/dev/null 2>&1; then \
-            ver=$(\(name) --version 2>&1 | head -1); \
-            echo "TOOL:\(name):$(command -v \(name)):$ver"; \
-            else echo "TOOL:\(name):NOT_FOUND:"; fi
-            """
-        }.joined(separator: "; ")
-
-        let fullScript = SSHSessionManager.shellInitPrefix + checkScript
-        let output = try await nioClient.execute(command: fullScript)
-
-        var agents: [AgentInfo] = []
-        for line in output.components(separatedBy: "\n") {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.hasPrefix("TOOL:") else { continue }
-            let parts = trimmed.dropFirst("TOOL:".count).components(separatedBy: ":")
-            guard parts.count >= 2 else { continue }
-            let name = parts[0]
-            let pathOrNotFound = parts[1]
-            guard pathOrNotFound != "NOT_FOUND" else { continue }
-            guard let type = AgentType(rawValue: name) else { continue }
-
-            let version: String?
-            if parts.count >= 3 {
-                let ver = parts[2...].joined(separator: ":").trimmingCharacters(in: .whitespacesAndNewlines)
-                version = ver.isEmpty ? nil : ver
-            } else {
-                version = nil
-            }
-
-            agents.append(AgentInfo(type: type, path: pathOrNotFound, version: version))
+        let script = SSHSessionManager.shellInitPrefix + SSHSessionManager.agentCheckScript(for: SystemProfile.agentToolNames)
+        return SSHSessionManager.parseAgentCheck(try await nioClient.execute(command: script)).compactMap { tool in
+            guard let path = tool.path, let type = AgentType(rawValue: tool.name) else { return nil }
+            return AgentInfo(type: type, path: path, version: tool.version)
         }
-        return agents
     }
 
     /// 根据类型查找已安装的代理，未安装时返回 nil。

@@ -200,7 +200,8 @@ DirectSessionCoordinator.connect(agent:cwd:sshClient:)
   → DirectAgentSession.connect(cwd:)
     → 按代理类型路由:
       ClaudeCodeConnection   → SSHProcessTransport（启动 CLI 进程）
-      ACPAgentConnection     → SSHACPTransport → ACPClientConnection（ACP 握手）
+      ACPAgentConnection     → SSHACPTransport → ACPClientConnection（ACP 握手，Grok 还要先登录）
+    → 代理没有登录 → AgentSignInError                 [写明是哪个代理、在服务器上怎么登录]
 
 发送消息:
 ChatViewModel.sendMessage() [直连代理时]
@@ -210,7 +211,7 @@ ChatViewModel.sendMessage() [直连代理时]
       → ClaudeCodeConnection / ACPAgentConnection 写入
       → 消息路由器异步消费输出 → updateHandler → AgentStreamEvent.from(update)
         → yield(.streamUpdate)                        [进行中的内容]
-    → 一轮结束、取消或断线 → yield(.turnReady)        [代理说的话和执行的步骤，按发生的顺序]
+    → 一轮结束、取消或断线 → yield(.turnReady)        [代理说的话和执行的步骤，按发生的顺序；没做完就停下时加上原因]
   → ChatViewModel 收到事件 → 更新 UI 并保存
     → 代理空闲了 → sendNextQueuedDirectMessage()     [发出下一条排队的消息]
     → 会话先结束 → returnQueuedDirectMessages()      [没发出的文字放回输入框，不交给普通 AI 或别的代理]

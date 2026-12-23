@@ -164,9 +164,9 @@ final class DirectSessionCoordinator {
         directPromptTask = Task { [weak self] in
             guard let self else { return }
             do {
-                try await session.sendPrompt(trimmed)
+                let stopReason = try await session.sendPrompt(trimmed)
                 guard !Task.isCancelled else { return }
-                self.emit(self.takeTurn(source: source, fallback: "Done"))
+                self.emit(self.takeFinishedTurn(source: source, stopReason: stopReason))
                 self.markExecuting(false)
                 self.directPromptTask = nil
             } catch {
@@ -383,7 +383,7 @@ final class DirectSessionCoordinator {
                     state.metadata.models = models
                 }
             } catch {
-                print("[DirectSessionCoordinator] Failed to set model: \(error)")
+                reportSettingFailure(error)
             }
         }
     }
@@ -398,7 +398,7 @@ final class DirectSessionCoordinator {
                     state.metadata.modes = modes
                 }
             } catch {
-                print("[DirectSessionCoordinator] Failed to set mode: \(error)")
+                reportSettingFailure(error)
             }
         }
     }
@@ -407,16 +407,20 @@ final class DirectSessionCoordinator {
     func setConfigOption(configId: SessionConfigId, value: SessionConfigOptionValue) {
         Task {
             do {
-                switch value {
-                case .select(let selectVal):
-                    try await directSession?.setConfigOption(configId: configId, value: selectVal)
-                case .boolean(let boolVal):
-                    try await directSession?.setConfigOption(configId: configId, value: boolVal)
-                }
+                try await directSession?.setConfigOption(configId: configId, value: value)
             } catch {
-                print("[DirectSessionCoordinator] Failed to set config option: \(error)")
+                reportSettingFailure(error)
             }
         }
+    }
+
+    /// 没改成的设置会自己跳回原来的值，要说明原因。
+    private func reportSettingFailure(_ error: any Error) {
+        // 正好断开了，断开本身已有提示
+        guard hasActiveSession else { return }
+        eventContinuation.yield(.error(
+            String(localized: "Could not change the setting: \(error.localizedDescription)", bundle: LanguageSettings.currentBundle)
+        ))
     }
 
     // MARK: - 内部：状态机
@@ -628,6 +632,27 @@ final class DirectSessionCoordinator {
     private func takeTurn(source: MessageSource, fallback: String? = nil, unfinished: ToolOutcome.Status? = nil) -> [Message] {
         defer { state.accumulatedEvents = [] }
         return state.accumulatedEvents.messages(source: source, fallback: fallback, unfinished: unfinished)
+    }
+
+    /// 取出代理自己结束的这一轮。没说完就结束的，在最后说明原因，不然看起来像已经做完了。
+    private func takeFinishedTurn(source: MessageSource, stopReason: StopReason) -> [Message] {
+        let bundle = LanguageSettings.currentBundle
+        let note: String
+        switch stopReason {
+        case .endTurn:
+            return takeTurn(source: source, fallback: "Done")
+        case .maxTokens:
+            note = String(localized: "The agent stopped early because the model reached its token limit.", bundle: bundle)
+        case .maxTurnRequests:
+            note = String(localized: "The agent stopped early because it used up the steps allowed in one turn. Send another message to let it continue.", bundle: bundle)
+        case .refusal:
+            // 协议规定代理会忘掉这条消息，并要求告诉用户
+            note = String(localized: "The agent refused to continue and will not remember your last message.", bundle: bundle)
+        case .cancelled:
+            note = String(localized: "The agent cancelled this turn before finishing.", bundle: bundle)
+        }
+        return takeTurn(source: source, unfinished: .cancelled)
+            + [Message(role: .system, content: note, systemMessageType: .info)]
     }
 
     /// 取出中途停下的这一轮。没有在执行时为空。

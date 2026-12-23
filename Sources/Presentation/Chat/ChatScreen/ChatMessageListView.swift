@@ -316,6 +316,7 @@ struct ChatMessageListView: View {
     /// 进出直连模式时背景淡入淡出。不能加在整个列表上，那样滚到末尾时会被动画拉回去。
     private static let modeAnimation = Animation.spring(response: 0.32, dampingFraction: 0.86)
 
+    @Environment(\.colorScheme) private var colorScheme
     /// 气泡手势阶段
     @State private var bubblePhase: BubbleGesturePhase = .idle
     /// 是否正在拖动
@@ -433,6 +434,7 @@ struct ChatMessageListView: View {
             }
             .scrollTargetLayout()
             .padding(.vertical, 8)
+            .environment(\.colorScheme, textScheme)
         }
         .scrollPosition($scrollPosition)
         .scrollDismissesKeyboard(.interactively)
@@ -581,6 +583,12 @@ struct ChatMessageListView: View {
             isHeld: scrollPosition.edge == .bottom && !scrollPosition.isPositionedByUser,
             scrollToEnd: scrollToEnd
         )
+    }
+
+    /// 直连时背景是代理的品牌色。背景偏深时，浅色模式的黑字、灰字看不清。
+    private var textScheme: ColorScheme {
+        let presentation = viewModel.directModePresentation
+        return presentation.isActive && presentation.modeColors.isDark ? .dark : colorScheme
     }
 
     /// 直接跳到末尾，不带动画。

@@ -48,8 +48,9 @@ protocol AgentConnection: Actor, Sendable {
     func connect(cwd: String, resumeSessionId: String?) async throws -> AgentConnectionInfo
     /// 代理侧会话标识（ACP sessionId / Claude Code session_id / Codex thread id），用于下次恢复。
     var agentSessionId: String? { get async }
-    /// 发送 prompt。流式更新通过 updateHandler 回调。
-    func sendPrompt(_ text: String) async throws
+    /// 发送 prompt，返回这一轮为什么结束。流式更新通过 updateHandler 回调。
+    @discardableResult
+    func sendPrompt(_ text: String) async throws -> StopReason
     /// 取消当前 prompt。
     func cancelPrompt() async
     /// 断开连接。

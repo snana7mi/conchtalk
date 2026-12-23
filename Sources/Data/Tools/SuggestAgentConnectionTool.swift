@@ -8,9 +8,9 @@ import Foundation
 nonisolated struct SuggestAgentConnectionTool: ToolProtocol, @unchecked Sendable {
     let name = "suggest_agent_connection"
     let description = """
-        Open a dialog where the user can connect directly to a coding agent on this server \
-        (opencode, gemini, kimi, openclaw, qwen, claude or codex). \
-        Call it right away when the user asks to use one of these agents: the app itself detects \
+        Open a dialog where the user can connect directly to a coding agent on this server, \
+        such as Claude Code, Codex, OpenCode, Gemini CLI, GitHub Copilot, Cursor or Grok Build. \
+        Call it right away when the user asks to use a coding agent: the app itself detects \
         installed agents and lets the user browse for a working directory, so no commands are needed first. \
         Pass 'cwd' only when the user named a directory. This is the only way to connect; do not suggest \
         SSH commands or running the agent's CLI instead. Not for Docker: use execute_ssh_command for docker exec.
@@ -21,7 +21,7 @@ nonisolated struct SuggestAgentConnectionTool: ToolProtocol, @unchecked Sendable
         "properties": [
             "agent": [
                 "type": "string",
-                "description": "Preferred agent type: 'opencode', 'gemini', 'kimi', 'openclaw', 'qwen', 'claude', or 'codex' (optional, user can pick from available agents)"
+                "description": "Preferred agent: its name under 'ACP Agents' in the server profile, or the name the user called it (optional, user can pick from available agents)"
             ] as [String: String],
             "reason": [
                 "type": "string",

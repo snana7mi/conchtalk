@@ -387,39 +387,8 @@ final class SSHSessionManager {
 
         do {
             // SSH exec channel 是 non-login non-interactive shell，需 source 用户配置补全 PATH
-            let checkScript = agentNames.map { name in
-                """
-                if command -v \(name) >/dev/null 2>&1; then \
-                ver=$(\(name) --version 2>&1 | head -1); \
-                echo "TOOL:\(name):$(command -v \(name)):$ver"; \
-                else echo "TOOL:\(name):NOT_FOUND:"; fi
-                """
-            }.joined(separator: "; ")
-
-            let fullScript = Self.shellInitPrefix + checkScript
-            let output = try await client.execute(command: fullScript)
-            for line in output.components(separatedBy: "\n") {
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard trimmed.hasPrefix("TOOL:") else { continue }
-                let parts = trimmed.dropFirst(5).components(separatedBy: ":")
-                guard parts.count >= 2 else { continue }
-                let name = parts[0]
-                let pathOrNotFound = parts[1]
-                let available = pathOrNotFound != "NOT_FOUND"
-                let version: String?
-                if available, parts.count >= 3 {
-                    let ver = parts[2...].joined(separator: ":").trimmingCharacters(in: .whitespacesAndNewlines)
-                    version = ver.isEmpty ? nil : ver
-                } else {
-                    version = nil
-                }
-                tools.append(SystemProfile.ToolInfo(
-                    name: name,
-                    available: available,
-                    version: version,
-                    path: available ? pathOrNotFound : nil
-                ))
-            }
+            let output = try await client.execute(command: Self.shellInitPrefix + Self.agentCheckScript(for: agentNames))
+            tools = Self.parseAgentCheck(output)
         } catch {
             // 探测失败时 tools 为空
         }
@@ -443,6 +412,40 @@ final class SSHSessionManager {
             let caps = updated.toCapabilities()
             detectedCapabilities[serverID] = caps
             await client.setCapabilities(caps)
+        }
+    }
+
+    /// 在服务器上查找代理的脚本，每个名字输出一行 `TOOL:名字:路径:版本`。
+    /// 只说 ACP 的程序不认 `--version`，会直接启动并等待输入，所以不给它们输入。
+    nonisolated static func agentCheckScript(for names: [String]) -> String {
+        names.map { name in
+            """
+            if command -v \(name) >/dev/null 2>&1; then \
+            ver=$(\(name) --version </dev/null 2>&1 | head -1); \
+            echo "TOOL:\(name):$(command -v \(name)):$ver"; \
+            else echo "TOOL:\(name):NOT_FOUND:"; fi
+            """
+        }.joined(separator: "; ")
+    }
+
+    /// 解析 `agentCheckScript` 的输出。
+    nonisolated static func parseAgentCheck(_ output: String) -> [SystemProfile.ToolInfo] {
+        output.components(separatedBy: "\n").compactMap { line in
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.hasPrefix("TOOL:") else { return nil }
+            let parts = trimmed.dropFirst(5).components(separatedBy: ":")
+            guard parts.count >= 2 else { return nil }
+            guard parts[1] != "NOT_FOUND" else {
+                return SystemProfile.ToolInfo(name: parts[0], available: false, version: nil, path: nil)
+            }
+            let version = parts[2...].joined(separator: ":").trimmingCharacters(in: .whitespacesAndNewlines)
+            return SystemProfile.ToolInfo(
+                name: parts[0],
+                available: true,
+                // 不认 `--version` 的程序输出的是报错，不是版本
+                version: version.contains(/\d+\.\d+/) ? version : nil,
+                path: parts[1]
+            )
         }
     }
 

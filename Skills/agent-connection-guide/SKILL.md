@@ -1,11 +1,12 @@
 ---
 name: agent-connection-guide
 description: >-
-  Guide for connecting AI coding agents (OpenCode, Gemini CLI, Kimi CLI,
-  Qwen Code, Claude Code, Codex) or OpenClaw via ACP protocol. Use when
-  the user asks to connect an agent, 写代码, 改代码, 编辑代码, 修改项目,
-  edit code, modify code, コードを書く, コードを編集, or mentions a specific
-  agent name like opencode, gemini, kimi, qwen, claude code, codex, openclaw.
+  Guide for connecting AI coding agents (Claude Code, Codex, OpenCode, Gemini
+  CLI, GitHub Copilot, Cursor, Grok Build and others) or OpenClaw via ACP
+  protocol. Use when the user asks to connect an agent, 写代码, 改代码,
+  编辑代码, 修改项目, edit code, modify code, コードを書く, コードを編集, or
+  mentions a specific agent name like opencode, gemini, copilot, cursor, grok,
+  antigravity, kilo, amp, devin, duo, kimi, qwen, claude code, codex, openclaw.
 metadata:
   author: conchtalk
   version: "1.0"
@@ -18,7 +19,7 @@ You are helping the user connect to an AI coding agent or openclaw via ACP proto
 
 ## Pre-check: Agent Availability
 
-Before suggesting a connection, check the **Server System Profile** for the `ACP Agents` line. This tells you which agents are installed without running any SSH commands. If the profile is not available, fall back to `execute_ssh_command` with `command -v <agent_name> && <agent_name> --version 2>&1 | head -1` to check agent availability.
+Before suggesting a connection, check the **Server System Profile** for the `ACP Agents` line. This tells you which agents are installed without running any SSH commands. If the profile is not available, call `suggest_agent_connection` anyway: the client looks for installed agents itself.
 
 ## When to Suggest Agent Connection
 
@@ -39,25 +40,14 @@ Do NOT trigger when:
 
 ## Agent Selection
 
-| Agent | `agent` param value | Needs cwd | Use case |
-|-------|-------------------|-----------|----------|
-| opencode | `"opencode"` | Yes | Code editing, development |
-| gemini | `"gemini"` | Yes | Code editing, development |
-| kimi | `"kimi"` | Yes | Code editing, development |
-| qwen | `"qwen"` | Yes | Code editing, development |
-| claude code | `"claude"` | Yes | Code editing, development |
-| codex | `"codex"` | Yes | Code editing, development |
-| openclaw | `"openclaw"` | No | General AI conversation |
-
-- User specified an agent → use that agent's param value
+- User specified an agent → pass its name from the `ACP Agents` line, or the name the user called it
 - User wants coding but didn't specify → omit `agent`, let client show picker
 - Multiple coding agents available → omit `agent`, let user choose
 
 ## Tool Parameters
 
 Call `suggest_agent_connection` with:
-- **`agent`**: Only if user specified one (use exact param values above)
+- **`agent`**: Only if user specified one
 - **`reason`**: Brief explanation in user's language
-- **`cwd`**: When user gave an explicit path (mutually exclusive with `directories`)
-- **`directories` + `home_path`**: When user didn't specify a path — first call `execute_ssh_command` with `ls` on home dir, then pass results (mutually exclusive with `cwd`)
-- openclaw: skip `cwd`/`directories`/`home_path`
+- **`cwd`**: Only when user gave an explicit path. Otherwise omit it: the client lets the user browse for a directory
+- openclaw (general AI conversation, not coding): skip `cwd`

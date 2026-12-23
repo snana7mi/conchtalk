@@ -102,8 +102,10 @@ final class AgentPickerCoordinator {
                 taskCoordinator.resolveAgentConnection(for: serverID, with: .cancelled)
                 return
             }
+            // AI 说的不一定是程序名，例如 "cursor" 或 "GitHub Copilot"
+            let preferredType = preferredAgentType.flatMap(AgentType.from(displayName:))
             var agents = await client.serverCapabilities.availableAgents
-            if agents.isEmpty || preferredAgentType.map({ type in !agents.contains { $0.type.rawValue == type } }) == true {
+            if agents.isEmpty || preferredType.map({ type in !agents.contains { $0.type == type } }) == true {
                 // 可能是刚装好的，重新找一次
                 await sshManager.refreshCapabilities(for: server.id)
                 agents = await client.serverCapabilities.availableAgents
@@ -121,18 +123,15 @@ final class AgentPickerCoordinator {
 
             // 确定目标 agent
             let targetAgent: AgentInfo?
-            if let preferred = preferredAgentType,
-               let matchedAgent = agents.first(where: { $0.type.rawValue == preferred }) {
-                targetAgent = matchedAgent
-            } else if let preferred = preferredAgentType,
-                      AgentType(rawValue: preferred) == nil {
+            if preferredAgentType != nil, preferredType == nil {
                 // AI 指定了不支持 ACP 的代理
                 taskCoordinator.resolveAgentConnection(for: serverID, with: .unsupported)
                 return
-            } else if let preferred = preferredAgentType,
-                      agents.first(where: { $0.type.rawValue == preferred }) == nil {
+            } else if let preferredType, let matchedAgent = agents.first(where: { $0.type == preferredType }) {
+                targetAgent = matchedAgent
+            } else if let preferredType {
                 // AI 指定了已知的 ACP 代理但该服务器上未安装
-                let agentName = AgentType(rawValue: preferred)?.displayName ?? preferred
+                let agentName = preferredType.displayName
                 let available = agents.map(\.type.displayName).joined(separator: ", ")
                 onSystemMessage(
                     String(localized: "\(agentName) is not available on this server. Available agents: \(available)", bundle: LanguageSettings.currentBundle),

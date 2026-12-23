@@ -133,10 +133,10 @@ struct MessageBubbleView: View {
                         Text(directAgentLabel)
                     }
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(modeColors.accentColor)
+                    .foregroundStyle(agentAccentColor)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(modeColors.accentColor.opacity(0.12))
+                    .background(agentAccentColor.opacity(0.12))
                     .clipShape(Capsule())
                 }
 
@@ -147,7 +147,7 @@ struct MessageBubbleView: View {
                         AgentStreamView(
                             events: agentStreamEvents,
                             isExecuting: isAgentExecuting,
-                            accentColor: modeColors.accentColor,
+                            accentColor: agentAccentColor,
                             onOpenStep: onOpenStep
                         )
                     } else if let content = liveContentText, !content.isEmpty {
@@ -329,7 +329,9 @@ struct MessageBubbleView: View {
 
     /// 根据 `systemMessageType` 返回对应颜色。
     private var systemMessageColor: Color {
-        switch message.systemMessageType {
+        // 直连时背景是代理的品牌色，橙色、红色和灰色的字在上面看不清
+        if presentationState?.isActive == true { return .primary }
+        return switch message.systemMessageType {
         case .connected:       .green
         case .disconnected:    .secondary
         case .connectionLost:  .red
@@ -356,6 +358,11 @@ struct MessageBubbleView: View {
         if presentationState?.isActive == true { return true }
         if case .directAgent = message.source { return true }
         return false
+    }
+
+    /// 代理名称等的颜色。直连时背景也是代理的品牌色，不能再用同色系的字。
+    private var agentAccentColor: Color {
+        presentationState?.isActive == true ? .primary : modeColors.accentColor
     }
 
     private var directAgentLabel: String? {

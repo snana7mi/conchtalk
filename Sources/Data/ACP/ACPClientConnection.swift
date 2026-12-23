@@ -31,6 +31,47 @@ nonisolated struct SessionRestoreRequestPayload: Encodable, Sendable {
     }
 }
 
+/// SessionReply：
+/// 代理对新建、恢复会话和修改选项的回复，以及选项变化的通知里的内容。
+/// 协议要求忽略认不出类型的选项，所以逐个解码，不让一个新选项作废整个回复。
+private nonisolated struct SessionReply: Decodable {
+    var sessionId: SessionId?
+    var modes: ModesInfo?
+    var models: ModelsInfo?
+    var configOptions: [SessionConfigOption]?
+
+    private enum CodingKeys: CodingKey {
+        case sessionId, modes, models, configOptions
+    }
+
+    private struct Option: Decodable {
+        let known: SessionConfigOption?
+
+        init(from decoder: any Decoder) throws {
+            known = try? SessionConfigOption(from: decoder)
+        }
+    }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try? container.decode(SessionId.self, forKey: .sessionId)
+        modes = try? container.decode(ModesInfo.self, forKey: .modes)
+        models = try? container.decode(ModelsInfo.self, forKey: .models)
+        configOptions = try? container.decode([Option].self, forKey: .configOptions).compactMap(\.known)
+    }
+
+    /// 恢复会话时代理可以什么都不回答。
+    init(_ result: AnyCodable?) {
+        guard let data = try? JSONEncoder().encode(result),
+              let reply = try? JSONDecoder().decode(Self.self, from: data) else { return }
+        self = reply
+    }
+
+    func session(_ id: SessionId) -> NewSessionResponse {
+        NewSessionResponse(sessionId: id, modes: modes, models: models, configOptions: configOptions)
+    }
+}
+
 /// ACPSessionRestoreMethod：恢复既有会话时选用的 ACP 方法。
 nonisolated enum ACPSessionRestoreMethod: Equatable, Sendable {
     /// `session/resume`：不回放历史（需 `sessionCapabilities.resume`）。
@@ -73,6 +114,8 @@ actor ACPClientConnection {
 
     private(set) var agentInfo: ACPModel.AgentInfo?
     private(set) var agentCapabilities: AgentCapabilities?
+    /// 代理提供的登录方式。
+    private(set) var authMethods: [AuthMethod] = []
 
     /// session/load 回放期间丢弃 session/update：历史已在本地聊天记录中，重复渲染会造成消息翻倍。
     private var suppressSessionUpdates = false
@@ -103,18 +146,25 @@ actor ACPClientConnection {
 
     // MARK: - 生命周期
 
+    /// 本端支持的协议版本。
+    private static let protocolVersion = 1
+
     /// 连接到代理并完成初始化握手。
     func connect() async throws -> InitializeResponse {
         try await transport.start()
         startMessageRouter()
 
         let params = InitializeRequest(
-            protocolVersion: 1,
+            protocolVersion: Self.protocolVersion,
             // 只声明真正实现的能力：本端未实现 fs/read_text_file、fs/write_text_file、terminal/*
             // （handleAgentRequest 对它们回 -32601），按 ACP 规范应声明为 false，代理会改用自身工具。
             clientCapabilities: ClientCapabilities(
                 fs: FileSystemCapabilities(readTextFile: false, writeTextFile: false),
-                terminal: false
+                terminal: false,
+                // 声明以后，代理才会给出开关类的选项
+                session: ClientSessionCapabilities(
+                    configOptions: SessionConfigOptionsCapabilities(boolean: BooleanConfigOptionCapabilities())
+                )
             ),
             clientInfo: ClientInfo(name: "ConchTalk", version: AppVersion.shortVersion)
         )
@@ -123,12 +173,25 @@ actor ACPClientConnection {
             throw ACPConnectionError.protocolError("Initialize returned nil result")
         }
 
+        // 代理不支持我们的版本时，会回答它自己的版本。新版本的回复格式不同，所以先看版本再解码
+        if let version = (resultValue.value as? [String: any Sendable])?["protocolVersion"] as? Int,
+           version > Self.protocolVersion {
+            throw ACPConnectionError.unsupportedVersion(version)
+        }
+
         let data = try JSONEncoder().encode(resultValue)
         let result = try JSONDecoder().decode(InitializeResponse.self, from: data)
 
         agentInfo = result.agentInfo
         agentCapabilities = result.agentCapabilities
+        authMethods = result.authMethods ?? []
         return result
+    }
+
+    /// 用代理提供的一种方式登录。只用于不需要用户操作的方式，`headless` 告诉代理不要打开浏览器。
+    func authenticate(methodId: String) async throws {
+        let params = AuthenticateRequest(methodId: methodId, _meta: ["headless": AnyCodable(true)])
+        _ = try await sendRequest(method: "authenticate", params: params)
     }
 
     /// 断开连接，清理所有资源。
@@ -150,39 +213,32 @@ actor ACPClientConnection {
     /// cwd 必须是已解析的绝对路径（`~` 和 `$HOME` 不会被远端 shell 展开）。
     func createSession(cwd: String) async throws -> NewSessionResponse {
         let params = SessionNewRequestPayload(cwd: cwd)
-        guard let resultValue = try await sendRequest(method: "session/new", params: params) else {
-            throw ACPConnectionError.protocolError("session/new returned nil result")
+        let reply = SessionReply(try await sendRequest(method: "session/new", params: params))
+        guard let sessionId = reply.sessionId else {
+            throw ACPConnectionError.protocolError("session/new returned no session ID")
         }
-        
-        let data = try JSONEncoder().encode(resultValue)
-        return try JSONDecoder().decode(NewSessionResponse.self, from: data)
+        return reply.session(sessionId)
     }
 
     /// 恢复既有会话（`session/resume`，不回放历史）。
-    func resumeSession(sessionId: String, cwd: String) async throws -> ResumeSessionResponse {
+    func resumeSession(sessionId: String, cwd: String) async throws -> NewSessionResponse {
         let params = SessionRestoreRequestPayload(sessionId: sessionId, cwd: cwd)
-        guard let resultValue = try await sendRequest(method: "session/resume", params: params) else {
-            return ResumeSessionResponse()
-        }
-        let data = try JSONEncoder().encode(resultValue)
-        return (try? JSONDecoder().decode(ResumeSessionResponse.self, from: data)) ?? ResumeSessionResponse()
+        let reply = SessionReply(try await sendRequest(method: "session/resume", params: params))
+        return reply.session(SessionId(sessionId))
     }
 
     /// 加载既有会话（`session/load`）。代理在响应前回放的历史 update 全部丢弃。
-    func loadSession(sessionId: String, cwd: String) async throws -> LoadSessionResponse {
+    func loadSession(sessionId: String, cwd: String) async throws -> NewSessionResponse {
         suppressSessionUpdates = true
         defer { suppressSessionUpdates = false }
         let params = SessionRestoreRequestPayload(sessionId: sessionId, cwd: cwd)
-        let empty = LoadSessionResponse(sessionId: SessionId(sessionId), modes: nil, models: nil, configOptions: nil)
-        guard let resultValue = try await sendRequest(method: "session/load", params: params) else {
-            return empty
-        }
-        let data = try JSONEncoder().encode(resultValue)
-        return (try? JSONDecoder().decode(LoadSessionResponse.self, from: data)) ?? empty
+        let reply = SessionReply(try await sendRequest(method: "session/load", params: params))
+        // 协议里这个回复没有会话 ID，有的旧代理会带上
+        return reply.session(reply.sessionId ?? SessionId(sessionId))
     }
 
-    /// 发送 prompt 并等待完成。
-    func prompt(sessionId: SessionId, text: String) async throws -> SessionPromptResponse {
+    /// 发送 prompt 并等待完成。返回这一轮为什么结束。
+    func prompt(sessionId: SessionId, text: String) async throws -> StopReason {
         let params = SessionPromptRequest(
             sessionId: sessionId,
             prompt: [.text(TextContent(text: text))]
@@ -194,8 +250,9 @@ actor ACPClientConnection {
         ) else {
             throw ACPConnectionError.protocolError("session/prompt returned nil result")
         }
-        let data = try JSONEncoder().encode(resultValue)
-        return try JSONDecoder().decode(SessionPromptResponse.self, from: data)
+        // 以后可能多出别的原因。认不出也说明这一轮已经结束，不能当成出错
+        let reason = (resultValue.value as? [String: any Sendable])?["stopReason"] as? String
+        return reason.flatMap(StopReason.init(rawValue:)) ?? .endTurn
     }
 
     /// 取消当前 prompt 执行。
@@ -212,13 +269,16 @@ actor ACPClientConnection {
     // MARK: - Config
 
     /// 设置 session config option（走 session/set_config_option RPC）。
-    func setConfigOption(sessionId: SessionId, configId: SessionConfigId, value: SessionConfigOptionValue) async throws {
+    /// 改一个选项可能影响别的选项，所以代理会回答全部选项的新状态。
+    func setConfigOption(
+        sessionId: SessionId, configId: SessionConfigId, value: SessionConfigOptionValue
+    ) async throws -> [SessionConfigOption]? {
         let params = SetSessionConfigOptionRequest(
             sessionId: sessionId,
             configId: configId,
             value: value
         )
-        _ = try await sendRequest(method: "session/set_config_option", params: params)
+        return SessionReply(try await sendRequest(method: "session/set_config_option", params: params)).configOptions
     }
 
     /// 切换 model（走 session/set_model RPC）。
@@ -277,13 +337,10 @@ actor ACPClientConnection {
             }
             if let error = response.error {
                 // 包含 error.data 以提供更详细的诊断信息
-                var detail = "Agent error \(error.code): \(error.message)"
-                if let data = error.data {
-                    if let dataStr = try? String(data: JSONEncoder().encode(data), encoding: .utf8) {
-                        detail += " | data: \(dataStr)"
-                    }
-                }
-                continuation.resume(throwing: ACPConnectionError.protocolError(detail))
+                let data = error.data.flatMap { try? String(data: JSONEncoder().encode($0), encoding: .utf8) }
+                continuation.resume(throwing: ACPConnectionError.agentError(
+                    code: error.code, message: error.message, data: data
+                ))
             } else {
                 continuation.resume(returning: response.result)
             }
@@ -384,8 +441,13 @@ actor ACPClientConnection {
         case "agent_thought_chunk":
             guard !text.isEmpty else { return nil }
             return .agentThoughtChunk(.text(TextContent(text: text)))
+        case "config_option_update":
+            // 其中有认不出类型的选项
+            struct Notification: Decodable { let update: SessionReply }
+            let options = (try? JSONDecoder().decode(Notification.self, from: data))?.update.configOptions
+            return options.map { .configOptionUpdate($0) }
         // 已知可忽略的标准类型
-        case "usage_update", "session_info_update", "config_option_update",
+        case "usage_update", "session_info_update",
              "available_commands_update", "current_mode_update":
             return nil
         default:
@@ -621,7 +683,14 @@ nonisolated enum ACPConnectionError: LocalizedError, Sendable {
     case connectionRejected(String)
     case timeout
     case protocolError(String)
+    /// 代理对一个请求回答了错误。
+    case agentError(code: Int, message: String, data: String?)
+    /// 代理只支持更新的协议版本。
+    case unsupportedVersion(Int)
     case disconnected
+
+    /// 协议规定的「需要登录」错误码。
+    static let signInRequiredCode = -32000
 
     var errorDescription: String? {
         switch self {
@@ -633,6 +702,14 @@ nonisolated enum ACPConnectionError: LocalizedError, Sendable {
             return "ACP request timed out"
         case .protocolError(let detail):
             return "ACP protocol error: \(detail)"
+        case .agentError(_, let message, let data):
+            // 错误码说明不了什么，只给代理自己说的原因
+            return data.map { "\(message) \($0)" } ?? message
+        case .unsupportedVersion(let version):
+            return String(
+                localized: "This agent needs version \(version) of the agent protocol, which ConchTalk does not support yet.",
+                bundle: LanguageSettings.currentBundle
+            )
         case .disconnected:
             return "ACP connection lost"
         }

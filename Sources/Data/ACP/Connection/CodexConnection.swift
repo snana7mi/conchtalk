@@ -291,7 +291,7 @@ actor CodexConnection: AgentConnection {
         )
     }
 
-    func sendPrompt(_ text: String) async throws {
+    func sendPrompt(_ text: String) async throws -> StopReason {
         guard let tid = threadId else {
             throw ACPConnectionError.notConnected
         }
@@ -334,6 +334,7 @@ actor CodexConnection: AgentConnection {
 
         // 等待 turn/completed 通知
         try await turn.completion.wait()
+        return .endTurn
     }
 
     func cancelPrompt() async {

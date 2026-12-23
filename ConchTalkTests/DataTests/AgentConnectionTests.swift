@@ -33,8 +33,10 @@ actor MockAgentConnection: AgentConnection {
         )
     }
 
-    func sendPrompt(_ text: String) async throws {
+    @discardableResult
+    func sendPrompt(_ text: String) async throws -> StopReason {
         promptTexts.append(text)
+        return .endTurn
     }
 
     func cancelPrompt() async {}

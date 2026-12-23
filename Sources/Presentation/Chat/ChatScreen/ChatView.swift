@@ -10,6 +10,7 @@ struct ChatView: View {
     var runbookCatalog: RunbookCatalog?
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var colorScheme
 
     /// 文件选择器显示状态。
     @State var isFilePickerPresented = false
@@ -199,6 +200,10 @@ struct ChatView: View {
 
     // MARK: - 自定义导航栏
 
+    private var directAccentColor: Color {
+        viewModel.directModePresentation.modeColors.barAccentColor(in: colorScheme)
+    }
+
     /// 自定义导航栏 header，替代系统 toolbar 实现左对齐大标题。
     private var chatHeaderBar: some View {
         HStack(alignment: .center, spacing: 14) {
@@ -208,11 +213,7 @@ struct ChatView: View {
             } label: {
                     Image(systemName: "chevron.left")
                         .font(.title3.weight(.semibold))
-                        .foregroundStyle(
-                        viewModel.directModePresentation.isActive
-                            ? viewModel.directModePresentation.modeColors.accentColor
-                            : .blue
-                    )
+                        .foregroundStyle(viewModel.directModePresentation.isActive ? directAccentColor : .blue)
             }
 
             // 标题 + 副标题（点击进入服务器信息页）
@@ -264,8 +265,8 @@ struct ChatView: View {
                     Task { await viewModel.leaveDirectMode() }
                 } label: {
                     Image(systemName: "escape")
-                        .foregroundStyle(viewModel.directModePresentation.modeColors.accentColor)
-                        .shadow(color: viewModel.directModePresentation.modeColors.accentColor.opacity(0.6), radius: 4)
+                        .foregroundStyle(directAccentColor)
+                        .shadow(color: directAccentColor.opacity(0.6), radius: 4)
                 }
             } else {
                 // 普通模式：断开 SSH 连接并返回

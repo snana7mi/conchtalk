@@ -160,10 +160,9 @@ actor ResumableFakeSession: DirectAgentSessionType {
     var agentSessionId: String? { resumed ? receivedResumeId : newSessionId }
     var didResumeSession: Bool { resumed }
 
-    func sendPrompt(_ text: String) async throws {}
+    func sendPrompt(_ text: String) async throws -> StopReason { .endTurn }
     func cancelCurrentPrompt() async {}
-    func setConfigOption(configId: SessionConfigId, value: SessionConfigValueId) async throws {}
-    func setConfigOption(configId: SessionConfigId, value: Bool) async throws {}
+    func setConfigOption(configId: SessionConfigId, value: SessionConfigOptionValue) async throws {}
     func setModel(modelId: String) async throws {}
     func setMode(modeId: String) async throws {}
     func disconnect() async {}

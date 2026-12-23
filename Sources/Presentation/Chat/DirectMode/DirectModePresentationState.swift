@@ -19,6 +19,15 @@ struct DirectModeMetadata {
     var configOptions: [SessionConfigOption] = []
     /// 代理上报的上下文用量（ACP `usage_update`）。
     var contextUsage: DirectContextUsage?
+
+    /// 选项里没有的模型列表。新的代理把模型放在选项里，同时保留旧的列表，两个都显示就重复了。
+    var modelsBesidesOptions: ModelsInfo? { hasOption("model") ? nil : models }
+    /// 选项里没有的模式列表，理由同上。
+    var modesBesidesOptions: ModesInfo? { hasOption("mode") ? nil : modes }
+
+    private func hasOption(_ category: String) -> Bool {
+        configOptions.contains { $0.category == category || $0.id.value == category }
+    }
 }
 
 /// DirectContextUsage：代理会话上下文窗口用量快照。

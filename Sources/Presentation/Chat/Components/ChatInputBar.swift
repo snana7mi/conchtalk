@@ -32,8 +32,10 @@ struct ChatInputBar: View {
     var onMicTap: (() -> Void)?
 
     @FocusState private var isFocused: Bool
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let accentColor = modeColors.barAccentColor(in: colorScheme)
         VStack(spacing: 4) {
             if presentationState.isActive, let agentName = presentationState.agentName {
                 HStack(spacing: 8) {
@@ -49,10 +51,10 @@ struct ChatInputBar: View {
                 .background(modeColors.inputBackground.opacity(0.95))
                 .overlay {
                     RoundedRectangle(cornerRadius: 14)
-                        .stroke(modeColors.accentColor.opacity(0.2), lineWidth: 1)
+                        .stroke(accentColor.opacity(0.2), lineWidth: 1)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: 14))
-                .foregroundStyle(modeColors.accentColor)
+                .foregroundStyle(accentColor)
                 .padding(.horizontal, Theme.screenPadding)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
@@ -132,7 +134,7 @@ struct ChatInputBar: View {
                         RoundedRectangle(cornerRadius: 20)
                             .stroke(
                                 presentationState.isActive
-                                    ? modeColors.accentColor.opacity(0.22)
+                                    ? accentColor.opacity(0.22)
                                     : .clear,
                                 lineWidth: 1
                             )

@@ -119,24 +119,26 @@ actor FakeDirectAgentSession: DirectAgentSessionType {
         }
     }
 
-    func sendPrompt(_ text: String) async throws {
+    func sendPrompt(_ text: String) async throws -> StopReason {
         receivedPrompts.append(text)
         switch promptBehavior {
         case .succeedImmediate:
             updateHandler?(.agentThoughtChunk(.text(TextContent(text: "thinking"))))
             updateHandler?(.agentMessageChunk(.text(TextContent(text: "reply"))))
-            return
+            return .endTurn
         case .waitForDisconnect:
             try await withCheckedThrowingContinuation { continuation in
                 promptContinuation = continuation
             }
+            return .endTurn
         case .streamThenDisconnect:
             updateHandler?(.agentThoughtChunk(.text(TextContent(text: "thinking"))))
             updateHandler?(.agentMessageChunk(.text(TextContent(text: "partial reply"))))
             throw ACPConnectionError.disconnected
-        case .stream(let updates, let error):
+        case .stream(let updates, let error, let stopReason):
             updates.forEach { updateHandler?($0) }
             if let error { throw error }
+            return stopReason
         }
     }
 
@@ -146,10 +148,19 @@ actor FakeDirectAgentSession: DirectAgentSessionType {
         promptContinuation = nil
     }
 
-    func setConfigOption(configId: SessionConfigId, value: SessionConfigValueId) async throws {}
-    func setConfigOption(configId: SessionConfigId, value: Bool) async throws {}
-    func setModel(modelId: String) async throws {}
-    func setMode(modeId: String) async throws {}
+    /// 测试用：代理不接受任何修改。
+    private var settingError: (any Error)?
+    func refuseSettings(_ error: any Error) { settingError = error }
+
+    func setConfigOption(configId: SessionConfigId, value: SessionConfigOptionValue) async throws {
+        if let settingError { throw settingError }
+    }
+    func setModel(modelId: String) async throws {
+        if let settingError { throw settingError }
+    }
+    func setMode(modeId: String) async throws {
+        if let settingError { throw settingError }
+    }
 
     func emit(_ update: SessionUpdate) {
         updateHandler?(update)
@@ -201,7 +212,7 @@ enum PromptBehavior {
     case waitForDisconnect
     case streamThenDisconnect
     /// 依次发出这些更新，然后结束或报错。
-    case stream([SessionUpdate], error: Error? = nil)
+    case stream([SessionUpdate], error: Error? = nil, stopReason: StopReason = .endTurn)
 }
 
 enum ConnectBehavior {

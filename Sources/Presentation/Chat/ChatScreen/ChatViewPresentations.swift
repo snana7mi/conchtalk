@@ -67,8 +67,8 @@ extension ChatView {
         content
             .sheet(isPresented: $viewModel.showDirectModeConfigSheet) {
                 DirectModeConfigSheet(
-                    modelsInfo: viewModel.directSessionCoordinator.state.metadata.models,
-                    modesInfo: viewModel.directSessionCoordinator.state.metadata.modes,
+                    modelsInfo: viewModel.directSessionCoordinator.state.metadata.modelsBesidesOptions,
+                    modesInfo: viewModel.directSessionCoordinator.state.metadata.modesBesidesOptions,
                     configOptions: viewModel.directSessionCoordinator.state.metadata.configOptions,
                     commands: viewModel.directSessionCoordinator.state.metadata.commands,
                     onSetModel: { modelId in

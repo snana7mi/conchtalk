@@ -186,8 +186,8 @@ struct ACPClientConnectionTests {
             transport: transport, requestTimeoutSeconds: 5, promptIdleTimeoutSeconds: 0.3)
         _ = try await connection.connect()
 
-        let response = try await connection.prompt(sessionId: SessionId("sess-test"), text: "hi")
-        #expect(response.stopReason == .endTurn)
+        let stopReason = try await connection.prompt(sessionId: SessionId("sess-test"), text: "hi")
+        #expect(stopReason == .endTurn)
         await connection.disconnect()
     }
 

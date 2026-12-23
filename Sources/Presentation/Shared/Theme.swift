@@ -45,6 +45,24 @@ enum Theme {
         let agentAvatarGradient: [Color]
         /// 气泡内文字颜色（正常模式用 .primary 跟随系统，直连模式用 .white 保证可读性）。
         let bubbleTextColor: Color
+
+        /// 渐变背景偏深，白字比黑字清楚。
+        var isDark: Bool {
+            agentAvatarGradient.map { Self.luminance(of: $0) }.reduce(0, +) < Self.darkLimit * Float(agentAvatarGradient.count)
+        }
+
+        /// 标题栏和输入栏上的强调色。品牌色大多很深，在深色模式下看不清，换成白色。
+        func barAccentColor(in scheme: ColorScheme) -> Color {
+            scheme == .dark && Self.luminance(of: accentColor) < Self.darkLimit ? .white : accentColor
+        }
+
+        /// 背景的亮度低于这个值时，白字比黑字清楚。
+        private static let darkLimit: Float = 0.18
+
+        private static func luminance(of color: Color) -> Float {
+            let color = color.resolve(in: EnvironmentValues())
+            return 0.2126 * color.linearRed + 0.7152 * color.linearGreen + 0.0722 * color.linearBlue
+        }
     }
 
     /// 正常模式颜色（蓝紫色系，与现有风格一致）。
@@ -298,7 +316,7 @@ enum Theme {
                 agentAvatarGradient: [Color(red: 0.18, green: 0.35, blue: 0.58), Color(red: 0.25, green: 0.45, blue: 0.70)],
                 bubbleTextColor: .white
             )
-        case .cagent:
+        case .dockerAgent:
             // Docker 蓝系
             return ModeColors(
                 navBackground: Color.white.opacity(0.15),
@@ -441,6 +459,57 @@ enum Theme {
                 agentAvatarGradient: [Color(red: 0.18, green: 0.48, blue: 0.82), Color(red: 0.25, green: 0.60, blue: 0.95)],
                 bubbleTextColor: .white
             )
+        case .grok:
+            // 黑灰系（Grok Build）
+            return directMode(
+                dark: Color(red: 0.09, green: 0.09, blue: 0.11),
+                gradient: [Color(red: 0.16, green: 0.16, blue: 0.19), Color(red: 0.32, green: 0.33, blue: 0.38)]
+            )
+        case .antigravity:
+            // 蓝紫系（Google Antigravity）
+            return directMode(
+                dark: Color(red: 0.07, green: 0.12, blue: 0.32),
+                gradient: [Color(red: 0.14, green: 0.26, blue: 0.62), Color(red: 0.32, green: 0.26, blue: 0.66)]
+            )
+        case .kilo:
+            // 暗金系（Kilo Code）
+            return directMode(
+                dark: Color(red: 0.16, green: 0.13, blue: 0.02),
+                gradient: [Color(red: 0.32, green: 0.27, blue: 0.04), Color(red: 0.43, green: 0.36, blue: 0.06)]
+            )
+        case .amp:
+            // 朱红系（Amp）
+            return directMode(
+                dark: Color(red: 0.25, green: 0.06, blue: 0.04),
+                gradient: [Color(red: 0.46, green: 0.13, blue: 0.09), Color(red: 0.58, green: 0.22, blue: 0.12)]
+            )
+        case .devin:
+            // 青蓝系（Devin）
+            return directMode(
+                dark: Color(red: 0.02, green: 0.13, blue: 0.18),
+                gradient: [Color(red: 0.05, green: 0.26, blue: 0.34), Color(red: 0.09, green: 0.36, blue: 0.46)]
+            )
+        case .duo:
+            // 紫橙系（GitLab Duo）
+            return directMode(
+                dark: Color(red: 0.15, green: 0.07, blue: 0.25),
+                gradient: [Color(red: 0.28, green: 0.15, blue: 0.47), Color(red: 0.56, green: 0.22, blue: 0.14)]
+            )
         }
+    }
+
+    /// 直连模式的颜色方案。各代理只有深色和渐变不同。
+    private static func directMode(dark: Color, gradient: [Color]) -> ModeColors {
+        ModeColors(
+            navBackground: Color.white.opacity(0.15),
+            navBorder: Color.white.opacity(0.25),
+            chatBackground: Color.clear,
+            agentBubbleColor: Color.white.opacity(0.25),
+            userBubbleColor: dark,
+            accentColor: dark,
+            inputBackground: Color.white.opacity(0.2),
+            agentAvatarGradient: gradient,
+            bubbleTextColor: .white
+        )
     }
 }

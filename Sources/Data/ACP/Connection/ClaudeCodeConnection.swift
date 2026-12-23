@@ -212,7 +212,7 @@ actor ClaudeCodeConnection: AgentConnection {
         )
     }
 
-    func sendPrompt(_ text: String) async throws {
+    func sendPrompt(_ text: String) async throws -> StopReason {
         guard let transport else {
             throw ACPConnectionError.notConnected
         }
@@ -231,6 +231,7 @@ actor ClaudeCodeConnection: AgentConnection {
 
         // 等待 result 消息（允许 result 早于 wait 注册到达）。
         try await promptCompletionSignal.wait(for: turnToken)
+        return .endTurn
     }
 
     func cancelPrompt() async {
