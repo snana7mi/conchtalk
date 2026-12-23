@@ -284,7 +284,7 @@ SettingsView
   → KeychainService.saveAPIKey()                  [API key 存 Keychain]
 
 普通 AI 请求:
-RoutingAIService                                  [按设置选择服务；选了 Apple PCC 时走 PCCAIService，它不可用、连不上或达到用量限制，且还没有输出时，改走下面的自有端点]
+RoutingAIService                                  [按设置选择服务；选了 Apple PCC 时走 PCCAIService，失败时按 PCCRecovery 重试，或改走下面的自有端点]
   → UserAIService.currentConfig()
   → 强制读取用户配置的 endpoint/API key/model
   → APIFormatStrategy                             [按接口格式生成请求、解析响应；端点拒绝某个参数时给出替代写法]

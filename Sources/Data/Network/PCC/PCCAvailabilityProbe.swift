@@ -60,7 +60,7 @@ extension PCCFailure {
             return String(localized: "Turn On Apple Intelligence", bundle: bundle)
         case .quotaLimitReached:
             return String(localized: "Reached", bundle: bundle)
-        case .networkFailure, .serviceUnavailable:
+        case .networkFailure, .serviceUnavailable, .rateLimited, .timeout, .unusableReply:
             return String(localized: "Temporarily Unavailable", bundle: bundle)
         }
     }

@@ -146,10 +146,46 @@ struct PCCStreamingTests {
     @Test("中途失败时只交出错误，不执行收到一半的调用")
     func reportsFailures() async throws {
         guard #available(iOS 27.0, macOS 27.0, *) else { return }
-        let failed = try await received([
-            .call(group: "a", id: "N1", arguments: #"{"command":"rm -rf /tmp/a"#),
-            .failure(PrivateCloudComputeLanguageModel.Error.networkFailure(.init(debugDescription: "net"))),
-        ])
-        #expect(failed == ["error: \(PCCServiceError(failure: .networkFailure))"])
+        let soon = Date(timeIntervalSinceNow: 20)
+        let failures: [(any Error, PCCFailure)] = [
+            (PrivateCloudComputeLanguageModel.Error.networkFailure(.init(debugDescription: "net")), .networkFailure),
+            (PrivateCloudComputeLanguageModel.Error.serviceUnavailable(.init(debugDescription: "down")), .serviceUnavailable),
+            (LanguageModelError.rateLimited(.init(resetDate: soon, debugDescription: "slow down")), .rateLimited(resetDate: soon)),
+            (LanguageModelError.timeout(.init(debugDescription: "late")), .timeout),
+            // 实际的超时和服务器错误多半没有公开的类型
+            (untypedModelError(cause: "com.apple.GenerativeFunctionsFoundation.GenerativeError", 5_040_000), .timeout),
+            (untypedModelError(cause: "ModelManagerServices.ModelManagerError", 1001), .serviceUnavailable),
+            // 任务没有停止，是系统中断了请求
+            (CancellationError(), .serviceUnavailable),
+        ]
+        for (error, failure) in failures {
+            let failed = try await received([.call(group: "a", id: "N1", arguments: #"{"command":"rm -rf /tmp/a"#), .failure(error)])
+            #expect(failed == ["error: \(PCCServiceError(failure: failure))"])
+        }
     }
+
+    @Test("回复是空的，或者调用读不懂：报告为没法用的回复，可以重试")
+    func reportsUnusableReplies() async throws {
+        guard #available(iOS 27.0, macOS 27.0, *) else { return }
+        let unusable = "error: \(PCCServiceError(failure: .unusableReply))"
+        #expect(try await received([]) == [unusable])
+        #expect(try await received([.text("")]) == [unusable])
+        #expect(try await received([.thinking("Hm.")]) == [unusable])
+        #expect(try await received([.thinking("Hm."), .text("")]) == ["thinking: Hm.", unusable])
+        #expect(try await received([.call(group: "a", id: "N1", arguments: "df -h")]) == [unusable])
+        // 什么都没说时，不同版本的系统报的错误不一样，这是另一种
+        for thoughts in [[], [Transcript.Entry.reasoning(.init(segments: [.text(.init(content: "Hm."))]))]] {
+            let empty = LanguageModelError.unsupportedTranscriptContent(.init(unsupportedContent: thoughts, debugDescription: "empty"))
+            #expect(PCCAIService.failure(from: empty) == .unusableReply)
+        }
+        let malformed = untypedModelError(cause: "com.apple.GenerativeFunctionsFoundation.GenerativeError", 12_010_000)
+        #expect(PCCAIService.failure(from: malformed) == .unusableReply)
+    }
+}
+
+/// 没有公开类型的错误，和系统给出的写法一样。
+nonisolated func untypedModelError(cause domain: String, _ code: Int) -> NSError {
+    NSError(domain: "FoundationModels.LanguageModelError", code: -1, userInfo: [
+        NSMultipleUnderlyingErrorsKey: [NSError(domain: domain, code: code)],
+    ])
 }

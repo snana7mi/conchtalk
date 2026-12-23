@@ -139,11 +139,18 @@ struct PCCTranscriptMapperTests {
         #expect((PCCAIService.reported(overflow) as? AIServiceError)?.isContextOverflow == true)
         let network = PrivateCloudComputeLanguageModel.Error.networkFailure(.init(debugDescription: "net"))
         #expect((PCCAIService.reported(network) as? PCCServiceError)?.failure == .networkFailure)
-        // 请求太频繁时 Apple 会拒绝一段时间，长任务很容易遇到
-        let busy = LanguageModelError.rateLimited(.init(resetDate: nil, debugDescription: "slow down"))
-        #expect((PCCAIService.reported(busy) as? PCCServiceError)?.failure == .serviceUnavailable)
         let refusal = LanguageModelError.refusal(.init(explanation: "no", debugDescription: "no"))
         #expect(PCCAIService.reported(refusal) is LanguageModelError)
+        // 历史里有模型不支持的内容
+        let unsupported = LanguageModelError.unsupportedTranscriptContent(.init(
+            unsupportedContent: [.prompt(.init(segments: [.text(.init(content: "hi"))]))], debugDescription: "bad prompt"
+        ))
+        #expect(PCCAIService.reported(unsupported) is LanguageModelError)
+        // 内容被拒绝，但没有公开的类型：提示词格式不对、疑似提示注入、工具、文档、输出结构
+        for code in [4_060_000, 4_100_000, 6_010_000, 7_010_000, 11_010_000] {
+            let rejected = untypedModelError(cause: "com.apple.GenerativeFunctionsFoundation.GenerativeError", code)
+            #expect(!(PCCAIService.reported(rejected) is PCCServiceError), "\(code)")
+        }
     }
 
     @Test("PCC 错误映射与推理级别映射")

@@ -80,7 +80,7 @@ ConchTalk 不运营用于接收、代理或同步应用数据的后端。网络�
 - 离开 App 后任务继续运行：前台发起的任务交给 iOS 持续处理（`BGContinuedProcessingTask`，iOS 26+），系统界面显示进度并提供停止按钮
 - 只读读取服务器上的 `~/AGENTS.md` 以及 `~/.agents/skills/*/SKILL.md` 的 name / description（每次连接读取一次），作为服务器参考上下文
 - 长任务可以一直做下去：超长工具输出保留首尾，以前轮次的结果只在新一轮开始时缩短（对 prompt cache 友好）。空间不够时，把较早的对话换成一份交接说明，保留目标、你的限制、改过什么、查到什么和下一步，你的下一条消息也从它接着；写不成说明时才缩短较早的输出，最后才删掉；光是最近的输出就超出模型窗口时，也会缩短它们。上下文预算自动限制在「模型上下文窗口 − 回复预算」以内
-- 中断后能接着做：命令执行途中断线时，会告诉模型「可能执行了，也可能没有」，让它先查服务器现状再决定，不会直接重跑；发给自有 endpoint 的 AI 请求失败会间隔重试；你停止任务或请求出错时，已经执行的步骤都会保留
+- 中断后能接着做：命令执行途中断线时，会告诉模型「可能执行了，也可能没有」，让它先查服务器现状再决定，不会直接重跑；AI 请求失败会间隔重试；你停止任务或请求出错时，已经执行的步骤都会保留
 - 同一次模型响应中连续的只读工具调用并行执行（最多 4 个）；写操作、审批与特殊工具保持串行且顺序不变
 - 为每台服务器设置命令允许/拒绝列表，并在同一页撤销已保存的「始终允许」规则
 
@@ -189,7 +189,7 @@ Sources/
 主要运行路径包括：
 
 - **聊天会话协调**：`ChatSessionCoordinator` 作为聊天会话的单一状态源；直连模式由 `DirectSessionCoordinator` 管理
-- **AI 请求**：`RoutingAIService` 按设置把请求交给所选的服务。`UserAIService` 读取用户保存的 endpoint、API key、model 和 API 格式后直接请求该服务商；`PCCAIService`（iOS 27+）通过 Foundation Models 框架请求 Apple 私有云计算。私有云计算不可用、连不上或达到用量限制，而且还没有输出任何内容时，如果配置了自有 endpoint，就改用它。不存在平台 token、账户权限、托管 endpoint 或兜底网关
+- **AI 请求**：`RoutingAIService` 按设置把请求交给所选的服务。`UserAIService` 读取用户保存的 endpoint、API key、model 和 API 格式后直接请求该服务商；`PCCAIService`（iOS 27+）通过 Foundation Models 框架请求 Apple 私有云计算。私有云计算不可用、连不上或达到用量限制时，如果配置了自有 endpoint，就改用它；没有配置时，暂时的故障会间隔重试。已经显示了一部分才断开时，先向私有云计算重新请求。不存在平台 token、账户权限、托管 endpoint 或兜底网关
 - **AI agent loop**：由 `ExecuteNaturalLanguageCommandUseCase` 驱动，按”模型回复 → 工具调用 → 工具结果 → 下一轮模型回复”的方式循环推进
 - **Subagent 编排**：`dispatch_subagent` 在 agent loop 中被拦截并交给 `SubagentRunner` 执行；角色定义来自 `Subagents/`，执行时受并发上限、受限工具表（禁止嵌套分派）和 `SubagentApprovalGate` 串行确认保护
 - **工具执行路径**：工具调用先经过 `ToolSafetyGate` 校验，再由支持流式的 `StreamingToolExecutor` 执行

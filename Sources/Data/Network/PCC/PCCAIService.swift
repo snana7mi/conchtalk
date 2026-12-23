@@ -7,7 +7,7 @@ import FoundationModels
 /// - 历史消息沿用 `MessageBuilder` 的 OpenAI 格式，再映射为 `Transcript`，与自有端点语义一致。
 /// - 工具只声明不执行：模型调用工具时会话被中断，调用以 `.toolCall` 交回上层，
 ///   由现有审批（SSH 确认）与执行流程处理，结果写入历史后经 `sendToolResultStreaming` 继续。
-/// - PCC 不可用 / 额度用尽 / 网络或服务失败时产出 `PCCServiceError`，由 `RoutingAIService` 决定是否回退。
+/// - PCC 不可用 / 额度用尽 / 网络或服务失败时产出 `PCCServiceError`，由 `RoutingAIService` 决定重试还是改用自有端点。
 @available(iOS 27.0, macOS 27.0, *)
 nonisolated final class PCCAIService: AIServiceProtocol, ToolScopableAIService, @unchecked Sendable {
     /// 工具结果回填后用于驱动下一轮回复的提示（Foundation Models 每轮需要一个新的 prompt）。
@@ -66,26 +66,52 @@ nonisolated final class PCCAIService: AIServiceProtocol, ToolScopableAIService, 
 
     /// 把 Foundation Models 的错误映射为 `PCCFailure`；与请求内容有关的错误（如安全拦截、上下文超限）返回 nil。
     static func failure(from error: Error) -> PCCFailure? {
-        if let error = error as? LanguageModelError {
+        switch error {
+        case let error as PrivateCloudComputeLanguageModel.Error:
             switch error {
-            // 限流是短时间内请求太多，和每日限额是两回事
-            case .rateLimited, .timeout: return .serviceUnavailable
-            default: return nil
+            case .quotaLimitReached(let info): return .quotaLimitReached(resetDate: info.resetDate)
+            case .networkFailure: return .networkFailure
+            case .serviceUnavailable: return .serviceUnavailable
+            @unknown default: return .serviceUnavailable
             }
-        }
-        guard let pccError = error as? PrivateCloudComputeLanguageModel.Error else { return nil }
-        switch pccError {
-        case .quotaLimitReached(let info): return .quotaLimitReached(resetDate: info.resetDate)
-        case .networkFailure: return .networkFailure
-        case .serviceUnavailable: return .serviceUnavailable
-        @unknown default: return .serviceUnavailable
+        case LanguageModelError.rateLimited(let info):
+            return .rateLimited(resetDate: info.resetDate)
+        case LanguageModelError.timeout:
+            return .timeout
+        // 没有人停止任务，请求却被取消，是系统自己中断的
+        case is CancellationError:
+            return .serviceUnavailable
+        // 模型什么都没说时，框架也报「内容不支持」，里面最多只有它这次的思考
+        case LanguageModelError.unsupportedTranscriptContent(let info) where info.unsupportedContent.allSatisfy(PCCTranscriptMapper.isReasoning):
+            return .unusableReply
+        case is GeneratedContent.ParsingError:
+            return .unusableReply
+        default:
+            return untypedFailure(from: error as NSError)
         }
     }
 
-    /// 换成上层认识的错误：PCC 自身的故障由路由决定是否回退；上下文超限写成 `AIServiceError`，
+    /// 很多错误没有公开的类型，都写成同一种 `NSError`，真正的原因在 `underlyingErrors` 里。
+    private static func untypedFailure(from error: NSError) -> PCCFailure? {
+        guard error.domain == "FoundationModels.LanguageModelError", error.code == -1 else { return nil }
+        let cause = error.underlyingErrors.map { $0 as NSError }.first { $0.domain.hasSuffix(".GenerativeError") }
+        // 百万位以上是大类
+        switch cause?.code ?? 0 {
+        case 5_040_000: return .timeout
+        case 12_000_000..<13_000_000: return .unusableReply
+        // 提示词、工具、文档或输出结构不被接受，再发一次也一样
+        case 4_000_000..<5_000_000, 6_000_000..<8_000_000, 11_000_000..<12_000_000: return nil
+        default: return .serviceUnavailable
+        }
+    }
+
+    /// 换成上层认识的错误：PCC 自身的故障由路由决定重试还是改用自有端点；上下文超限写成 `AIServiceError`，
     /// 上层会压缩历史再试；其他错误原样交出。
-    /// 模拟器里的错误没有类型，超限和限流看起来一样，都会原样交出。
+    /// 模拟器里所有错误都没有类型，超限和限流看起来一样，都算 PCC 自身的故障。
     static func reported(_ error: Error) -> Error {
+        #if DEBUG
+        print("[PCCAIService] \(error)")
+        #endif
         if let failure = failure(from: error) { return PCCServiceError(failure: failure) }
         guard case .contextSizeExceeded = error as? LanguageModelError else { return error }
         return AIServiceError.apiError(statusCode: 413, message: String(
@@ -246,6 +272,11 @@ nonisolated final class PCCAIService: AIServiceProtocol, ToolScopableAIService, 
                 }
                 lastUsage = snapshot.usage
             }
+            // 正常结束，却没有正文。调用工具时不会走到这里
+            guard !emittedText.isEmpty else {
+                continuation.yield(.error(PCCServiceError(failure: .unusableReply)))
+                return
+            }
         } catch let error as LanguageModelSession.ToolCallError where error.underlyingError is PCCToolInterception {
             // 模型请求调用工具：取出这次的全部调用，交回上层执行。
             // 会话有了正文才产出快照，没说话就直接调用时，思考内容也只在记录里。
@@ -256,7 +287,7 @@ nonisolated final class PCCAIService: AIServiceProtocol, ToolScopableAIService, 
             for call in PCCTranscriptMapper.toolCalls(from: PCCTranscriptMapper.toolCalls(in: entries), responseID: UUID().uuidString) {
                 continuation.yield(.toolCall(call))
             }
-        } catch is CancellationError {
+        } catch _ where Task.isCancelled {
             return
         } catch {
             continuation.yield(.error(reported(error)))

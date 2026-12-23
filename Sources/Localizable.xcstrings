@@ -237,6 +237,23 @@
         }
       }
     },
+    "Private Cloud Compute returned an empty or unreadable reply. Try sending the message again." : {
+      "comment" : "Error when Private Cloud Compute answered, but the reply was empty or could not be parsed.",
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Private Cloud Computeの回答が空か、読み取れない内容でした。もう一度送信してください。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "私有云计算返回的内容是空的，或者无法读取。请重新发送。"
+          }
+        }
+      }
+    },
     "Provider" : {
       "comment" : "Picker label for choosing the AI provider.",
       "localizations" : {

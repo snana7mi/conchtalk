@@ -91,6 +91,10 @@ nonisolated enum PCCTranscriptMapper {
         }
     }
 
+    static func isReasoning(_ entry: Transcript.Entry) -> Bool {
+        if case .reasoning = entry { true } else { false }
+    }
+
     /// 汇总条目中的推理文本，用于流式 diff。
     static func reasoningText(in entries: some Collection<Transcript.Entry>) -> String {
         entries.compactMap { entry -> String? in
