@@ -80,11 +80,16 @@ extension ChatViewModel {
         // 与 markAsQueued 同一 MainActor turn 内登记「等待入队」，
         // 防止兜底自愈在入队完成前误摘排队标记（→ 撤回拦截误判 → 消息静默丢失）
         pendingEnqueueMessageIDs.insert(userMsgID)
+        let previousEnqueue = deferredEnqueueTask
         deferredEnqueueTask = Task { [weak self] in
+            // 按发送的先后入队
+            await previousEnqueue?.value
             guard let self else { return }
             // 所有退出路径（取消/加载失败/撤回拦截/入队完成）统一注销等待标记
             defer { self.pendingEnqueueMessageIDs.remove(userMsgID) }
-            let loaded = await self.ensureFullHistoryLoaded()
+            // 已有任务在运行时只是排队，轮到它时会重新读取历史，不用等界面加载完
+            var loaded = true
+            if !self.hasActiveBackgroundTask { loaded = await self.ensureFullHistoryLoaded() }
             guard !Task.isCancelled else { return }
             guard loaded else {
                 self.error = String(localized: "Failed to load complete chat history", bundle: LanguageSettings.currentBundle)
@@ -97,15 +102,11 @@ extension ChatViewModel {
                 } else {
                     self.queuedMessageIDs.remove(userMsgID)
                 }
-                self.deferredEnqueueTask = nil
                 return
             }
             // 排队消息在 enqueue 前已被撤回 → 不再入队（堵住「撤回早于入队」的窗口）。
             // 条件必须带 isQueuing：非排队的首发消息从不进入 queuedMessageIDs，不能被误拦。
-            if isQueuing && !self.queuedMessageIDs.contains(userMsgID) {
-                self.deferredEnqueueTask = nil
-                return
-            }
+            if isQueuing && !self.queuedMessageIDs.contains(userMsgID) { return }
             self.taskCoordinator.enqueueTask(
                 taskID: userMsgID,
                 serverID: self.serverID,
@@ -114,7 +115,6 @@ extension ChatViewModel {
                 messages: self.messages,
                 attachments: capturedAttachments
             )
-            self.deferredEnqueueTask = nil
         }
 
         // 持久化用户消息（句柄入表，撤回时可等待写入完成后再删除）
@@ -149,15 +149,18 @@ extension ChatViewModel {
             self.isReasoningActive = state.isReasoningActive
             self.isContextCompressing = state.isContextCompressing
 
-            // 任务被 dequeue 开始执行 → 即时摘除排队标记（幂等，Set.remove）
-            if let executingID = state.currentTaskID {
+            // 排队的消息轮到了
+            if state.isStreaming, let executingID = state.currentTaskID {
                 self.markAsExecuting(executingID)
             }
 
             // 中间消息实时追加（通过 ID 去重，确保每条消息只追加一次）
             if let intermediateMsg = state.latestIntermediateMessage,
                !self.messages.contains(where: { $0.id == intermediateMsg.id }) {
-                self.appendIntermediate(intermediateMsg, moreToCome: !state.activeSteps.isEmpty)
+                // 模型说完这段话后还有工具调用要执行时，进行中的回复移到它下面
+                let isReplying = intermediateMsg.role != .assistant || !state.activeSteps.isEmpty
+                if isReplying { self.isStreaming = true }
+                self.arrangeMessages(adding: intermediateMsg, isReplying: isReplying)
             }
 
             // 首次同步跳过滚动触发，避免抖动
@@ -210,19 +213,6 @@ extension ChatViewModel {
                 }
             }
         }
-    }
-
-    /// 追加一条中间消息。后面还有内容时，加载行移到它下面并保持同一个 ID，进行中的步骤不会重新创建。
-    /// - Parameter moreToCome: 模型说完这段话后还有工具调用要执行。
-    private func appendIntermediate(_ message: Message, moreToCome: Bool) {
-        let loading = messages.first(where: \.isLoading) ?? Message(role: .assistant, content: "", isLoading: true)
-        var updated = messages.filter { !$0.isLoading }
-        updated.append(message)
-        if message.role != .assistant || moreToCome {
-            isStreaming = true
-            updated.append(loading)
-        }
-        messages = updated
     }
 
     /// 注销状态观察者（离开页面时调用，任务继续运行）。

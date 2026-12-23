@@ -603,13 +603,22 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
     /// 请求模型的下一次回复。`newUserMessage` 只用于第一次请求，那时它还不在历史里。
     private func requestReply(_ run: inout Run, newUserMessage: String? = nil) async throws -> AIReply {
         await makeRoom(&run)
-        do {
-            return try await stream(run, newUserMessage: newUserMessage)
-        } catch let error as AIServiceError where error.isContextOverflow {
-            // 估算偏小，或设置里的窗口比模型实际的大：按这次失败时的用量收紧，再试一次
-            run.budget = ContextBudget(maxTokens: min(run.budget.maxTokens, run.budget.used(by: run.history)), fixedTokens: run.budget.fixedTokens)
-            guard await makeRoom(&run, mustShrink: true) else { throw error }
-            return try await stream(run, newUserMessage: newUserMessage)
+        var rejections = 0
+        while true {
+            do {
+                return try await stream(run, newUserMessage: newUserMessage)
+            } catch let error as AIServiceError where error.isContextOverflow {
+                // 估算偏小，或设置里的窗口比模型实际的大：按这次失败时的用量收紧，再试
+                run.budget = ContextBudget(maxTokens: min(run.budget.maxTokens, run.budget.used(by: run.history)), fixedTokens: run.budget.fixedTokens)
+                rejections += 1
+                let madeRoom = switch rejections {
+                case 1: await makeRoom(&run, mustShrink: true)
+                // 腾过一次还是不够，说明模型的窗口比设置小得多，只能删掉较早的对话
+                case 2: await compact(&run, mustShrink: true, writesNote: false)
+                default: false
+                }
+                guard madeRoom else { throw error }
+            }
         }
     }
 
@@ -646,7 +655,8 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
     private func makeRoom(_ run: inout Run, mustShrink: Bool = false) async -> Bool {
         let reserve = run.budget.reserve
         guard mustShrink || run.budget.remaining(after: run.history) < reserve else { return false }
-        if !run.summaryFailed {
+        let triesNote = !run.summaryFailed
+        if triesNote {
             if await compact(&run, mustShrink: false) { return true }
             run.summaryFailed = true
         }
@@ -655,13 +665,15 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         run.history = shortened ?? run.history
         // 已经被拒绝过一次时不知道超了多少，要多腾一些
         guard run.budget.remaining(after: run.history) < (mustShrink ? reserve : reserve / 2) else { return shortened != nil }
-        return await compact(&run, mustShrink: true) || shortened != nil
+        return await compact(&run, mustShrink: true, writesNote: !triesNote) || shortened != nil
     }
 
-    private func compact(_ run: inout Run, mustShrink: Bool) async -> Bool {
+    private func compact(_ run: inout Run, mustShrink: Bool, writesNote: Bool = true) async -> Bool {
         guard let contextCompactor, let serverID else { return false }
         await onContextCompressing?(true)
-        let compacted = await contextCompactor.compact(serverID: serverID, messages: run.history, budget: run.budget, mustShrink: mustShrink)
+        let compacted = await contextCompactor.compact(
+            serverID: serverID, messages: run.history, budget: run.budget, mustShrink: mustShrink, writesNote: writesNote
+        )
         await onContextCompressing?(false)
         guard let compacted else { return false }
         run.history = compacted

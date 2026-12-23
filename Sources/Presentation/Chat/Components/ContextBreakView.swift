@@ -5,9 +5,10 @@ import SwiftUI
 /// 显示"已清理上下文 · 时间"分隔线，标记 AI 上下文的起始边界。
 struct ContextBreakView: View {
     let timestamp: Date
-    /// 清理时从上面这段对话里记住了几条，没有就不显示。
-    var savedFacts = 0
+    /// 从上面这段对话里整理记忆的结果。没有新内容时不显示。
+    var learningResult: MemoryService.LearningResult = .nothingNew
     var onShowMemory: () -> Void = {}
+    var onRetryLearning: () -> Void = {}
 
     var body: some View {
         VStack(spacing: 6) {
@@ -20,16 +21,28 @@ struct ContextBreakView: View {
                     .layoutPriority(1)
                 line
             }
-            if savedFacts > 0 {
-                Button(action: onShowMemory) {
-                    Label(String(localized: "Added to memory: \(savedFacts)", bundle: LanguageSettings.currentBundle), systemImage: "bookmark")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
+            switch learningResult {
+            case .saved(let count):
+                note(String(localized: "Added to memory: \(count)", bundle: LanguageSettings.currentBundle), systemImage: "bookmark", action: onShowMemory)
+            case .failed:
+                note(
+                    String(localized: "Could not update the memory. Tap to try again.", bundle: LanguageSettings.currentBundle),
+                    systemImage: "arrow.clockwise", action: onRetryLearning
+                )
+            case .nothingNew:
+                EmptyView()
             }
         }
         .padding(.vertical, 12)
+    }
+
+    private func note(_ text: String, systemImage: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(text, systemImage: systemImage)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .buttonStyle(.plain)
     }
 
     private var line: some View {

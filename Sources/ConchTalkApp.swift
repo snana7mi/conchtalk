@@ -104,6 +104,7 @@ struct ConchTalkApp: App {
                             viewModel: container.makeServerListViewModel(),
                             sshManager: container.sshManager,
                             keychainService: container.keychainService,
+                            memoryService: container.memoryService,
                             onSelectServer: { server in
                                 connectAndNavigate(to: server)
                             },

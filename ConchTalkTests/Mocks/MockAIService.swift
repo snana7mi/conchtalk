@@ -26,6 +26,8 @@ final class MockAIService: AIServiceProtocol, @unchecked Sendable {
     /// 每次调用 sendMessageStreaming / sendToolResultStreaming 消费一组 delta。
     var streamingResponses: [[StreamingDelta]] = []
     private var streamingResponseIndex = 0
+    /// 设置后，每次回复都等它返回才开始。参数是第几次请求，从 0 开始。
+    var streamingGate: (@Sendable (Int) async -> Void)?
 
     /// sendSimpleMessage 的返回值。
     var simpleMessageResult: String = ""
@@ -85,6 +87,7 @@ final class MockAIService: AIServiceProtocol, @unchecked Sendable {
     private func makeStream() -> AsyncStream<StreamingDelta> {
         // 锁内完成 index 读改写，避免并行子 agent 同时进入造成的越界与丢更新。
         lock.lock()
+        let index = streamingResponseIndex
         let deltas: [StreamingDelta]
         if streamingResponseIndex < streamingResponses.count {
             deltas = streamingResponses[streamingResponseIndex]
@@ -93,15 +96,23 @@ final class MockAIService: AIServiceProtocol, @unchecked Sendable {
             deltas = [.done]
         }
         let shouldThrowCancellation = throwCancellationAfterYielding
+        let gate = streamingGate
         lock.unlock()
         return AsyncStream { continuation in
-            for delta in deltas {
-                continuation.yield(delta)
+            @Sendable func reply() {
+                for delta in deltas {
+                    continuation.yield(delta)
+                }
+                if shouldThrowCancellation {
+                    continuation.yield(.error(CancellationError()))
+                }
+                continuation.finish()
             }
-            if shouldThrowCancellation {
-                continuation.yield(.error(CancellationError()))
+            guard let gate else { return reply() }
+            Task {
+                await gate(index)
+                reply()
             }
-            continuation.finish()
         }
     }
 
@@ -114,6 +125,7 @@ final class MockAIService: AIServiceProtocol, @unchecked Sendable {
         streamingResponses = []
         streamingResponseIndex = 0
         throwCancellationAfterYielding = false
+        streamingGate = nil
         simpleMessageResult = ""
         simpleMessageError = nil
         simpleMessageHandler = nil

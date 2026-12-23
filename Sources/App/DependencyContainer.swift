@@ -157,7 +157,7 @@ final class DependencyContainer {
 
         // 授权策略 + 预览：真实实现，供安全门按服务器查规则/记忆/预览写操作。
         let approvalPolicyStore = ApprovalPolicyStore(store: swiftDataStore)
-        let approvalPreviewBuilder = ApprovalPreviewBuilder()
+        let approvalPreviewBuilder = ApprovalPreviewBuilder(memoryService: memorySvc)
         self.approvalPolicyStore = approvalPolicyStore
 
         let contextFactory = TaskExecutionContextFactory(

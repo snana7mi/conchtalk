@@ -126,9 +126,11 @@ nonisolated struct GeminiFormatStrategy: APIFormatStrategy {
 
     func parseNonStreamingContent(from data: Data) throws -> String {
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
+        let finishReason = (json["candidates"] as? [[String: Any]])?.first?["finishReason"] as? String
         let text = Self.parts(of: json).filter { $0["thought"] as? Bool != true }.compactMap { $0["text"] as? String }
             .joined().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { throw AIServiceError.invalidResponse }
+        // 没写完或者被拦下的回复不能当成结果
+        guard finishReason ?? "STOP" == "STOP", !text.isEmpty else { throw AIServiceError.invalidResponse }
         return text
     }
 

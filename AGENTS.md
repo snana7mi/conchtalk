@@ -188,6 +188,7 @@ ExecuteNaturalLanguageCommandUseCase
       → web_search: Brave Search API                [使用用户 Key 直连]
   → case .text → 循环结束，返回消息
   → ChatMessageRepository.appendMessages()           [持久化]
+  → ChatMessageRepository.moveMessagesToEnd()        [排队的消息移到这次写下的内容后面，聊天记录的先后就是执行的先后]
   → TaskExecutionCoordinator.drainQueueAfterTaskCompletion()
 ```
 
@@ -265,9 +266,13 @@ TaskExecutionContextFactory.buildServerContext()
 写入:
 用户要求: MemoryWriteTool → MemoryService.remember() / forget()    [来源 user，自动整理不能删]
 自动整理: 清理上下文（ChatViewModel.triggerContextBreak）或压缩（ContextCompactor.compact）
-  → MemoryService.learn() → MemoryExtraction       [带上已有事实再请求一次模型，来源 learned]
+  → MemoryService.learn() → MemoryExtraction       [带上已有事实和用户删掉的事实，再请求一次模型，来源 learned]
   → MemoryContentPolicy                            [密码、密钥一律不存]
+
+删除: ServerMemoryView / MemoryWriteTool → MemoryService.delete()   [记下是用户删的，同一段对话不再记回来]
 ```
+
+等模型回复时，用户可能改动记忆、全部删除或关掉自动整理。`MemoryService.updateFacts()` 在保存前重新核对，清单变了就再问一次。新的事实没有全部存下时，不删旧的。
 
 任务专用的工具要通过 `makeTaskTools()` 同时交给工具表和 AI 服务：模型看到的工具来自 AI 服务，只加进工具表的工具模型不知道。
 

@@ -169,6 +169,8 @@ nonisolated struct AnthropicFormatStrategy: APIFormatStrategy {
 
     func parseNonStreamingContent(from data: Data) throws -> String {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              // 没写完或者拒绝回答的回复不能当成结果
+              !["max_tokens", "model_context_window_exceeded", "refusal"].contains(json["stop_reason"] as? String),
               let content = json["content"] as? [[String: Any]] else {
             throw AIServiceError.invalidResponse
         }

@@ -11,7 +11,7 @@ struct MemoryWriteToolTests {
     private let tool: MemoryWriteTool
 
     init() throws {
-        memory = MemoryService(store: try ChatViewModelTestSupport.makeInMemoryStore(), aiService: MockAIService())
+        memory = ChatViewModelTestSupport.makeMemoryService(store: try ChatViewModelTestSupport.makeInMemoryStore(), aiService: MockAIService())
         tool = MemoryWriteTool(serverID: serverID, memoryService: memory)
     }
 

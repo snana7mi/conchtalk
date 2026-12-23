@@ -318,7 +318,7 @@ final class TaskExecutionCoordinator {
 
         let task = Task { [weak self] in
             guard let self else { return }
-            await self.executeTask(
+            let outcome = await self.executeTask(
                 taskID: taskID,
                 serverID: serverID,
                 text: text,
@@ -326,6 +326,12 @@ final class TaskExecutionCoordinator {
                 server: server,
                 attachments: attachments
             )
+            // 排队的消息发出得早，执行却在这次运行之后，所以移到它写下的内容后面。
+            // 要在通知界面之前完成，界面收到通知就会重新加载聊天记录
+            let waiting = self.taskQueue.tasks(for: serverID).map(\.id)
+            try? await self.messageRepository.moveMessagesToEnd(waiting, forServer: serverID)
+            self.resumePromptWaiter(taskID, outcome: outcome)
+            self.cleanupTask(serverID: serverID)
             // 任务完成后自动启动下一条排队指令
             await self.drainQueueAfterTaskCompletion(serverID: serverID, server: server)
         }
@@ -336,6 +342,8 @@ final class TaskExecutionCoordinator {
             serverName: server.name,
             serverIconData: FlagImageRenderer.resolveServerIconData(server: server, size: 300)
         ))
+        // 排队的消息轮到时，界面要马上显示它在执行，而不是等到模型开始回复
+        stateStore.notifyObserver(for: serverID)
 
         // 用户在前台发起（或前台排队启动）的任务：申请持续处理，退到后台后可继续执行到完成。
         if isAppInForeground {
@@ -368,24 +376,17 @@ final class TaskExecutionCoordinator {
         messages: [Message],
         server: Server,
         attachments: [FileAttachment] = []
-    ) async {
-        var outcome = ServerPromptOutcome.failure("The task did not finish.")
-        defer {
-            resumePromptWaiter(taskID, outcome: outcome)
-            cleanupTask(serverID: serverID)
-        }
-
+    ) async -> ServerPromptOutcome {
         // 获取 SSH 客户端
         guard let sshClient = contextFactory.getClient(for: serverID) else {
             let message = SSHError.notConnected.localizedDescription
-            outcome = .failure(message)
             try? await messageRepository.appendSystemMessage(
                 String(localized: "Error: \(message)",
                        bundle: LanguageSettings.currentBundle),
                 type: .error,
                 toServer: serverID
             )
-            return
+            return .failure(message)
         }
 
         // 解析权限
@@ -452,14 +453,10 @@ final class TaskExecutionCoordinator {
                 serverContext: serverContext
             )
 
-            guard lifecycleManager.hasActiveTask(for: serverID) else {
-                outcome = .failure("Cancelled")
-                return
-            }
+            guard lifecycleManager.hasActiveTask(for: serverID) else { return .failure("Cancelled") }
 
             // 持久化结果消息
             try? await messageRepository.appendMessages(resultMessages, toServer: serverID)
-            outcome = ServerPromptOutcome(succeeded: true, assistantText: Self.closingText(of: resultMessages) ?? "", errorSummary: nil)
 
             // 后处理
             if let bgTask = lifecycleManager.task(for: serverID) {
@@ -471,14 +468,15 @@ final class TaskExecutionCoordinator {
                     serverIconData: bgTask.serverIconData
                 )
             }
+            return ServerPromptOutcome(succeeded: true, assistantText: Self.closingText(of: resultMessages) ?? "", errorSummary: nil)
         } catch is CancellationError {
             print("[TEC] Task cancelled for server \(serverID)")
-            outcome = .failure("Cancelled")
-            guard lifecycleManager.hasActiveTask(for: serverID) else { return }
-            await saveUnfinishedRun(useCase.recordedMessages, serverID: serverID)
+            if lifecycleManager.hasActiveTask(for: serverID) {
+                await saveUnfinishedRun(useCase.recordedMessages, serverID: serverID)
+            }
+            return .failure("Cancelled")
         } catch {
-            outcome = .failure(error.localizedDescription)
-            guard lifecycleManager.hasActiveTask(for: serverID) else { return }
+            guard lifecycleManager.hasActiveTask(for: serverID) else { return .failure(error.localizedDescription) }
             print("[TEC] Task error for server \(serverID): \(error)")
             await saveUnfinishedRun(useCase.recordedMessages, serverID: serverID)
             try? await messageRepository.appendSystemMessage(
@@ -487,6 +485,7 @@ final class TaskExecutionCoordinator {
                 type: .error,
                 toServer: serverID
             )
+            return .failure(error.localizedDescription)
         }
     }
 

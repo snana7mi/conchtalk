@@ -5,6 +5,7 @@ import Foundation
 /// - edit_file：直接 diff(old_text, new_text)，不读远端。
 /// - write_file 文本覆盖：读远端 vs content 出 diff；读不到 → newFile；append/base64 各自分支。
 /// - rollback_file：当前内容 diff 到会话快照（复用 fileDiff）。
+/// - memory_write：要忘掉的旧事实和要记住的新事实（复用 fileDiff）。
 /// - execute_ssh_command：command（仅回显命令，无 dry-run）。
 /// 任何读失败/超限 → unavailable，绝不抛错、绝不执行。
 struct ApprovalPreviewBuilder: ApprovalPreviewProviding {
@@ -12,9 +13,12 @@ struct ApprovalPreviewBuilder: ApprovalPreviewProviding {
     private let maxBytes = 256 * 1024
     /// 与 write/edit 共用的会话快照栈。
     private let journal: RemoteFileChangeJournal
+    /// 用来把要忘掉的编号换成原文。
+    private let memoryService: MemoryService?
 
-    init(journal: RemoteFileChangeJournal = .shared) {
+    init(journal: RemoteFileChangeJournal = .shared, memoryService: MemoryService? = nil) {
         self.journal = journal
+        self.memoryService = memoryService
     }
 
     func buildPreview(toolName: String, arguments: [String: Any], sshClient: SSHClientProtocol) async -> ApprovalPreview {
@@ -64,6 +68,16 @@ struct ApprovalPreviewBuilder: ApprovalPreviewProviding {
 
         case "rollback_file":
             return await rollbackPreview(arguments: arguments, sshClient: sshClient)
+
+        case MemoryWriteTool.toolName:
+            var forgotten: [MemoryEntry] = []
+            if let memoryService, let serverID = await sshClient.serverID {
+                forgotten = (try? await memoryService.facts(arguments["forget"] as? [String] ?? [], for: serverID)) ?? []
+            }
+            let content = (arguments["content"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let lines = forgotten.map { DiffLine.removed($0.content) } + (content.isEmpty ? [] : [.added(content)])
+            guard !lines.isEmpty else { return .unavailable(reason: "nothing to save or forget") }
+            return .fileDiff(lines: lines, summary: "+\(lines.count - forgotten.count) −\(forgotten.count)")
 
         default:
             return .unavailable(reason: "no preview")

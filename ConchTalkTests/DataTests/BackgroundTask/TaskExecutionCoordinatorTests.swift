@@ -337,6 +337,31 @@ struct TaskExecutionCoordinatorTests {
         #expect(aiService.callCount("sendMessageStreaming") == 2)
     }
 
+    @Test("排队的消息移到上一个任务写下的内容后面，之后的对话按执行的先后看到")
+    func queuedMessagesMoveBehindFinishedWork() async throws {
+        let aiService = MockAIService()
+        aiService.streamingResponses = ["A", "B", "C"].map { [.content("answer \($0)"), .done] }
+        let (coordinator, sshManager, store) = try makeCoordinator(aiService: aiService)
+        let server = TestFixtures.makeServer(id: UUID())
+        sshManager.registerClientForTesting(serverID: server.id, client: NIOSSHClient())
+
+        // B 和 C 都在 A 执行途中发出，时间早于 A 的回答
+        let questions = ["A", "B", "C"].map { Message(role: .user, content: "question \($0)") }
+        try await store.addMessages(questions, toServer: server.id)
+        for question in questions {
+            coordinator.enqueueTask(
+                taskID: question.id, serverID: server.id, text: question.content, server: server, messages: [questions[0]]
+            )
+        }
+        try await waitUntil(timeoutSeconds: 5) {
+            !coordinator.hasActiveTask(for: server.id) && coordinator.taskQueue.isEmpty(for: server.id)
+        }
+
+        let all = ["question A", "answer A", "question B", "answer B", "question C", "answer C"]
+        #expect(try await store.fetchMessages(forServer: server.id).map(\.content) == all)
+        #expect(aiService.callHistory.map { $0.history?.map(\.content) } == [[], Array(all[..<2]), Array(all[..<4])])
+    }
+
     // MARK: - Observer Tests
 
     @Test("setObserver 注册后立即推送当前状态")

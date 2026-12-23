@@ -92,6 +92,26 @@ struct ApprovalPreviewBuilderTests {
         }
     }
 
+    @Test("memory_write：列出要忘掉的旧事实和要记住的新事实")
+    @MainActor
+    func memoryWrite() async throws {
+        let memory = ChatViewModelTestSupport.makeMemoryService(store: try ChatViewModelTestSupport.makeInMemoryStore(), aiService: MockAIService())
+        let ssh = MockSSHClient()
+        let serverID = UUID()
+        ssh.serverID = serverID
+        let old = try await memory.remember("App runs on port 3017", for: serverID, source: .user)
+        let builder = ApprovalPreviewBuilder(memoryService: memory)
+        func preview(_ arguments: [String: Any]) async -> ApprovalPreview {
+            await builder.buildPreview(toolName: MemoryWriteTool.toolName, arguments: arguments, sshClient: ssh)
+        }
+        #expect(await preview(["content": "App runs on port 3020", "forget": [old.reference]])
+            == .fileDiff(lines: [.removed("App runs on port 3017"), .added("App runs on port 3020")], summary: "+1 −1"))
+        #expect(await preview(["forget": [old.reference]]) == .fileDiff(lines: [.removed("App runs on port 3017")], summary: "+0 −1"))
+        // 编号查不到时至少说明要记住什么
+        #expect(await preview(["content": "New fact", "forget": ["ffffff"]]) == .fileDiff(lines: [.added("New fact")], summary: "+1 −0"))
+        if case .unavailable = await preview([:]) {} else { Issue.record("应为 unavailable") }
+    }
+
     @Test("execute_ssh_command → command")
     func command() async throws {
         let p = await ApprovalPreviewBuilder().buildPreview(toolName: "execute_ssh_command",

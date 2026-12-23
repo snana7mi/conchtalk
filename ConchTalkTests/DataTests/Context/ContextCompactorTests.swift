@@ -48,7 +48,7 @@ struct ContextCompactorTests {
     func learnsFromReplacedMessages() async throws {
         let aiService = MockAIService()
         aiService.simpleMessageHandler = { $0.contains("long-term memory") ? #"{"save": ["App runs on port 3017"]}"# : "NOTE" }
-        let memory = MemoryService(store: try ChatViewModelTestSupport.makeInMemoryStore(), aiService: aiService)
+        let memory = ChatViewModelTestSupport.makeMemoryService(store: try ChatViewModelTestSupport.makeInMemoryStore(), aiService: aiService)
         let serverID = UUID()
         let compactor = ContextCompactor(aiService: aiService, memoryService: memory)
         _ = try #require(await compactor.compact(serverID: serverID, messages: makeLargeHistory(), budget: budget))
@@ -74,6 +74,17 @@ struct ContextCompactorTests {
         let again = try #require(await compactor.compact(serverID: UUID(), messages: [note] + makeLargeHistory(), budget: budget, mustShrink: true))
         #expect(again[0].id == note.id)
         #expect(again[1].content.contains("could not be summarised"))
+    }
+
+    @Test("刚写失败过就不再请求交接说明，直接删掉")
+    func skipsNote() async throws {
+        let aiService = MockAIService()
+        let compactor = makeCompactor(summaryText: "UNUSED", aiService: aiService)
+        let compacted = try #require(await compactor.compact(
+            serverID: UUID(), messages: makeLargeHistory(), budget: budget, mustShrink: true, writesNote: false
+        ))
+        #expect(compacted[0].content.contains("could not be summarised"))
+        #expect(aiService.callHistory.isEmpty)
     }
 
     /// 一个问题之后连续很多步：问题本身落在被压缩的那一段。

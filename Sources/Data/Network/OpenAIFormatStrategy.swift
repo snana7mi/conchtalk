@@ -130,13 +130,23 @@ nonisolated struct OpenAIFormatStrategy: APIFormatStrategy {
 
     func parseNonStreamingContent(from data: Data) throws -> String {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let choices = json["choices"] as? [[String: Any]],
-              let message = choices.first?["message"] as? [String: Any],
+              let choice = (json["choices"] as? [[String: Any]])?.first,
+              // 没写完或者被拦下的回复不能当成结果
+              !["length", "content_filter"].contains(choice["finish_reason"] as? String),
               // 输出额度全被推理用完时 content 是 null
-              let content = message["content"] as? String else {
+              let content = (choice["message"] as? [String: Any])?["content"] as? String else {
             throw AIServiceError.invalidResponse
         }
-        return content.trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self.withoutThinking(content).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 有的兼容服务把思考写在正文开头：`<think>…</think>`，有的还漏掉开头的标记。
+    private static func withoutThinking(_ content: String) -> Substring {
+        guard let end = content.range(of: "</think>") else { return content[...] }
+        let opening = content[..<end.lowerBound].range(of: "<think>")
+        // 标记前面已经有别的内容时，它是正文的一部分
+        guard opening.map({ content[..<$0.lowerBound].allSatisfy(\.isWhitespace) }) ?? true else { return content[...] }
+        return content[end.upperBound...]
     }
 
     /// 流结束后把按 index 累积的原始工具调用转换为 `ToolCall`。

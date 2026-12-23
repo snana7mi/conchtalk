@@ -9,6 +9,8 @@ struct ServerMemoryView: View {
     @Environment(\.dismiss) private var dismiss
     /// 从新到旧，还没读出来时为 nil。
     @State private var facts: [MemoryEntry]?
+    /// 刚清理完上下文，那段对话还在整理。
+    @State private var isLearning = false
     @State private var learnsAutomatically: Bool
     @State private var confirmsDeleteAll = false
 
@@ -21,12 +23,24 @@ struct ServerMemoryView: View {
     var body: some View {
         NavigationStack {
             List {
-                if let facts, facts.isEmpty {
+                if isLearning {
+                    HStack(spacing: 12) {
+                        ProgressView()
+                        Text(String(localized: "Picking out facts from the last conversation…", bundle: LanguageSettings.currentBundle))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let facts, facts.isEmpty, !isLearning {
                     emptyState
-                } else if let facts {
+                } else if let facts, !facts.isEmpty {
                     Section {
                         ForEach(facts, content: row)
                             .onDelete { offsets in delete(offsets.map { facts[$0] }) }
+                    } footer: {
+                        let hidden = facts.count - MemoryService.shown(facts.reversed()).count
+                        if hidden > 0 {
+                            Text(String(localized: "Older facts that no longer fit and are not sent: \(hidden)", bundle: LanguageSettings.currentBundle))
+                        }
                     }
                 }
                 Section {
@@ -34,7 +48,7 @@ struct ServerMemoryView: View {
                         .onChange(of: learnsAutomatically) { memoryService.learnsAutomatically = learnsAutomatically }
                 } footer: {
                     Text(String(
-                        localized: "When you clear the context, or a long conversation is shortened, the conversation is sent to your AI provider once more to pick out facts worth keeping. Saved facts stay on this device and are included in later requests about this server. Passwords and keys that ConchTalk recognizes are not saved.",
+                        localized: "When you clear the context, or a long conversation is shortened, the conversation is sent to your AI provider once more to pick out facts worth keeping. Saved facts stay on this device and are included in later requests about this server. Passwords and keys that ConchTalk recognizes are not saved. This switch applies to all servers.",
                         bundle: LanguageSettings.currentBundle
                     ))
                 }
@@ -58,10 +72,23 @@ struct ServerMemoryView: View {
                 isPresented: $confirmsDeleteAll
             ) {
                 Button(String(localized: "Cancel", bundle: LanguageSettings.currentBundle), role: .cancel) {}
-                Button(String(localized: "Delete All", bundle: LanguageSettings.currentBundle), role: .destructive) { delete(facts ?? []) }
+                Button(String(localized: "Delete All", bundle: LanguageSettings.currentBundle), role: .destructive) {
+                    facts = []
+                    Task {
+                        try? await memoryService.deleteAll(for: serverID)
+                        await load()
+                    }
+                }
             }
         }
-        .task { await load() }
+        .task {
+            await load()
+            isLearning = await memoryService.isLearning(for: serverID)
+            guard isLearning else { return }
+            await memoryService.finishLearning(for: serverID)
+            isLearning = false
+            await load()
+        }
     }
 
     private var emptyState: some View {

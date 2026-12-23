@@ -31,7 +31,10 @@ struct MemoryIntegrationTests {
 
             #expect(result.outcome.assistantText.contains("3017"))
             #expect(result.outcome.assistantText.contains("gateway.conf"))
-            #expect(try await contents(harness).contains { $0.contains("3017") })
+            // 只记端口不记文件，下次还得在服务器上到处找
+            let facts = try await contents(harness)
+            #expect(facts.contains { $0.contains("3017") })
+            #expect(facts.contains { $0.contains(path) })
         }
     }
 
@@ -143,15 +146,11 @@ struct MemoryIntegrationTests {
     @Test("对话压缩过以后，下一条消息从交接说明接着，不再压缩一遍", .timeLimit(.minutes(5)))
     func continuesFromHandoffNote() async throws {
         try await AgentTaskHarness.use { harness in
-            UserDefaults.standard.set(18, forKey: "aiMaxContextTokensK")
-            let codes = ["AMBER-19", "BIRCH-27", "CEDAR-35", "DELTA-48"]
-            for (index, code) in codes.enumerated() {
-                _ = try await harness.shell("awk -v c='\(code)' 'BEGIN{for(i=1;i<=190;i++){if(i==185)print \"release code: \" c; else printf \"%04d worker heartbeat ok latency=%d queue=%d region=eu-west\\n\", i, (i*37)%90, (i*53)%17}}' > \(harness.directory)/log\(index + 1).txt")
-            }
-            let first = try await harness.run("用 read_file 逐个完整读取 \(harness.directory) 下的 log1.txt 到 log4.txt，每步读一个，不要搜索。每个文件里有一行 release code，读完后按顺序列出四个。", title: "continuesFromHandoffNote-1")
+            let names = try await harness.writeLogsLargerThanContext()
+            let first = try await harness.run("用 read_file 逐个完整读取 \(harness.directory) 下的 log1.txt 到 log4.txt，每步读一个，不要搜索。每个文件里有一行 batch name（批次名），读完后按顺序列出四个。", title: "continuesFromHandoffNote-1")
             #expect(first.all.contains { $0.isHandoffNote })
             let second = try await harness.run("第二个是什么？直接回答。", title: "continuesFromHandoffNote-2")
-            #expect(second.outcome.assistantText.contains("BIRCH-27"))
+            #expect(second.outcome.assistantText.contains(names[1]))
             #expect(!second.all.contains { $0.isHandoffNote })
         }
     }

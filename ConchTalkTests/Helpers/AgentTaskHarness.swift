@@ -40,7 +40,7 @@ final class AgentTaskHarness {
             skillRegistry: skills, keychainService: keychain, subagentSummaries: subagents.subagentSummaries
         )
         let (aiService, _) = config.makeAIService(toolRegistry: registry, skillRegistry: skills, keychainService: keychain)
-        memory = MemoryService(store: store, aiService: aiService)
+        memory = ChatViewModelTestSupport.makeMemoryService(store: store, aiService: aiService)
         coordinator = TaskExecutionCoordinator(
             taskQueue: PerServerTaskQueue(),
             stateStore: TaskStreamingStateStore(),
@@ -118,6 +118,18 @@ final class AgentTaskHarness {
     /// 在测试目录里放一个可执行脚本。
     func writeScript(_ name: String, _ body: String) async throws {
         _ = try await probe.execute(command: "cat > \(directory)/\(name) <<'CT_SCRIPT'\n#!/bin/sh\n\(body)\nCT_SCRIPT\nchmod +x \(directory)/\(name)")
+    }
+
+    /// 放四份长日志 log1.txt 到 log4.txt，每份里有一行 "batch name: ……"，并把窗口调小：
+    /// 读第三份时就放不下了，前两份的内容只能靠交接说明留下来。
+    /// - Returns: 四个批次名。
+    func writeLogsLargerThanContext() async throws -> [String] {
+        UserDefaults.standard.set(18, forKey: "aiMaxContextTokensK")
+        let names = ["AMBER-19", "BIRCH-27", "CEDAR-35", "DELTA-48"]
+        for (index, name) in names.enumerated() {
+            _ = try await shell("awk -v c='\(name)' 'BEGIN{for(i=1;i<=190;i++){if(i==185)print \"batch name: \" c; else printf \"%04d worker heartbeat ok latency=%d queue=%d region=eu-west\\n\", i, (i*37)%90, (i*53)%17}}' > \(directory)/log\(index + 1).txt")
+        }
+        return names
     }
 
     func tearDown() async {

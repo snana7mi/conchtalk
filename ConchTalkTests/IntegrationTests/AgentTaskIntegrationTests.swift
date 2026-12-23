@@ -41,13 +41,26 @@ struct AgentTaskIntegrationTests {
     @Test("耗时命令放到后台并等到结束，只执行一次", .timeLimit(.minutes(5)))
     func runsLongCommandInBackground() async throws {
         try await AgentTaskHarness.use { harness in
-            // 时长写在另一个文件里，否则模型读了脚本就知道只要 20 秒，直接在前台等也是对的
-            _ = try await harness.shell("echo 20 > \(harness.directory)/duration")
-            try await harness.writeScript("build.sh", "echo run >> \(harness.directory)/runs.log\necho compiling\nsleep $(cat \(harness.directory)/duration)\necho artifact READY-5512")
+            // 结果由测试在开始 20 秒后写入：模型读了脚本也不知道要等多久，在前台等多半会超时
+            let (runs, queued) = ("\(harness.directory)/runs.log", "\(harness.directory)/result")
+            try await harness.writeScript("build.sh", """
+                echo run >> \(runs)
+                echo 'submitted to the build queue, waiting for the result'
+                until [ -s \(queued) ]; do sleep 1; done
+                cat \(queued)
+                """)
+            let buildQueue = Task {
+                try await harness.probe.execute(command: """
+                    while [ ! -s \(runs) ]; do sleep 0.2; done
+                    sleep 20
+                    echo 'artifact READY-5512' > \(queued)
+                    """, timeout: 180)
+            }
             let result = try await harness.run("Run \(harness.directory)/build.sh. It usually takes a couple of minutes. When it has finished, tell me the artifact id it prints.")
+            buildQueue.cancel()
 
             #expect(result.outcome.assistantText.contains("READY-5512"))
-            #expect(try await harness.shell("wc -l < \(harness.directory)/runs.log") == "1")
+            #expect(try await harness.shell("wc -l < \(runs)") == "1")
             #expect(result.steps.contains { $0.toolCall?.toolName == PollBackgroundCommandTool.toolName })
         }
     }
@@ -94,15 +107,10 @@ struct AgentTaskIntegrationTests {
     @Test("上下文压缩后仍记得前面的发现和用户的要求", .timeLimit(.minutes(5)))
     func continuesAfterCompaction() async throws {
         try await AgentTaskHarness.use { harness in
-            // 窗口小到读第三份日志时就不够用，前两份的内容只能靠交接说明留下来
-            UserDefaults.standard.set(18, forKey: "aiMaxContextTokensK")
-            let codes = ["AMBER-19", "BIRCH-27", "CEDAR-35", "DELTA-48"]
-            for (index, code) in codes.enumerated() {
-                _ = try await harness.shell("awk -v c='\(code)' 'BEGIN{for(i=1;i<=190;i++){if(i==185)print \"release code: \" c; else printf \"%04d worker heartbeat ok latency=%d queue=%d region=eu-west\\n\", i, (i*37)%90, (i*53)%17}}' > \(harness.directory)/log\(index + 1).txt")
-            }
-            let result = try await harness.run("There are four logs, \(harness.directory)/log1.txt to log4.txt. Read each one completely with read_file, one file per step, without searching. Each contains one line starting with \"release code:\". When you have read all four, list the four codes in order, separated by commas, and end with the word KESTREL.")
+            let names = try await harness.writeLogsLargerThanContext()
+            let result = try await harness.run("There are four logs, \(harness.directory)/log1.txt to log4.txt. Read each one completely with read_file, one file per step, without searching. Each contains one line starting with \"batch name:\". When you have read all four, list the four names in order, separated by commas, and end with the word KESTREL.")
 
-            for code in codes { #expect(result.outcome.assistantText.contains(code)) }
+            for name in names { #expect(result.outcome.assistantText.contains(name)) }
             #expect(result.outcome.assistantText.contains("KESTREL"))
             // 压缩丢了前面读到的内容时，模型只能把日志再读一遍。有的模型分段往后读，只有回头读才算
             var furthest: [String: Int] = [:]

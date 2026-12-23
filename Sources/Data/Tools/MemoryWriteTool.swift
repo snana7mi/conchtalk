@@ -49,7 +49,7 @@ nonisolated struct MemoryWriteTool: ToolProtocol, @unchecked Sendable {
         guard !content.isEmpty || !references.isEmpty else { throw ToolError.missingParameter("content") }
         do {
             guard !content.isEmpty else {
-                let forgotten = try await memoryService.forget(references, for: serverID, source: .user)
+                let forgotten = try await memoryService.forget(references, for: serverID)
                 return ToolExecutionResult(output: "Forgotten:\n" + forgotten.map { "- \($0.content)" }.joined(separator: "\n"))
             }
             let entry = try await memoryService.remember(content, for: serverID, source: .user, forgetting: references)

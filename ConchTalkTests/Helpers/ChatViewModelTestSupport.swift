@@ -21,6 +21,11 @@ enum ChatViewModelTestSupport {
         return SwiftDataStore(modelContainer: container)
     }
 
+    /// 自动记住的开关存在 UserDefaults 里，每个测试用自己的一份，互不影响。
+    static func makeMemoryService(store: SwiftDataStore, aiService: any AIServiceProtocol, learningWait: Duration = .seconds(8)) -> MemoryService {
+        MemoryService(store: store, aiService: aiService, defaults: UserDefaults(suiteName: "memory-\(UUID().uuidString)")!, learningWait: learningWait)
+    }
+
     static func makeCoordinator(
         store: SwiftDataStore,
         sshManager: SSHSessionManager,
@@ -74,7 +79,7 @@ enum ChatViewModelTestSupport {
             toolRegistry: toolRegistry,
             keychainService: keychainService,
             taskCoordinator: coordinator,
-            memoryService: MemoryService(store: store, aiService: aiService),
+            memoryService: makeMemoryService(store: store, aiService: aiService),
             speechCoordinator: resolvedSpeechCoordinator,
             approvalPolicyStore: ApprovalPolicyStore(store: store)
         )

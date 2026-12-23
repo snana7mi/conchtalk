@@ -58,6 +58,8 @@ final class ChatViewModel {
     var isSyncingAfterCompletion = false
     /// 当前处于排队等待状态的消息 ID 集合（显示为半透明虚幻样式）。
     var queuedMessageIDs: Set<UUID> = []
+    /// 进行中的回复在回答哪条消息。
+    private var answeringMessageID: UUID?
     /// 正在等待入队的消息 ID 集合（deferredEnqueueTask 进行中、尚未进入 coordinator 队列）。
     /// 兜底自愈（syncAfterTaskCompletion / loadMessages 的交集修剪）据此区分
     /// 「尚在入队途中」与「已不在排队」：前者的排队标记绝不能被摘除，
@@ -180,8 +182,8 @@ final class ChatViewModel {
         return !isProcessing && !isAgentExecuting && queuedMessageIDs.isEmpty
     }
 
-    /// 最近一次清理上下文后新记住了几条，显示在那条分隔线下面。
-    private(set) var savedFacts: (breakID: UUID, count: Int)?
+    /// 每次清理上下文后整理记忆的结果，显示在那条分隔线下面。
+    private(set) var learningResults: [UUID: MemoryService.LearningResult] = [:]
 
     /// 清理上下文：插入分隔消息，模型不再看到它之前的对话。其中值得长期记住的整理进记忆。
     func triggerContextBreak() async {
@@ -195,17 +197,11 @@ final class ChatViewModel {
         )
         messages.append(breakMessage)
 
-        // 2. 整理记忆。从数据库读这段对话，界面上可能只加载了最近一页
-        let stored = (try? await store.fetchMessages(forServer: serverID)) ?? messages.dropLast()
-        let conversation = ExecuteNaturalLanguageCommandUseCase.currentContext(in: stored)
-        Task { [weak self, memoryService, serverID] in
-            guard case .saved(let count) = await memoryService.learn(from: conversation, for: serverID) else { return }
-            self?.savedFacts = (breakMessage.id, count)
-            self?.streamingScrollTrigger &+= 1
-        }
-
-        // 3. 持久化
+        // 2. 持久化
         try? await store.addMessage(breakMessage, toServer: serverID)
+
+        // 3. 整理记忆，不等它完成
+        Task { await learn(beforeBreak: breakMessage.id) }
 
         // 4. 触觉反馈
         HapticFeedback.contextBreak()
@@ -214,6 +210,22 @@ final class ChatViewModel {
         if directModePresentation.isActive {
             _ = await directSessionCoordinator.rotateAfterContextBreak()
         }
+    }
+
+    /// 从一次清理上下文之前的那段对话里整理记忆。
+    func learn(beforeBreak breakID: UUID) async {
+        // 清理完就锁屏或切走很常见，向系统多要一点时间整理完
+        let keepAlive = BackgroundKeepAlive()
+        keepAlive.beginBackgroundKeepAlive()
+        defer { keepAlive.endBackgroundKeepAlive() }
+        learningResults[breakID] = nil
+        // 从数据库读这段对话，界面上可能只加载了最近一页
+        let stored = (try? await store.fetchMessages(forServer: serverID)) ?? messages
+        let conversation = ExecuteNaturalLanguageCommandUseCase.currentContext(in: Array(stored.prefix { $0.id != breakID }))
+        let result = await memoryService.learn(from: conversation, for: serverID)
+        guard result != .nothingNew else { return }
+        learningResults[breakID] = result
+        streamingScrollTrigger &+= 1
     }
 
     /// 服务器图标数据（初始化时一次性解析并缓存），用于通知等场景。
@@ -252,14 +264,10 @@ final class ChatViewModel {
         // 恢复后台任务的 UI 状态
         if taskCoordinator.hasActiveTask(for: serverID) {
             isProcessing = true
-            // 添加 loading 指示器（若消息列表末尾不是 loading）
-            if !messages.contains(where: { $0.isLoading }) {
-                let loadingMsg = Message(id: UUID(), role: .assistant, content: "", isLoading: true)
-                messages.append(loadingMsg)
-            }
             // 以「队列 ∪ 等待入队」修剪排队标记：已被 dequeue 执行的消息摘除标记
             let stillQueuedIDs = Set(taskCoordinator.taskQueue.tasks(for: serverID).map(\.id))
             queuedMessageIDs.formIntersection(stillQueuedIDs.union(pendingEnqueueMessageIDs))
+            arrangeMessages(isReplying: true)
         } else if taskCoordinator.taskQueue.isEmpty(for: serverID) {
             // 自愈 stale 状态：任务运行中用户离开页面（observer 注销）后任务完成，
             // syncAfterTaskCompletion 不会触发（它只经 observer 回调进入），
@@ -565,9 +573,24 @@ final class ChatViewModel {
         queuedMessageIDs.insert(messageID)
     }
 
-    /// 将消息从排队状态移除（开始执行时调用）。
+    /// 一条消息开始执行：去掉排队标记，在它下面显示进行中的回复。
     func markAsExecuting(_ messageID: UUID) {
         queuedMessageIDs.remove(messageID)
+        guard answeringMessageID != messageID else { return }
+        answeringMessageID = messageID
+        isProcessing = true
+        arrangeMessages(isReplying: true)
+    }
+
+    /// 按实际执行的先后排列：已有的内容、进行中的回复、还没轮到的消息。
+    /// - Parameters:
+    ///   - message: 要加在已有内容后面的消息。
+    ///   - isReplying: 是否显示进行中的回复。它保持同一个 ID，进行中的步骤不会重新创建。
+    func arrangeMessages(adding message: Message? = nil, isReplying: Bool) {
+        let loading = messages.first(where: \.isLoading) ?? Message(role: .assistant, content: "", isLoading: true)
+        let settled = messages.filter { !$0.isLoading && !queuedMessageIDs.contains($0.id) }
+        let waiting = messages.filter { queuedMessageIDs.contains($0.id) }
+        messages = settled + [message, isReplying ? loading : nil].compactMap(\.self) + waiting
     }
 
     /// 撤回排队中的消息：移除队列任务 + UI 消息 + 持久化记录。

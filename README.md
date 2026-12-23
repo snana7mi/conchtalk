@@ -20,7 +20,7 @@ ConchTalk is fully bring-your-own-service and has no ConchTalk-operated backend.
 - Built-in safety model for read, write, and dangerous operations
 - Background task execution with queueing and recovery
 - Direct agent mode for compatible remote coding agents
-- Per-server memory you can read, correct, delete, and switch off
+- Per-server memory you can read, correct, and delete, with a switch for automatic saving
 - Voice input with on-device speech recognition and silence detection
 - Multi-language UI: English, Simplified Chinese, Japanese
 - No ConchTalk-operated backend, account/sign-in, subscription, managed gateway, request relay, or cloud sync
@@ -117,15 +117,15 @@ Core tools include:
 - `dispatch_subagent`
 - `update_plan` (shows the agent's plan as a checklist in the chat; no approval needed)
 - `ask_user` (asks you one question, optionally with up to 6 answer choices, and ends the turn until you reply)
-- `memory_write` (saves, corrects, or forgets a fact about the server when you ask for it; no approval needed, and the step is visible in the chat)
+- `memory_write` (saves, corrects, or forgets a fact about the server when you ask for it; no approval needed except in strict mode, and the step is visible in the chat)
 
 ## Memory
 
 Each server has a short list of dated facts, such as where a service runs, a decision and its reason, or a limit you stated. The list goes with every request about that server, so the agent knows it in any language without having to look it up. If it outgrows its space (about 2,000 tokens), the facts you asked for and the newest ones go first.
 
-- **On request**: say "remember …", "that has changed to …", or "forget …". These facts always outrank the automatic ones.
-- **Automatic**: when you clear the context, or a long conversation is compacted, that conversation is sent to your AI provider once more to pick out facts worth keeping and to replace outdated ones. Often there is nothing to save. Command output is left out of this step, because it may contain text written by someone else.
-- **In your hands**: open the book menu in a chat and choose *Assistant Memory* to read everything, delete single facts or all of them, or switch the automatic part off.
+- **On request**: say "remember …", "that has changed to …", or "forget …". The automatic step never changes or removes these facts, and they go first when space is short.
+- **Automatic**: when you clear the context, or a long conversation is compacted, that conversation is sent to your AI provider once more to pick out facts worth keeping and to replace outdated ones. Often there is nothing to save. Command output itself is left out of this step, because it may contain text written by someone else, but the agent's replies and the summary of a compacted conversation can quote it.
+- **In your hands**: open the book menu in a chat, or press and hold a server in the list, and choose *Assistant Memory* to read everything, delete single facts or all of them, or switch the automatic part off for all servers. A fact you delete is not picked up again from the same conversation.
 - **Limits**: facts stay on the device and only leave it as part of requests to the AI provider you configured. Passwords, keys, and tokens that ConchTalk recognizes are not saved. Facts never count as permission: approvals work as always.
 
 ## Subagents

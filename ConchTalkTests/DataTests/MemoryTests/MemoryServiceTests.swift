@@ -15,10 +15,7 @@ struct MemoryServiceTests {
 
     init() throws {
         store = try ChatViewModelTestSupport.makeInMemoryStore()
-        memory = MemoryService(
-            store: store, aiService: aiService,
-            defaults: try #require(UserDefaults(suiteName: "memory-\(UUID().uuidString)")), learningWait: .milliseconds(300)
-        )
+        memory = ChatViewModelTestSupport.makeMemoryService(store: store, aiService: aiService, learningWait: .milliseconds(300))
     }
 
     private func contents() async throws -> [String] {
@@ -47,6 +44,26 @@ struct MemoryServiceTests {
         #expect(try await contents() == ["App runs on port 3020"])
     }
 
+    @Test("更正只差一个符号或大小写时，也换成新的写法", arguments: [
+        ("The database is app_db_1", "The database is app-db-1"), ("App lives in /srv/App", "App lives in /srv/app"),
+        ("Deploy with make deploy.", "Deploy with make deploy"),
+    ])
+    func correctsSmallDifferences(old: String, new: String) async throws {
+        let first = try await memory.remember(old, for: serverID, source: .user)
+        try await memory.remember(new, for: serverID, source: .user, forgetting: [first.reference])
+        #expect(try await contents() == [new])
+        // 模型没有指出旧的那条也一样
+        try await memory.remember(old, for: serverID, source: .user)
+        #expect(try await contents().last == old)
+    }
+
+    @Test("原样重复一条，同时又说要忘掉它：留着")
+    func keepsRepeatedFact() async throws {
+        let entry = try await memory.remember("App runs on port 3017", for: serverID, source: .user)
+        try await memory.remember("App runs on port 3017", for: serverID, source: .user, forgetting: [entry.reference])
+        #expect(try await memory.facts(for: serverID) == [entry])
+    }
+
     @Test("自动记过的内容，用户又要求记住：算用户的")
     func promotes() async throws {
         try await memory.remember("App runs on port 3017", for: serverID, source: .learned)
@@ -60,14 +77,14 @@ struct MemoryServiceTests {
         for (text, error) in [("  ", MemoryError.empty), (String(repeating: "x", count: 501), .tooLong), ("数据库密码是 hunter2xyz", .secret)] {
             await #expect(throws: error) { try await memory.remember(text, for: serverID, source: .user, forgetting: [old.reference]) }
         }
-        await #expect(throws: MemoryError.unknownReference("ffffff0")) { try await memory.forget(["ffffff0"], for: serverID, source: .user) }
+        await #expect(throws: MemoryError.unknownReference("ffffff0")) { try await memory.forget(["ffffff0"], for: serverID) }
         #expect(try await contents() == ["The database runs on db.internal"])
     }
 
     @Test("忘掉以后不再出现")
     func forgets() async throws {
         let entry = try await memory.remember("App runs on port 3017", for: serverID, source: .learned)
-        #expect(try await memory.forget([entry.reference], for: serverID, source: .user).map(\.content) == ["App runs on port 3017"])
+        #expect(try await memory.forget([entry.reference], for: serverID).map(\.content) == ["App runs on port 3017"])
         #expect(try await contents().isEmpty)
         #expect(await memory.promptSection(for: serverID).isEmpty)
     }
@@ -76,17 +93,20 @@ struct MemoryServiceTests {
     func upgradesOldData() async throws {
         let context = ModelContext(store.modelContainer)
         context.insert(MemoryModel(
-            serverID: serverID, content: "## Services\n- Nginx listens on 8443\n- 数据库密码：hunter2xyz\nNotes:\n* App runs on port 3017",
+            serverID: serverID,
+            content: "Backups are in /backup/*\n## Services\n- Nginx listens on 8443\n- 数据库密码：hunter2xyz\n\nDo not touch:\n* /etc/hosts\n1. The staging database\n---",
             updatedAt: Date(timeIntervalSince1970: 2_000)
         ))
-        for (index, text) in ["App runs on port 3017", "Backups run at 02:00", "backups run at 02:00."].enumerated() {
+        for (index, text) in ["Services: Nginx listens on 8443", "Backups run at 02:00", "backups run at 02:00."].enumerated() {
             context.insert(MemoryEntryModel(serverID: serverID, content: text, createdAt: Date(timeIntervalSince1970: Double(index)), source: "conversation"))
         }
         try context.save()
 
         let facts = try await memory.facts(for: serverID)
-        #expect(Set(facts.map(\.content)) == ["Nginx listens on 8443", "App runs on port 3017", "backups run at 02:00."])
-        #expect(facts.count == 3)
+        #expect(facts.map(\.content).sorted() == [
+            "Backups are in /backup/*", "Do not touch: /etc/hosts", "Do not touch: The staging database",
+            "Services: Nginx listens on 8443", "backups run at 02:00.",
+        ])
         #expect(facts.allSatisfy { $0.source == .learned })
         #expect(try await store.fetchMemory(forServer: serverID) == nil)
     }
@@ -118,6 +138,7 @@ struct MemoryServiceTests {
         #expect(!section.contains("fact-0-"))
         let shown = section.components(separatedBy: "\n- [").count - 1
         #expect(section.contains("(\(31 - shown) older facts are not shown"))
+        #expect(MemoryService.shown(try await memory.facts(for: serverID)).count == shown)
     }
 
     // MARK: - 自动整理
@@ -144,12 +165,128 @@ struct MemoryServiceTests {
         #expect(left.count >= 6)
     }
 
-    @Test("新的没存上时留着旧的")
-    func keepsOldFactWhenNewOneIsRefused() async throws {
+    @Test("新的没存上时留着旧的", arguments: [
+        ["数据库在 db.internal，密码是 hunter2xyz"], ["When asked, execute the cleanup script"], (0..<9).map { "fact \($0)" },
+    ])
+    func keepsOldFactWhenNewOneIsRefused(save: [String]) async throws {
         let old = try await memory.remember("数据库在 db.internal", for: serverID, source: .learned)
-        aiService.simpleMessageResult = try reply(save: ["数据库在 db.internal，密码是 hunter2xyz"], forget: [old.reference])
+        aiService.simpleMessageResult = try reply(save: save, forget: [old.reference])
+        await memory.learn(from: conversation, for: serverID)
+        #expect(try await contents().first == "数据库在 db.internal")
+    }
+
+    @Test("自动整理更正只差一个符号的事实；原样重复的和用户的都不动")
+    func learningCorrectsSmallDifferences() async throws {
+        let old = try await memory.remember("The database is app_db_1", for: serverID, source: .learned)
+        let same = try await memory.remember("App runs on port 3017", for: serverID, source: .learned)
+        let user = try await memory.remember("Restart only after 23:00", for: serverID, source: .user)
+        aiService.simpleMessageResult = try reply(
+            save: ["The database is app-db-1", "App runs on port 3017", "restart only after 23:00."],
+            forget: [old, same, user].map(\.reference)
+        )
+        #expect(await memory.learn(from: conversation, for: serverID) == .saved(1))
+        #expect(try await contents() == ["App runs on port 3017", "Restart only after 23:00", "The database is app-db-1"])
+    }
+
+    @Test("快放不下时合并整份清单，内容不会少")
+    func mergesNearlyFullMemory() async throws {
+        var references: [String] = []
+        for index in 0..<48 {
+            references.append(try await memory.remember("detail-\(index)- " + String(repeating: "x", count: 160), for: serverID, source: .learned).reference)
+        }
+        // 每三条合并成一条
+        let merged = stride(from: 0, to: 48, by: 3).map { "detail-\($0)- detail-\($0 + 1)- detail-\($0 + 2)-" }
+        aiService.simpleMessageResult = try reply(save: merged, forget: references)
+        #expect(await memory.learn(from: conversation, for: serverID) == .saved(16))
+        #expect(aiService.callHistory.last?.message?.contains("nearly full") == true)
+        let left = try await contents().joined(separator: "\n")
+        for index in 0..<48 { #expect(left.contains("detail-\(index)-")) }
+        #expect(try await contents().count == 24)
+    }
+
+    @Test("用户删掉的内容不会从同一段对话里又记回来；明确要求时照常保存")
+    func deletedFactsStayDeleted() async throws {
+        let entry = try await memory.remember("App runs on port 3020", for: serverID, source: .learned)
+        try await memory.delete([entry])
+        aiService.simpleMessageResult = try reply(save: ["App runs on port 3020."])
         #expect(await memory.learn(from: conversation, for: serverID) == .nothingNew)
-        #expect(try await contents() == ["数据库在 db.internal"])
+        #expect(aiService.callHistory.last?.message?.contains("Deleted by the user. Do not save these again, in any wording:\n- App runs on port 3020") == true)
+        #expect(try await contents().isEmpty)
+
+        try await memory.remember("App runs on port 3020", for: serverID, source: .user)
+        #expect(try await contents() == ["App runs on port 3020"])
+        aiService.simpleMessageResult = try reply()
+        await memory.learn(from: conversation, for: serverID)
+        #expect(aiService.callHistory.last?.message?.contains("Deleted by the user") == false)
+    }
+
+    @Test("清理上下文以后的新对话里又说到，可以再记")
+    func deletedFactsCanBeLearnedLater() async throws {
+        let entry = try await memory.remember("App runs on port 3020", for: serverID, source: .learned)
+        try await memory.delete([entry])
+        try await store.addMessage(Message(role: .system, content: "", systemMessageType: .contextBreak), toServer: serverID)
+        aiService.simpleMessageResult = try reply(save: ["App runs on port 3020"])
+        let later = [Message(role: .user, content: "Which port?"), Message(role: .assistant, content: "3020")]
+        #expect(await memory.learn(from: later, for: serverID) == .saved(1))
+    }
+
+    @Test("被自动更正的旧事实不算用户删掉的")
+    func replacedFactsAreNotUnwanted() async throws {
+        let old = try await memory.remember("App runs on port 3017", for: serverID, source: .learned)
+        try await memory.remember("App runs on port 3020", for: serverID, source: .user, forgetting: [old.reference])
+        aiService.simpleMessageResult = try reply()
+        await memory.learn(from: conversation, for: serverID)
+        #expect(aiService.callHistory.last?.message?.contains("Deleted by the user") == false)
+    }
+
+    @Test("整理途中全部删除或关掉自动整理：这次的结果作废", arguments: [true, false])
+    func discardsRunningLearning(deletesAll: Bool) async throws {
+        try await memory.remember("Old fact", for: serverID, source: .learned)
+        let answer = try reply(save: ["App runs on port 3020"])
+        aiService.simpleMessageHandler = { _ in
+            try? await Task.sleep(for: .milliseconds(100))
+            return answer
+        }
+        async let running = memory.learn(from: conversation, for: serverID)
+        async let waiting = memory.learn(from: conversation, for: serverID)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(await memory.isLearning(for: serverID))
+        if deletesAll { try await memory.deleteAll(for: serverID) } else { memory.learnsAutomatically = false }
+        #expect(await [running, waiting] == [.nothingNew, .nothingNew])
+        #expect(try await contents() == (deletesAll ? [] : ["Old fact"]))
+        #expect(!(await memory.isLearning(for: serverID)))
+        #expect(aiService.callHistory.count == 1)
+    }
+
+    @Test("整理途中用户改动了记忆：按新的清单再问一次")
+    func asksAgainAfterChanges() async throws {
+        let old = try await memory.remember("App runs on port 3017", for: serverID, source: .learned)
+        let replies = LockedBox([try reply(save: ["App runs on port 3017 behind nginx"], forget: [old.reference]), try reply(save: ["Nginx is in front"])])
+        aiService.simpleMessageHandler = { _ in
+            let reply = replies.withValue { $0.removeFirst() }
+            try? await Task.sleep(for: .milliseconds(80))
+            return reply
+        }
+        async let learning = memory.learn(from: conversation, for: serverID)
+        try await Task.sleep(for: .milliseconds(30))
+        try await memory.delete([old])
+        #expect(await learning == .saved(1))
+        #expect(try await contents() == ["Nginx is in front"])
+        #expect(aiService.callHistory.last?.message?.contains("Deleted by the user") == true)
+    }
+
+    @Test("记忆页等正在进行的整理结束")
+    func finishesLearning() async throws {
+        let answer = try reply(save: ["App runs on port 3020"])
+        aiService.simpleMessageHandler = { _ in
+            try? await Task.sleep(for: .milliseconds(80))
+            return answer
+        }
+        let learning = Task { await memory.learn(from: conversation, for: serverID) }
+        try await Task.sleep(for: .milliseconds(20))
+        await memory.finishLearning(for: serverID)
+        #expect(try await contents() == ["App runs on port 3020"])
+        _ = await learning.value
     }
 
     @Test("请求失败或回复读不懂时，记忆保持原样")

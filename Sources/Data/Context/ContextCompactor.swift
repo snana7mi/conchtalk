@@ -22,12 +22,14 @@ actor ContextCompactor {
     ///   - messages: 当前历史，调用方已去掉上下文断点之前的部分。
     ///   - budget: 上下文预算。
     ///   - mustShrink: 不压缩就无法继续时为 true：写不出交接说明也要删掉较早的对话。
+    ///   - writesNote: 刚刚已经写失败过时为 false，不用再等一遍。
     /// - Returns: 压缩后的历史，写成了交接说明时它是第一条；没有可以压缩的内容，或交接说明没写成而又不是必须压缩时为 nil。
     func compact(
         serverID: UUID,
         messages: [Message],
         budget: ContextBudget,
-        mustShrink: Bool = false
+        mustShrink: Bool = false,
+        writesNote: Bool = true
     ) async -> [Message]? {
         let split = splitIndex(in: messages, keepingTokens: budget.reserve)
         let old = Array(messages[..<split])
@@ -35,7 +37,7 @@ actor ContextCompactor {
         guard old.contains(where: { $0.role != .user && $0.systemMessageType != .aiContext }) else { return nil }
 
         let replacement: [Message]
-        if let summary = await summary(of: old, budget: budget) {
+        if writesNote, let summary = await summary(of: old, budget: budget) {
             var note = Message(role: .system, content: "\(Message.handoffNoteHeading)\n\(summary)", systemMessageType: .aiContext)
             // 聊天记录按时间排序，说明要紧跟在它代替的最后一条后面
             note.timestamp = Date(timeIntervalSinceReferenceDate: messages[split - 1].timestamp.timeIntervalSinceReferenceDate.nextUp)

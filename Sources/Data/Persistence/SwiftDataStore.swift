@@ -214,6 +214,44 @@ actor SwiftDataStore {
         }
     }
 
+    /// 把排队等候的消息移到聊天记录最后，彼此的先后不变。
+    /// 它们在上一个任务执行途中发出，执行却在那之后；不移动的话，它们会夹在上一个任务的步骤中间，
+    /// 并且落到后来写的交接说明之前，以后的对话就看不到了。
+    func moveMessagesToEnd(_ messageIDs: [UUID], forServer serverID: UUID) throws {
+        guard !messageIDs.isEmpty else { return }
+        let sid = serverID
+        var latest = FetchDescriptor<MessageModel>(
+            predicate: #Predicate { $0.serverID == sid && $0.isDeleted == false && !messageIDs.contains($0.id) },
+            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+        )
+        latest.fetchLimit = 1
+        // 手机的时间可能往回调过，所以不能只用现在的时间
+        let end = max(Date(), try modelContext.fetch(latest).first?.timestamp ?? .distantPast)
+        let moved = try modelContext.fetch(FetchDescriptor<MessageModel>(
+            predicate: #Predicate { messageIDs.contains($0.id) && $0.isDeleted == false }
+        ))
+        for message in moved {
+            guard let position = messageIDs.firstIndex(of: message.id) else { continue }
+            message.timestamp = end.addingTimeInterval(Double(position + 1) / 1_000)
+            message.modifiedAt = Date()
+        }
+        try modelContext.save()
+    }
+
+    /// 某个时间之前最近一次清理上下文的时间，也就是那段对话的开头。
+    func contextBreakDate(before date: Date, forServer serverID: UUID) throws -> Date? {
+        let sid = serverID
+        let contextBreak = Message.SystemMessageType.contextBreak.rawValue
+        var descriptor = FetchDescriptor<MessageModel>(
+            predicate: #Predicate {
+                $0.serverID == sid && $0.isDeleted == false && $0.systemMessageTypeRaw == contextBreak && $0.timestamp < date
+            },
+            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+        )
+        descriptor.fetchLimit = 1
+        return try modelContext.fetch(descriptor).first?.timestamp
+    }
+
     /// 查询指定服务器的消息列表，按时间戳升序排列。
     /// - Parameters:
     ///   - serverID: 服务器标识。
@@ -523,9 +561,11 @@ actor SwiftDataStore {
     }
 
     /// 删除指定 ID 的记忆条目。
-    /// - Parameter entryIDs: 待删除的记忆条目 ID 数组。
+    /// - Parameters:
+    ///   - entryIDs: 待删除的记忆条目 ID 数组。
+    ///   - byUser: 用户不想要这条内容，而不是它被新的取代了。
     /// - Throws: SwiftData 查询/保存失败时抛出。
-    func deleteMemoryEntries(_ entryIDs: [UUID]) async throws {
+    func deleteMemoryEntries(_ entryIDs: [UUID], byUser: Bool = false) async throws {
         guard !entryIDs.isEmpty else { return }
         let descriptor = FetchDescriptor<MemoryEntryModel>(
             predicate: #Predicate { entryIDs.contains($0.id) && $0.isDeleted == false }
@@ -533,11 +573,22 @@ actor SwiftDataStore {
         let models = try modelContext.fetch(descriptor)
         for model in models {
             model.isDeleted = true
+            model.isUnwanted = byUser
             model.modifiedAt = Date()
         }
         if !models.isEmpty {
             try modelContext.save()
         }
+    }
+
+    /// 用户在某个时间之后删掉的记忆，先删掉的在前。
+    func fetchUnwantedMemoryEntries(forServer serverID: UUID, since date: Date) throws -> [MemoryEntry] {
+        let sid = serverID
+        let descriptor = FetchDescriptor<MemoryEntryModel>(
+            predicate: #Predicate { $0.serverID == sid && $0.isDeleted == true && $0.modifiedAt >= date },
+            sortBy: [SortDescriptor(\.modifiedAt)]
+        )
+        return try modelContext.fetch(descriptor).filter(\.isUnwanted).map { $0.toDomain() }
     }
 
     // MARK: - Approval Rules

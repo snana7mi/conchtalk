@@ -237,7 +237,10 @@ struct ChatViewModelTaskFlowTests {
         let server = TestFixtures.makeServer()
         let viewModel = ChatViewModelTestSupport.makeViewModel(server: server, store: store)
         let loading = TestFixtures.makeMessage(role: .assistant, content: "", isLoading: true)
-        viewModel.messages = [TestFixtures.makeMessage(role: .user, content: "q"), loading]
+        // 排队的消息一直在最后
+        let waiting = TestFixtures.makeMessage(role: .user, content: "next question")
+        viewModel.messages = [TestFixtures.makeMessage(role: .user, content: "q"), loading, waiting]
+        viewModel.markAsQueued(waiting.id)
         viewModel.attachObserver()
 
         func push(_ message: ConchTalk.Message, steps: [ActiveToolStep]) {
@@ -251,18 +254,61 @@ struct ChatViewModelTaskFlowTests {
         // 说完一段话，后面还有步骤
         let text = TestFixtures.makeMessage(role: .assistant, content: "Let me check.")
         push(text, steps: [ActiveToolStep(call: TestFixtures.makeToolCall())])
-        #expect(viewModel.messages.map(\.id).suffix(2) == [text.id, loading.id])
+        #expect(viewModel.messages.map(\.id).suffix(3) == [text.id, loading.id, waiting.id])
 
         // 步骤结束，模型还会继续
         let step = TestFixtures.makeMessage(role: .command, toolCall: TestFixtures.makeToolCall())
         push(step, steps: [])
-        #expect(viewModel.messages.map(\.id).suffix(2) == [step.id, loading.id])
+        #expect(viewModel.messages.map(\.id).suffix(3) == [step.id, loading.id, waiting.id])
 
         // 最后的回复后面没有步骤，加载行消失
         let answer = TestFixtures.makeMessage(role: .assistant, content: "All good.")
         push(answer, steps: [])
-        #expect(viewModel.messages.last?.id == answer.id)
+        #expect(viewModel.messages.map(\.id).suffix(2) == [answer.id, waiting.id])
         #expect(!viewModel.messages.contains { $0.isLoading })
+    }
+
+    @Test("排队的消息轮到时，在它下面显示进行中的回复，还没轮到的仍在最后")
+    func queuedMessageShowsProgress() async throws {
+        let store = try ChatViewModelTestSupport.makeInMemoryStore()
+        let server = TestFixtures.makeServer()
+        try await store.saveServer(server)
+        let aiService = MockAIService()
+        aiService.streamingResponses = ["A", "B", "C"].map { [.content("answer \($0)"), .done] }
+        let allowedReplies = LockedBox(0)
+        aiService.streamingGate = { index in
+            while allowedReplies.value <= index { try? await Task.sleep(for: .milliseconds(5)) }
+        }
+        let viewModel = ChatViewModelTestSupport.makeViewModel(server: server, store: store, aiService: aiService)
+        viewModel.sshManager.registerClientForTesting(serverID: server.id, client: NIOSSHClient())
+        func rows() -> [String] { viewModel.messages.map { $0.isLoading ? "…" : $0.content } }
+
+        for text in ["A", "B", "C"] {
+            viewModel.inputText = text
+            viewModel.sendMessage()
+        }
+        try await waitUntil {
+            aiService.callCount("sendMessageStreaming") == 1 && viewModel.taskCoordinator.taskQueue.count(for: server.id) == 2
+        }
+        #expect(rows() == ["A", "…", "B", "C"])
+
+        // B 开始执行，模型还没有回复
+        allowedReplies.set(1)
+        try await waitUntil { aiService.callCount("sendMessageStreaming") == 2 && rows().contains("…") }
+        let expected = ["A", "answer A", "B", "…", "C"]
+        #expect(rows() == expected)
+        #expect(viewModel.isProcessing && viewModel.isStreaming)
+        #expect(viewModel.queuedMessageIDs.count == 1)
+
+        // 离开聊天再回来也一样
+        viewModel.detachObserver()
+        await viewModel.loadMessages()
+        viewModel.attachObserver()
+        #expect(rows() == expected)
+
+        allowedReplies.set(3)
+        try await waitUntil { viewModel.canTriggerContextBreak }
+        #expect(rows() == ["A", "answer A", "B", "answer B", "C", "answer C"])
     }
 
     @Test("syncAfterTaskCompletion 清除不在队列中的排队标记")
@@ -474,11 +520,15 @@ struct ChatViewModelTaskFlowTests {
         let viewModel = ChatViewModelTestSupport.makeViewModel(server: server, store: store, aiService: aiService)
         await viewModel.loadMessages()
         #expect(viewModel.hasOlderMessages)
+        // 第一次没有成功，点按重试
+        aiService.simpleMessageError = AIServiceError.invalidResponse
         await viewModel.triggerContextBreak()
-        try await waitUntil { viewModel.savedFacts != nil }
+        let breakID = try #require(viewModel.messages.last?.id)
+        try await waitUntil { viewModel.learningResults[breakID] == .failed }
+        aiService.simpleMessageError = nil
+        await viewModel.learn(beforeBreak: breakID)
 
-        #expect(viewModel.savedFacts?.count == 1)
-        #expect(viewModel.savedFacts?.breakID == viewModel.messages.last?.id)
+        #expect(viewModel.learningResults == [breakID: .saved(1)])
         let prompt = try #require(aiService.callHistory.last?.message)
         #expect(prompt.contains("message-0-") && prompt.contains("message-119-"))
         #expect(await viewModel.memoryService.promptSection(for: server.id).contains("App runs on port 3017"))

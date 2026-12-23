@@ -18,6 +18,7 @@ final class MockSSHClient: SSHClientProtocol, @unchecked Sendable {
 
     // MARK: - 可配置行为
 
+    var serverID: UUID?
     var connectError: Error?
     var executeResult: String = ""
     var executeResults: [String] = []

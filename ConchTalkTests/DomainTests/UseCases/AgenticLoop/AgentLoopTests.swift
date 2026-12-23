@@ -326,6 +326,36 @@ struct AgentLoopTests {
         }
     }
 
+    @Test("缩短以后仍然太长：删掉较早的对话再试一次，写失败过的交接说明不再请求")
+    func shrinksTwiceAfterOverflow() async throws {
+        let overflow = AIServiceError.apiError(statusCode: 413, message: "too large")
+        ai.streamingResponses = [[.error(overflow)], [.error(overflow)], reply(text: "ok")]
+        ai.simpleMessageResult = " "
+        let useCase = makeUseCase()
+        useCase.contextCompactor = ContextCompactor(aiService: ai, memoryService: nil)
+        useCase.maxContextTokens = 40_000
+        let history = longHistory(results: 11, oldestLength: 20_000)
+        let messages = try await useCase.execute(userMessage: "go", conversationHistory: history, serverContext: "")
+
+        #expect(messages.last?.content == "ok")
+        #expect(ai.callCount("sendSimpleMessage") == 1)
+        let last = try #require(ai.callHistory.last?.history)
+        #expect(last.contains { $0.content.contains("could not be summarised") })
+        #expect(last.contains { $0.content == "earlier" })
+        #expect(last.count < history.count)
+    }
+
+    @Test("空间用完、交接说明又写不成时，每次请求前只试一遍")
+    func asksForNoteOnce() async throws {
+        ai.streamingResponses = [reply(text: "ok")]
+        ai.simpleMessageResult = " "
+        let useCase = makeUseCase()
+        useCase.contextCompactor = ContextCompactor(aiService: ai, memoryService: nil)
+        useCase.maxContextTokens = 8_000
+        _ = try await useCase.execute(userMessage: "go", conversationHistory: longHistory(results: 11), serverContext: "")
+        #expect(ai.callCount("sendSimpleMessage") == 1)
+    }
+
     @Test("没有可以缩短的内容时，把错误告诉用户")
     func overflowWithNothingToShorten() async throws {
         ai.streamingResponses = [[.error(AIServiceError.apiError(statusCode: 413, message: "too large"))], reply(text: "ok")]

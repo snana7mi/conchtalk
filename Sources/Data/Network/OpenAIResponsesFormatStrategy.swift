@@ -142,8 +142,11 @@ nonisolated struct OpenAIResponsesFormatStrategy: APIFormatStrategy {
 
     func parseNonStreamingContent(from data: Data) throws -> String {
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-        let text = Self.outputText(of: json?["output"] as? [[String: Any]] ?? []).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { throw AIServiceError.invalidResponse }
+        let items = json?["output"] as? [[String: Any]] ?? []
+        let isRefusal = items.contains { ($0["content"] as? [[String: Any]])?.contains { $0["refusal"] != nil } == true }
+        let text = Self.outputText(of: items).trimmingCharacters(in: .whitespacesAndNewlines)
+        // 没写完或者拒绝回答的回复不能当成结果
+        guard json?["status"] as? String != "incomplete", !isRefusal, !text.isEmpty else { throw AIServiceError.invalidResponse }
         return text
     }
 

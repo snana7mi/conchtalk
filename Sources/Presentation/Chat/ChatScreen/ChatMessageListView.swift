@@ -300,8 +300,9 @@ struct ChatMessageListView: View {
                     if message.systemMessageType == .contextBreak {
                         ContextBreakView(
                             timestamp: message.timestamp,
-                            savedFacts: viewModel.savedFacts.map { $0.breakID == message.id ? $0.count : 0 } ?? 0,
-                            onShowMemory: onShowMemory
+                            learningResult: viewModel.learningResults[message.id] ?? .nothingNew,
+                            onShowMemory: onShowMemory,
+                            onRetryLearning: { Task { await viewModel.learn(beforeBreak: message.id) } }
                         )
                             .id(message.id)
                     } else {

@@ -11,7 +11,7 @@ final class MemoryEntryModel {
     var serverID: UUID
     /// 记忆内容文本。
     var content: String
-    /// 1.1.0 用来检索的标签和实体。现在不用了，留着是为了不改动已有数据库的结构。
+    /// 1.1.0 用来检索的标签和实体，现在不再检索。留着是为了不改动已有数据库的结构，`tags` 改作 `isUnwanted` 的存放处。
     var tags: [String]
     var entities: [String]
     /// 创建时间。
@@ -37,6 +37,14 @@ final class MemoryEntryModel {
         self.createdAt = createdAt
         self.source = source
     }
+
+    /// 用户删掉的内容。那段对话里可能还说到它，自动整理时不能再记回来。
+    var isUnwanted: Bool {
+        get { tags == [Self.unwantedTag] }
+        set { tags = newValue ? [Self.unwantedTag] : [] }
+    }
+
+    private static let unwantedTag = "deleted-by-user"
 
     /// 转换为领域层 `MemoryEntry` 实体。
     func toDomain() -> MemoryEntry {

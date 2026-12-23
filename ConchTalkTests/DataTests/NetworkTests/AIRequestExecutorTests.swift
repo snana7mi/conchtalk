@@ -295,6 +295,53 @@ struct AIRequestExecutorTests {
         #expect(api.requests.count == 1)
     }
 
+    @Test("后台请求：没写完或者被拦下的回复不当成结果，也不重发", arguments: [
+        (APIFormat.openAI, #"{"choices":[{"finish_reason":"length","message":{"content":"half"}}]}"#),
+        (.openAI, #"{"choices":[{"finish_reason":"content_filter","message":{"content":"half"}}]}"#),
+        (.openAIResponses, #"{"status":"incomplete","output":[{"type":"message","content":[{"type":"output_text","text":"half"}]}]}"#),
+        (.openAIResponses, #"{"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"I can't help."}]}]}"#),
+        (.anthropic, #"{"stop_reason":"max_tokens","content":[{"type":"text","text":"half"}]}"#),
+        (.anthropic, #"{"stop_reason":"refusal","content":[{"type":"text","text":"half"}]}"#),
+        (.gemini, #"{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"half"}]}}]}"#),
+        (.gemini, #"{"candidates":[{"finishReason":"SAFETY","content":{"parts":[{"text":"half"}]}}]}"#),
+    ])
+    func completeRejectsUnfinishedReplies(format: APIFormat, body: String) async {
+        let api = ScriptedAPI([.http(body: body), .http(body: body)])
+        await #expect(throws: AIServiceError.self) {
+            try await AIRequestExecutor(session: api.session).complete(makeRequest(strategy: strategy(for: format)), maxTokens: 10)
+        }
+        #expect(api.requests.count == 1)
+    }
+
+    @Test("后台请求：正常结束的回复照常使用", arguments: [
+        (APIFormat.openAI, #"{"choices":[{"finish_reason":"stop","message":{"content":"done"}}]}"#),
+        (.openAIResponses, #"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}"#),
+        (.anthropic, #"{"stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}"#),
+        (.gemini, #"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"done"}]}}]}"#),
+    ])
+    func completeAcceptsFinishedReplies(format: APIFormat, body: String) async throws {
+        let api = ScriptedAPI([.http(body: body)])
+        #expect(try await AIRequestExecutor(session: api.session).complete(makeRequest(strategy: strategy(for: format)), maxTokens: 10) == "done")
+    }
+
+    private func strategy(for format: APIFormat) -> any APIFormatStrategy {
+        switch format {
+        case .openAI: OpenAIFormatStrategy()
+        case .openAIResponses: OpenAIResponsesFormatStrategy()
+        case .anthropic: AnthropicFormatStrategy()
+        case .gemini: GeminiFormatStrategy()
+        }
+    }
+
+    @Test("写在正文开头的思考要去掉；正文里提到的标记保留", arguments: [
+        ("<think>hm {\"save\": []}</think>\n\nanswer", "answer"), ("hm</think>answer", "answer"),
+        ("Use the <think>…</think> tags", "Use the <think>…</think> tags"), ("answer", "answer"),
+    ])
+    func dropsInlineThinking(content: String, expected: String) throws {
+        let body = try JSONSerialization.data(withJSONObject: ["choices": [["finish_reason": "stop", "message": ["content": content]]]])
+        #expect(try OpenAIFormatStrategy().parseNonStreamingContent(from: body) == expected)
+    }
+
     @Test("从错误说明判断推理内容该补上还是去掉", arguments: [
         ("Missing reasoning_content in messages", ReasoningHint.add),
         ("Missing thinking block", .add),

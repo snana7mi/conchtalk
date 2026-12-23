@@ -56,6 +56,42 @@ struct SwiftDataStoreTests {
         #expect(messages.count == 1)
     }
 
+    @Test("排队的消息移到最后：不会落在交接说明前面，手机时间往回调过也一样", arguments: [-100, 3_600])
+    func movesMessagesToEnd(offset: TimeInterval) async throws {
+        let (store, _) = try makeInMemoryStore()
+        let serverID = UUID()
+        let start = Date(timeIntervalSinceNow: offset)
+        func message(_ content: String, _ seconds: Double, role: Message.MessageRole = .user, type: Message.SystemMessageType? = nil) -> Message {
+            Message(role: role, content: content, timestamp: start.addingTimeInterval(seconds), systemMessageType: type)
+        }
+        let (first, second) = (message("second question", 1), message("third question", 2))
+        let note = message("\(Message.handoffNoteHeading)\nNOTE", 3, role: .system, type: .aiContext)
+        try await store.addMessages([message("question", 0), first, second, note, message("answer", 4, role: .assistant)], toServer: serverID)
+
+        try await store.moveMessagesToEnd([first.id, second.id], forServer: serverID)
+        let messages = try await store.fetchMessages(forServer: serverID)
+        #expect(messages.map(\.content) == ["question", note.content, "answer", "second question", "third question"])
+        #expect(ExecuteNaturalLanguageCommandUseCase.currentContext(in: messages).map(\.id).suffix(2) == [first.id, second.id])
+
+        // 不会动别的服务器，也不会因为没有排队的消息而出错
+        try await store.moveMessagesToEnd([], forServer: serverID)
+        #expect(try await store.fetchMessages(forServer: serverID).map(\.id) == messages.map(\.id))
+    }
+
+    @Test("找到某个时间之前最近一次清理上下文")
+    func contextBreakDate() async throws {
+        let (store, _) = try makeInMemoryStore()
+        let serverID = UUID()
+        let start = Date(timeIntervalSince1970: 1_000)
+        try await store.addMessages((0..<3).map {
+            Message(role: .system, content: "", timestamp: start.addingTimeInterval(Double($0) * 10), systemMessageType: $0 == 1 ? .info : .contextBreak)
+        }, toServer: serverID)
+        #expect(try await store.contextBreakDate(before: start, forServer: serverID) == nil)
+        #expect(try await store.contextBreakDate(before: start.addingTimeInterval(20), forServer: serverID) == start)
+        #expect(try await store.contextBreakDate(before: start.addingTimeInterval(21), forServer: serverID) == start.addingTimeInterval(20))
+        #expect(try await store.contextBreakDate(before: start.addingTimeInterval(21), forServer: UUID()) == nil)
+    }
+
     @Test("deleteMessage 软删除单条消息，本地维护可物理清理")
     func deleteMessageSoftDeletesAndCanBePurgedLocally() async throws {
         let (store, container) = try makeInMemoryStore()
