@@ -33,7 +33,7 @@ struct PCCTranscriptMapperTests {
         }
         #expect(promptText.content == "check disk")
 
-        let calls = PCCTranscriptMapper.lastToolCalls(in: entries)
+        let calls = PCCTranscriptMapper.toolCalls(in: entries)
         #expect(calls.map(\.id) == ["call_1"])
         #expect(calls.first?.toolName == "execute_ssh_command")
 

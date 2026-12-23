@@ -82,12 +82,11 @@ nonisolated enum PCCTranscriptMapper {
         }
     }
 
-    /// 取 transcript 中最后一组工具调用（会话因拦截工具执行而中断时即为本轮调用）。
-    static func lastToolCalls(in entries: some Collection<Transcript.Entry>) -> [Transcript.ToolCall] {
-        for entry in entries.reversed() {
-            if case .toolCalls(let calls) = entry { return Array(calls) }
+    /// 条目里的全部工具调用。一次回复可能分成几组发起。
+    static func toolCalls(in entries: some Collection<Transcript.Entry>) -> [Transcript.ToolCall] {
+        entries.flatMap { entry -> [Transcript.ToolCall] in
+            if case .toolCalls(let calls) = entry { Array(calls) } else { [] }
         }
-        return []
     }
 
     /// 汇总条目中的推理文本，用于流式 diff。

@@ -201,10 +201,24 @@ nonisolated final class PCCAIService: AIServiceProtocol, ToolScopableAIService, 
         )
         let session = LanguageModelSession(model: model, tools: tools, transcript: Transcript(entries: entries))
         let thinking = AIThinkingLevel(rawValue: defaults.string(forKey: "aiThinkingLevel") ?? "") ?? .modelDefault
+        await Self.stream(session, prompt: prompt, reasoningLevel: Self.reasoningLevel(for: thinking), to: continuation)
+    }
+
+    /// 发出请求，把会话产出的内容换成 `StreamingDelta`。
+    static func stream(
+        _ session: LanguageModelSession,
+        prompt: String,
+        reasoningLevel: ContextOptions.ReasoningLevel?,
+        to continuation: AsyncStream<StreamingDelta>.Continuation
+    ) async {
+        // 工具被拦下后，会话默认退回请求之前的记录，那里只有以前执行过的调用。
+        // 所以要保留记录，并且只看这次新增的部分。
+        session.transcriptErrorHandlingPolicy = .preserveTranscript
+        let historyCount = session.transcript.count
         let stream = session.streamResponse(
             to: Prompt(prompt),
             options: GenerationOptions(),
-            contextOptions: ContextOptions(reasoningLevel: Self.reasoningLevel(for: thinking))
+            contextOptions: ContextOptions(reasoningLevel: reasoningLevel)
         )
 
         var emittedText = ""
@@ -224,25 +238,23 @@ nonisolated final class PCCAIService: AIServiceProtocol, ToolScopableAIService, 
                 }
                 lastUsage = snapshot.usage
             }
-            yieldUsage(lastUsage, into: continuation)
-            continuation.yield(.done)
         } catch let error as LanguageModelSession.ToolCallError where error.underlyingError is PCCToolInterception {
-            // 模型请求调用工具：从 transcript 取出本轮全部调用，交回上层执行。
-            let calls = PCCTranscriptMapper.lastToolCalls(in: session.transcript)
-            let responseID = UUID().uuidString
-            for call in PCCTranscriptMapper.toolCalls(from: calls, responseID: responseID) {
+            // 模型请求调用工具：取出这次的全部调用，交回上层执行。
+            let calls = PCCTranscriptMapper.toolCalls(in: session.transcript.dropFirst(historyCount))
+            for call in PCCTranscriptMapper.toolCalls(from: calls, responseID: UUID().uuidString) {
                 continuation.yield(.toolCall(call))
             }
-            yieldUsage(lastUsage, into: continuation)
-            continuation.yield(.done)
         } catch is CancellationError {
             return
         } catch {
-            continuation.yield(.error(Self.reported(error)))
+            continuation.yield(.error(reported(error)))
+            return
         }
+        yieldUsage(lastUsage, into: continuation)
+        continuation.yield(.done)
     }
 
-    private func yieldUsage(_ usage: LanguageModelSession.Usage?, into continuation: AsyncStream<StreamingDelta>.Continuation) {
+    private static func yieldUsage(_ usage: LanguageModelSession.Usage?, into continuation: AsyncStream<StreamingDelta>.Continuation) {
         guard let usage else { return }
         continuation.yield(.usage(StreamingTokenUsage(
             inputTokens: usage.input.totalTokenCount,
