@@ -38,10 +38,6 @@ final class ChatViewModel {
     var activeContentText: String = ""
     var isStreaming: Bool = false
     var isReasoningActive: Bool = false
-    /// 流式滚动触发计数器，每次流式回调递增，供 ScrollTriggerView 监听以触发滚动。
-    var streamingScrollTrigger: UInt = 0
-    /// 直连模式流式滚动节流任务，避免每个 chunk 都触发一次 UI 滚动更新。
-    var directStreamScrollTask: Task<Void, Never>?
     /// 正在处理、还没有结果的工具调用。
     var activeSteps: [ActiveToolStep] = []
     /// 与 AI 服务的连接出了问题，正在重试。
@@ -159,7 +155,6 @@ final class ChatViewModel {
     isolated deinit {
         directEventTask?.cancel()
         deferredEnqueueTask?.cancel()
-        directStreamScrollTask?.cancel()
     }
 
     /// 当前会话是否有活跃的后台 AI 任务。
@@ -223,7 +218,6 @@ final class ChatViewModel {
         let result = await memoryService.learn(from: conversation, for: serverID)
         guard result != .nothingNew else { return }
         learningResults[breakID] = result
-        streamingScrollTrigger &+= 1
     }
 
     /// 服务器图标数据（初始化时一次性解析并缓存），用于通知等场景。
@@ -371,8 +365,6 @@ final class ChatViewModel {
         isContextCompressing = false
         agentStreamEvents = []
         isAgentExecuting = false
-        directStreamScrollTask?.cancel()
-        directStreamScrollTask = nil
     }
 
     /// 直连模式执行中插入占位 assistant 消息，让流式事件有渲染载体。还在排队的消息排在它后面。
@@ -381,17 +373,6 @@ final class ChatViewModel {
         let source = directModePresentation.agentName.map { MessageSource.directAgent(agentName: $0) }
         messages.append(Message(role: .assistant, content: "", isLoading: true, source: source))
         arrangeMessages(isReplying: true)
-    }
-
-    /// 节流 direct mode 的滚动触发，避免每个 token 都驱动一次 ScrollView 更新。
-    func scheduleDirectStreamScroll() {
-        guard directStreamScrollTask == nil else { return }
-        directStreamScrollTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(80))
-            guard let self, !Task.isCancelled else { return }
-            self.streamingScrollTrigger &+= 1
-            self.directStreamScrollTask = nil
-        }
     }
 
     /// 从 SwiftData 重新加载当前服务器的全部消息。
@@ -492,13 +473,11 @@ final class ChatViewModel {
             // 排过队的消息轮到时，换掉它等待中的气泡
             arrangeMessages(adding: [msg], isReplying: messages.contains(where: \.isLoading))
             try? await store.addMessage(msg, toServer: serverID)
-            streamingScrollTrigger &+= 1
         case .turnReady(let turn):
             // 进行中的卡片换成保存下来的消息，一次替换，不会闪一下
             arrangeMessages(adding: turn, isReplying: false)
             agentStreamEvents = []
             try? await store.addMessages(turn, toServer: serverID)
-            streamingScrollTrigger &+= 1
         case .lifecycleChanged(let lifecycle):
             // 会话结束了，或者清空上下文后在换新的会话
             if lifecycle != .connected, lifecycle != .executing { returnQueuedDirectMessages() }
@@ -510,16 +489,12 @@ final class ChatViewModel {
             case .connected:
                 isAgentExecuting = false
                 isStreaming = false
-                directStreamScrollTask?.cancel()
-                directStreamScrollTask = nil
                 removeLoadingMessages()
                 sendNextQueuedDirectMessage()
             case .idle:
                 isAgentExecuting = false
                 isStreaming = false
                 isProcessing = false
-                directStreamScrollTask?.cancel()
-                directStreamScrollTask = nil
                 removeLoadingMessages()
                 agentStreamEvents = []
                 directPermissionRequest = nil
@@ -528,7 +503,6 @@ final class ChatViewModel {
             }
         case .streamUpdate(let agentEvent):
             agentStreamEvents.merge(agentEvent)
-            scheduleDirectStreamScroll()
         case .contextSummaryReady(let summary):
             let aiMsg = Message(role: .system, content: summary, systemMessageType: .aiContext)
             messages.append(aiMsg)

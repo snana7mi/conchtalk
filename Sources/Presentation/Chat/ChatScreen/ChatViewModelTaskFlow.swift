@@ -120,7 +120,6 @@ extension ChatViewModel {
 
     /// 注册 TaskExecutionCoordinator 状态观察者，实时接收流式状态推送。
     func attachObserver() {
-        var isFirstSync = true
         taskCoordinator.setObserver(for: serverID, emitCurrent: true) { [weak self] state in
             guard let self else { return }
             self.activeReasoningText = state.activeReasoningText
@@ -147,12 +146,6 @@ extension ChatViewModel {
                 self.arrangeMessages(adding: [intermediateMsg], isReplying: isReplying)
             }
 
-            // 首次同步跳过滚动触发，避免抖动
-            if isFirstSync {
-                isFirstSync = false
-            } else {
-                self.streamingScrollTrigger &+= 1
-            }
             // 审批展示（互斥保护）：审批卡片承载预览/建议规则，按 deadline 自动取消由 coordinator 侧驱动。
             if let request = state.pendingConfirmationRequest {
                 self.pendingConfirmationRequest = request

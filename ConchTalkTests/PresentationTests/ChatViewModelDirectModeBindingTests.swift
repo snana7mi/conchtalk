@@ -256,14 +256,9 @@ struct ChatViewModelDirectModeBindingTests {
         let server = TestFixtures.makeServer()
         let vm = ChatViewModelTestSupport.makeViewModel(server: server, store: store)
 
-        let initialTrigger = vm.streamingScrollTrigger
         await vm.handleDirectSessionEvent(.streamUpdate(.text("hello")))
-        try await waitUntil(timeout: .seconds(5)) {
-            vm.streamingScrollTrigger > initialTrigger
-        }
 
         #expect(vm.agentStreamEvents.count == 1)
-        #expect(vm.streamingScrollTrigger > initialTrigger)
     }
 
     @Test("handleDirectSessionEvent contextSummaryReady 追加 aiContext 消息")

@@ -27,19 +27,12 @@ extension TableAlignment {
 
 /// 将 Markdown 文本拆分为各种块级元素，分别渲染。
 struct MarkdownContentView: View {
+    // 除了原文不存别的：内容没变时，SwiftUI 就不会重新解析和排版
     let content: String
-
-    /// 缓存解析结果，避免每次 body 求值都重新解析
-    private let blocks: [MarkdownBlock]
-
-    init(content: String) {
-        self.content = content
-        self.blocks = MarkdownParser.parse(content)
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+            ForEach(Array(MarkdownParser.parse(content).enumerated()), id: \.offset) { _, block in
                 blockView(block)
             }
         }

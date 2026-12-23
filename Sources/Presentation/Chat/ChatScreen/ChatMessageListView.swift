@@ -39,39 +39,19 @@ private struct StreamingMessageBubbleView: View {
 /// 将实时推理内容的观察范围限制在单独子视图内。
 private struct StreamingThinkingBubbleView: View {
     let viewModel: ChatViewModel
+    let onToggle: () -> Void
 
     var body: some View {
         if !viewModel.activeReasoningText.isEmpty {
             HStack {
                 ThinkingBubbleView(
                     reasoningContent: viewModel.activeReasoningText,
-                    isLiveStreaming: viewModel.isReasoningActive
+                    isLiveStreaming: viewModel.isReasoningActive,
+                    onToggle: onToggle
                 )
                 Spacer(minLength: 60)
             }
         }
-    }
-}
-
-/// 仅监听滚动触发器并在靠近底部时跟随滚动。
-private struct ScrollTriggerView: View {
-    let viewModel: ChatViewModel
-    @Binding var scrollPosition: ScrollPosition
-    let isNearBottom: Bool
-    @State private var debounceTask: Task<Void, Never>?
-
-    var body: some View {
-        Color.clear
-            .frame(width: 0, height: 0)
-            .onChange(of: viewModel.streamingScrollTrigger) {
-                guard isNearBottom else { return }
-                debounceTask?.cancel()
-                debounceTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(100))
-                    guard !Task.isCancelled, isNearBottom else { return }
-                    scrollPosition.scrollTo(edge: .bottom)
-                }
-            }
     }
 }
 
@@ -256,6 +236,71 @@ struct BubbleGestureReducer {
     }
 }
 
+/// 决定聊天列表要不要停在最新消息。
+///
+/// 只有用户自己往上翻才停止跟随。内容变高、键盘弹出时离末尾变远，仍然跟随。
+/// 尺寸一起变的时候不能按位置判断：系统先报告新的高度，过一会儿才报告新的位置。
+@MainActor
+final class ChatListFollower {
+    nonisolated struct Position: Equatable {
+        var offset: CGFloat
+        var contentHeight: CGFloat
+        var visibleHeight: CGFloat
+
+        /// 离末尾还有多远。内容刚变矮、列表还没跟上时是负数。
+        var distanceFromEnd: CGFloat { contentHeight - offset - visibleHeight }
+        /// 离末尾不远也算在末尾，不用滚得分毫不差。
+        var isNearEnd: Bool { distanceFromEnd < 100 }
+    }
+
+    /// 用户拖动列表，或者松手后还在滑行。
+    var isUserScrolling = false
+    private var position: Position?
+    private var settling: Task<Void, Never>?
+
+    /// 列表的位置或尺寸变了。
+    /// - Parameters:
+    ///   - isFollowing: 是否停在最新消息。
+    ///   - isHeld: 内容变高时，系统会不会自己停在末尾。用户翻动过就不会了。
+    ///   - scrollToEnd: 滚到末尾。
+    func update(to new: Position, isFollowing: Binding<Bool>, isHeld: Bool, scrollToEnd: @escaping @MainActor () -> Void) {
+        let old = position ?? new
+        position = new
+        settling?.cancel()
+        let isResized = new.contentHeight != old.contentHeight || new.visibleHeight != old.visibleHeight
+        // 尺寸没变却往上走了，也是用户在翻：点状态栏回到顶部，或者用旁白、键盘翻页
+        if isUserScrolling || (!isResized && new.offset < old.offset) {
+            isFollowing.wrappedValue = new.isNearEnd
+        }
+        guard !isUserScrolling else { return }
+        // 系统自己会停住时不插手，否则点状态栏后刚开始的滚动会被打断
+        if isFollowing.wrappedValue, isResized, new.offset >= old.offset, !isHeld || new.distanceFromEnd < 0 {
+            scrollToEnd()
+        }
+        settling = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(100))
+            guard let self, !Task.isCancelled, !self.isUserScrolling else { return }
+            if !isFollowing.wrappedValue {
+                isFollowing.wrappedValue = new.isNearEnd
+            } else if !isHeld || abs(new.distanceFromEnd) > 1 {
+                // 一次出现很长的回答，或者弹出键盘时，系统不会自己停到末尾。等尺寸不再变了再滚一次
+                scrollToEnd()
+            }
+        }
+    }
+}
+
+extension ChatListFollower.Position {
+    nonisolated init(_ geometry: ScrollGeometry) {
+        // 标题栏压在列表上，containerSize 不含这一段，用它算出来的末尾会差一截
+        self.init(
+            offset: geometry.visibleRect.minY,
+            contentHeight: geometry.contentSize.height,
+            visibleHeight: geometry.visibleRect.height
+        )
+    }
+}
+
 struct ChatMessageListView: View {
     let viewModel: ChatViewModel
     @Binding var isNearBottom: Bool
@@ -265,7 +310,11 @@ struct ChatMessageListView: View {
     var onShowMemory: () -> Void = {}
 
     private static let bubbleRetractDuration: Double = 0.2
+    /// 列表一次画多少条消息。
+    private static let pageSize = 40
     private static let bubbleBurstDuration: TimeInterval = BubblePullInteraction.membraneBurstDuration
+    /// 进出直连模式时背景淡入淡出。不能加在整个列表上，那样滚到末尾时会被动画拉回去。
+    private static let modeAnimation = Animation.spring(response: 0.32, dampingFraction: 0.86)
 
     /// 气泡手势阶段
     @State private var bubblePhase: BubbleGesturePhase = .idle
@@ -279,24 +328,27 @@ struct ChatMessageListView: View {
     @State private var isKeyboardVisible: Bool = false
     /// 正在查看详情的工具步骤。放在列表上，新消息让那一行滚出屏幕时详情不会跟着关闭。
     @State private var openedStep: ToolStep?
-    /// 打开聊天后是否已经滚到最新消息。
-    @State private var hasOpened = false
+    @State private var follower = ChatListFollower()
     /// 使用 ScrollPosition 精确控制滚动锚点，避免 defaultScrollAnchor 在键盘弹出时导致布局跳变。
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
+    /// 离列表顶部不远，该画出更早的消息了。
+    @State private var isNearTop = false
+    /// 点了状态栏等，列表正在自己滚动。
+    @State private var isScrollAnimating = false
+    /// 用户往上翻时，列表从这一条开始画。停在末尾时为 `nil`，只画最新的一页。
+    @State private var firstShownID: UUID?
 
     var body: some View {
+        let shown = shownMessages
         ScrollView {
-            LazyVStack(spacing: Theme.messageSpacing) {
-                // 分页加载触发器
-                if viewModel.hasOlderMessages {
+            // 不用 LazyVStack：它先估算没画出来的行有多高，各行相差很大时会停在空白处
+            VStack(spacing: Theme.messageSpacing) {
+                if shown.startIndex > 0 || viewModel.hasOlderMessages {
                     ProgressView()
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
-                        .task(id: canLoadOlder) {
-                            if canLoadOlder { await loadOlderMessages() }
-                        }
                 }
-                ForEach(viewModel.displayMessages) { message in
+                ForEach(shown) { message in
                     if message.systemMessageType == .contextBreak {
                         ContextBreakView(
                             timestamp: message.timestamp,
@@ -315,7 +367,8 @@ struct ChatMessageListView: View {
                                 ThinkingBubbleView(
                                     reasoningContent: reasoning,
                                     isLiveStreaming: false,
-                                    isCompact: precedesStep
+                                    isCompact: precedesStep,
+                                    onToggle: stayInPlace
                                 )
                                 Spacer(minLength: precedesStep ? 0 : 60)
                             }
@@ -325,7 +378,7 @@ struct ChatMessageListView: View {
                         }
 
                         if message.isLoading && viewModel.isProcessing {
-                            StreamingThinkingBubbleView(viewModel: viewModel)
+                            StreamingThinkingBubbleView(viewModel: viewModel, onToggle: stayInPlace)
                                 .id("live-thinking")
                         }
 
@@ -375,9 +428,10 @@ struct ChatMessageListView: View {
                         }
                     }
                 }
+                // 边距放在每一行上。放在整个列表外面的话，滚到末尾时列表会往左偏掉这段边距
+                .padding(.horizontal, Theme.screenPadding)
             }
             .scrollTargetLayout()
-            .padding(.horizontal, Theme.screenPadding)
             .padding(.vertical, 8)
         }
         .scrollPosition($scrollPosition)
@@ -394,11 +448,14 @@ struct ChatMessageListView: View {
                     handleBubbleDragEnded()
                 }
         )
-        .onScrollGeometryChange(for: Bool.self) { geometry in
-            let distanceFromBottom = geometry.contentSize.height - geometry.contentOffset.y - geometry.containerSize.height
-            return distanceFromBottom < 100
-        } action: { _, newValue in
-            isNearBottom = newValue
+        .onScrollPhaseChange { _, phase, context in
+            // 手指离开时先按停下的位置判断，再算滚动结束
+            updateFollower(to: .init(context.geometry))
+            follower.isUserScrolling = phase == .interacting || phase == .decelerating
+            isScrollAnimating = phase == .animating
+        }
+        .onScrollGeometryChange(for: ChatListFollower.Position.self, of: ChatListFollower.Position.init) { _, position in
+            updateFollower(to: position)
         }
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
             let overscroll = geometry.contentOffset.y + geometry.containerSize.height - geometry.contentSize.height
@@ -422,18 +479,29 @@ struct ChatMessageListView: View {
                 HapticFeedback.bubbleReady()
             }
         }
-        .onChange(of: viewModel.messages.count) { oldCount, _ in
+        .onScrollGeometryChange(for: Bool.self) { $0.visibleRect.minY + $0.contentInsets.top < 100 } action: { isNearTop = $1 }
+        .task(id: needsOlderMessages) {
+            // 补上以后一般就离开顶部了。补得太少就接着补
+            while needsOlderMessages, !Task.isCancelled, await showOlderMessages() {
+                try? await Task.sleep(for: .milliseconds(300))
+            }
+        }
+        .onChange(of: isNearBottom) {
+            guard !isNearBottom else { return }
+            // 用户在往上翻，来了新消息也不能去掉正在看的
+            firstShownID = shownMessages.first?.id
+            // 不是用手指翻的，系统仍以为要停在末尾，内容一变就会拉回去
+            if !scrollPosition.isPositionedByUser { leaveEnd() }
+        }
+        .onChange(of: viewModel.messages.count) {
             if viewModel.isPrependingMessages {
                 // prepend 时不自动滚动，保持当前位置
                 return
             }
-            // 首次加载由 openAtLatestMessage 处理
-            if oldCount > 0, isNearBottom {
-                scrollPosition.scrollTo(edge: .bottom)
+            if isNearBottom {
+                firstShownID = nil
+                scrollToEnd()
             }
-        }
-        .task(id: viewModel.messages.isEmpty) {
-            if !viewModel.messages.isEmpty { await openAtLatestMessage() }
         }
         .onChange(of: viewModel.canTriggerContextBreak) { _, canTrigger in
             if !BubbleGestureReducer.gestureEnabled(
@@ -463,9 +531,6 @@ struct ChatMessageListView: View {
             ToolStepDetailView(step: step)
                 .presentationDetents([.medium, .large])
         }
-        .overlay {
-            ScrollTriggerView(viewModel: viewModel, scrollPosition: $scrollPosition, isNearBottom: isNearBottom)
-        }
         .overlay(alignment: .bottom) {
             if bubblePhase != .idle {
                 BubbleBurstView(state: bubbleDisplayState)
@@ -478,53 +543,85 @@ struct ChatMessageListView: View {
             isKeyboardVisible = false
         }
         .background {
-            if case .directAgent(_, let agentType) = viewModel.directModePresentation.chatMode {
-                DirectModeBackground(agentType: agentType)
-                    .transition(.opacity)
-                    .overlay(alignment: .top) {
-                        LinearGradient(
-                            colors: [
-                                viewModel.directModePresentation.modeColors.accentColor.opacity(0.18),
-                                .clear
-                            ],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                        .frame(height: 180)
-                        .allowsHitTesting(false)
-                    }
+            ZStack {
+                if case .directAgent(_, let agentType) = viewModel.directModePresentation.chatMode {
+                    DirectModeBackground(agentType: agentType)
+                        .transition(.opacity)
+                        .overlay(alignment: .top) {
+                            LinearGradient(
+                                colors: [
+                                    viewModel.directModePresentation.modeColors.accentColor.opacity(0.18),
+                                    .clear
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                            .frame(height: 180)
+                            .allowsHitTesting(false)
+                        }
+                }
             }
+            .animation(Self.modeAnimation, value: viewModel.directModePresentation)
         }
         .overlay {
-            if viewModel.directSessionCoordinator.isConnectingToAgent, let agentType = viewModel.directSessionCoordinator.connectingAgentType {
-                AgentConnectingOverlay(agentType: agentType)
-                .transition(.opacity)
+            ZStack {
+                if viewModel.directSessionCoordinator.isConnectingToAgent, let agentType = viewModel.directSessionCoordinator.connectingAgentType {
+                    AgentConnectingOverlay(agentType: agentType)
+                        .transition(.opacity)
+                }
             }
+            .animation(Self.modeAnimation, value: viewModel.directModePresentation)
         }
-        .animation(.spring(response: 0.32, dampingFraction: 0.86), value: viewModel.directModePresentation)
     }
 
-    /// 打开聊天时滚到最新消息。LazyVStack 边滚边算出各行的真实高度，滚一次到不了底，要多滚几次。
-    private func openAtLatestMessage() async {
-        for _ in 0..<5 {
-            try? await Task.sleep(for: .milliseconds(50))
-            guard !Task.isCancelled else { return }
-            if isDragging { break }
+    private func updateFollower(to position: ChatListFollower.Position) {
+        follower.update(
+            to: position,
+            isFollowing: $isNearBottom,
+            isHeld: scrollPosition.edge == .bottom && !scrollPosition.isPositionedByUser,
+            scrollToEnd: scrollToEnd
+        )
+    }
+
+    /// 直接跳到末尾，不带动画。
+    private func scrollToEnd() {
+        withTransaction(\.disablesAnimations, true) {
             scrollPosition.scrollTo(edge: .bottom)
         }
-        hasOpened = true
     }
 
-    /// 刚打开时列表还在顶部，不算用户在往上翻。
-    private var canLoadOlder: Bool { hasOpened && !isNearBottom }
+    /// 用户展开了一段内容，要从头读起，不能滚到末尾。
+    private func stayInPlace() {
+        isNearBottom = false
+        leaveEnd()
+    }
 
-    /// 加载更早的消息，加载后仍停在原来看到的那一条。
-    private func loadOlderMessages() async {
-        let first = viewModel.displayMessages.first?.id
-        await viewModel.loadOlderMessages()
-        if let first, viewModel.displayMessages.first?.id != first {
-            scrollPosition.scrollTo(id: first, anchor: .top)
-        }
+    /// 不再要求系统停在末尾，列表留在原地。
+    private func leaveEnd() { scrollPosition = ScrollPosition() }
+
+    /// 列表里画出来的消息：从 `firstShownID` 开始，至少有最新的一页。
+    private var shownMessages: ArraySlice<Message> {
+        let messages = viewModel.displayMessages
+        let newestPage = max(0, messages.count - Self.pageSize)
+        let first = firstShownID.flatMap { id in messages.firstIndex { $0.id == id } } ?? newestPage
+        return messages[min(first, newestPage)...]
+    }
+
+    /// 用户翻到了顶部。刚打开时列表也在顶部，不算；列表自己还在滚动时先不补，补了位置会被它盖掉。
+    private var needsOlderMessages: Bool { isNearTop && !isNearBottom && !isScrollAnimating }
+
+    /// 往上多画一页，都画出来了就先从数据库读取。之后仍停在原来看到的那一条。
+    /// - Returns: 有没有更早的消息补上来。
+    private func showOlderMessages() async -> Bool {
+        guard let first = shownMessages.first?.id else { return false }
+        if viewModel.displayMessages.first?.id == first { await viewModel.loadOlderMessages() }
+        // 读取期间用户可能已经翻走了
+        guard needsOlderMessages else { return false }
+        let messages = viewModel.displayMessages
+        guard let index = messages.firstIndex(where: { $0.id == first }), index > 0 else { return false }
+        firstShownID = messages[max(0, index - Self.pageSize)].id
+        scrollPosition.scrollTo(id: first, anchor: .top)
+        return true
     }
 
     private var bubbleDisplayState: BubbleGestureState {

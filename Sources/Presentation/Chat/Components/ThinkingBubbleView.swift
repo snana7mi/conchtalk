@@ -7,6 +7,8 @@ struct ThinkingBubbleView: View {
     let isLiveStreaming: Bool
     /// 工具步骤前的思考：和步骤对齐，只占一小行，不打断步骤列表。
     var isCompact = false
+    /// 用户点了展开或收起。
+    var onToggle: () -> Void = {}
 
     @State private var isExpanded = false
 
@@ -14,6 +16,7 @@ struct ThinkingBubbleView: View {
         VStack(alignment: .leading, spacing: 6) {
             // Header
             Button {
+                onToggle()
                 withAnimation(.easeInOut(duration: 0.2)) {
                     isExpanded.toggle()
                 }
