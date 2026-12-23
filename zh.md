@@ -36,6 +36,7 @@ ConchTalk 当前支持两种工作模式：
    用户必须配置自己的 endpoint、API key 和 model。原生支持四种接口格式：OpenAI 兼容的 Chat Completions、OpenAI Responses、Anthropic Messages、Google Gemini。不存在 ConchTalk 托管的兜底路线。在支持 Apple 智能的 iOS 27 或更高版本设备上，可以用 **Apple 私有云计算**代替 endpoint。
 2. **直连代理模式**
    如果远程服务器上已存在兼容代理，ConchTalk 可以直接通过 SSH 与该代理通信，无需在服务器上安装任何守护进程或中继服务。14 天内重新连接会恢复上一次代理会话（ACP `session/resume` / `session/load`、Claude Code `--resume`、Codex `thread/resume`），清除上下文则开始新会话；ACP 代理上报 `usage_update` 时，直连设置面板会显示代理上下文窗口的占用情况。代理调用工具的步骤在每轮结束后仍留在聊天里，显示方式与 ConchTalk 自己的步骤相同，但不会发给 ConchTalk 自己使用的模型。
+   代理还在工作时发的消息会先排队，每轮结束后发出一条，发出之前可以撤回；会话先结束时，没发出的文字会回到输入框。
 
 当前代码内置支持或可探测的代理（列表非穷举），例如：
 
@@ -196,7 +197,7 @@ Sources/
 - **聊天里的步骤**：agent loop 发出 `ToolStepEvent`，更新 `TaskStreamingStateStore` 里进行中的 `ActiveToolStep`；结束的调用连同 `ToolOutcome` 一起保存。直连代理的工具调用统一成 `AgentToolStep`，保存为同样的消息，两者共用 `ToolStepView` 显示
 - **SSH 执行**：远程命令通过隔离的 exec channel 执行，而不是依赖共享的持久 shell 状态
 - **后台任务管理**：`TaskExecutionCoordinator` 编排任务排队、执行、审批续体和善后处理；`PerServerTaskQueue` 按服务器维度管理 FIFO 队列；`LiveActivityManager` 通过 Live Activity 延长后台运行时间
-- **直连代理模式**：`DirectAgentSession` 会根据代理类型路由到 Claude Code、Codex 或 ACP 代理连接实现
+- **直连代理模式**：`DirectAgentSession` 会根据代理类型路由到 Claude Code、Codex 或 ACP 代理连接实现。每个代理启动时会报告自己的进程号和启动时间，退出直连时只结束这个进程和它启动的进程，不影响用户在同一台服务器上自己运行的代理
 
 ## 平台与技术栈
 

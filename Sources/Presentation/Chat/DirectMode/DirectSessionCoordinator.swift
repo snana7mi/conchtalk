@@ -144,15 +144,18 @@ final class DirectSessionCoordinator {
     }
 
     /// 发送 prompt（同步启动，异步执行）。
-    func sendPrompt(_ text: String) {
+    /// - Parameter messageID: 这条用户消息的 ID。排过队的消息沿用它在聊天里的 ID。
+    /// - Returns: 是否已经发出。代理还在做上一轮，或者会话已经结束时不发。
+    @discardableResult
+    func sendPrompt(_ text: String, messageID: UUID = UUID()) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        guard canSend, let session = directSession, let activeAgent = state.activeAgent else { return }
+        guard !trimmed.isEmpty else { return false }
+        guard canSend, let session = directSession, let activeAgent = state.activeAgent else { return false }
 
         let source = ChatMode.directAgent(agentName: activeAgent.name, agentType: activeAgent.type).toMessageSource
 
         // 发出用户消息事件
-        let userMsg = Message(role: .user, content: trimmed, source: source)
+        let userMsg = Message(id: messageID, role: .user, content: trimmed, source: source)
         eventContinuation.yield(.messageReady(userMsg))
 
         state.accumulatedEvents = []
@@ -193,6 +196,7 @@ final class DirectSessionCoordinator {
                 if isDisconnected { await self.disconnect() }
             }
         }
+        return true
     }
 
     /// 异步版本的 sendPrompt，等待执行完成。

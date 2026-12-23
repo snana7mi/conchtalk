@@ -14,7 +14,7 @@ struct DirectAgentStreamTests {
         try await fixture.connectAccepting()
         let client = try #require(await fixture.manager.getClient(for: fixture.server.id)?.citadelClient)
 
-        // 断开时会按路径结束服务器（这里就是本机）上的代理进程，路径必须是任何进程都不会用到的
+        // 测试服务端会在本机真的执行 App 发来的命令，路径必须是任何进程都不会用到的
         let agent = AgentInfo(type: type, path: "/conchtalk-test/\(UUID().uuidString)/agent", version: nil)
         let coordinator = DirectSessionCoordinator()
         await coordinator.connect(agent: agent, cwd: "/tmp", sshClient: client)

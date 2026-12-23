@@ -57,6 +57,8 @@ actor FakeDirectAgentSession: DirectAgentSessionType {
     private var disconnectHandler: (@Sendable () -> Void)?
     private var updateHandler: (@Sendable (SessionUpdate) -> Void)?
     private var promptContinuation: CheckedContinuation<Void, Error>?
+    /// 收到的 prompt，按先后。
+    private(set) var receivedPrompts: [String] = []
 
     init(
         agentInfo: ConchTalk.AgentInfo,
@@ -118,6 +120,7 @@ actor FakeDirectAgentSession: DirectAgentSessionType {
     }
 
     func sendPrompt(_ text: String) async throws {
+        receivedPrompts.append(text)
         switch promptBehavior {
         case .succeedImmediate:
             updateHandler?(.agentThoughtChunk(.text(TextContent(text: "thinking"))))
@@ -150,6 +153,19 @@ actor FakeDirectAgentSession: DirectAgentSessionType {
 
     func emit(_ update: SessionUpdate) {
         updateHandler?(update)
+    }
+
+    /// 测试用：是否有一轮停在 `.waitForDisconnect`。
+    var isPrompting: Bool { promptContinuation != nil }
+
+    /// 测试用：让停在 `.waitForDisconnect` 的这一轮正常结束，或者报错。
+    func finishPrompt(error: Error? = nil) {
+        if let error {
+            promptContinuation?.resume(throwing: error)
+        } else {
+            promptContinuation?.resume()
+        }
+        promptContinuation = nil
     }
 
     /// 测试用：模拟服务器或代理进程断开。

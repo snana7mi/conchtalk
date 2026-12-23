@@ -131,6 +131,24 @@ struct DirectSessionCoordinatorTests {
         collectTask.cancel()
     }
 
+    @Test("sendPrompt 只在代理空闲时发出，并沿用给定的消息 ID")
+    func sendPrompt_onlySendsWhenIdle() async throws {
+        let id = UUID()
+        let (events, _) = try await run(.waitForDisconnect) { coordinator, session in
+            // 第一条 "go" 还在执行
+            #expect(!coordinator.sendPrompt("too early"))
+            for _ in 0..<200 where await !session.isPrompting { try await Task.sleep(for: .milliseconds(10)) }
+            await session.finishPrompt()
+            for _ in 0..<200 where coordinator.state.lifecycle != .connected { try await Task.sleep(for: .milliseconds(10)) }
+
+            #expect(coordinator.sendPrompt("next", messageID: id))
+            await coordinator.disconnect()
+            #expect(!coordinator.sendPrompt("too late"))
+        }
+        #expect(readyMessages(in: events).map(\.content) == ["go", "next"])
+        #expect(readyMessages(in: events).last?.id == id)
+    }
+
     @Test("cancelPrompt 重置执行状态")
     func cancelPrompt_resetsExecutionState() async throws {
         let (coordinator, _) = makeCoordinator(outcomes: [

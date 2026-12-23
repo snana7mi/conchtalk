@@ -54,7 +54,8 @@ struct ReadFileToolTests {
     @Test("全文读取在 SFTP 失败时回退到 SSH")
     func normalRead() async throws {
         let mockClient = MockSSHClient()
-        mockClient.sftpReadError = SSHError.commandFailed("sftp unavailable")
+        mockClient.sftpFileSizeResult = 12
+        mockClient.sftpReadPrefixError = SSHError.commandFailed("sftp unavailable")
         mockClient.executeResult = "line1\nline2\n"
 
         let result = try await sut.execute(
@@ -67,6 +68,38 @@ struct ReadFileToolTests {
         #expect(mockClient.executedCommands.count == 1)
         #expect(mockClient.executedCommands.first?.contains("head -c") == true)
         #expect(mockClient.executedCommands.first?.contains("cat ") != true)
+    }
+
+    /// /proc 里的文件都写着 0 字节，真正的空文件也是，只有读了才分得清。
+    @Test("写着 0 字节的文件用命令读，不当成空文件", arguments: ["MemTotal:  16 kB\n", "负载\n", ""])
+    func zeroSizeIsReadByCommand(content: String) async throws {
+        let mockClient = MockSSHClient()
+        mockClient.sftpFileSizeResult = 0
+        mockClient.executeResult = content
+
+        let result = try await sut.execute(
+            arguments: ["path": "/proc/meminfo", "explanation": "test"],
+            sshClient: mockClient
+        )
+
+        #expect(result.output == "File: /proc/meminfo (\(content.utf8.count) bytes)\n---\n\(content)")
+        #expect(mockClient.callCount("sftpReadFile") == 0)
+    }
+
+    /// 命名管道也写着 0 字节，没有人写入时命令会等到时限。再试一次只会多等一倍的时间。
+    @Test("写着 0 字节的文件读到超时就报错，不再试一次")
+    func zeroSizeIsReadOnlyOnce() async {
+        let mockClient = MockSSHClient()
+        mockClient.sftpFileSizeResult = 0
+        mockClient.executeError = SSHError.timeout
+
+        await #expect(throws: SSHError.self) {
+            _ = try await sut.execute(
+                arguments: ["path": "/tmp/pipe", "explanation": "test"],
+                sshClient: mockClient
+            )
+        }
+        #expect(mockClient.executedCommands.count == 1)
     }
 
     @Test("回退到 SSH 时，不是 UTF-8 的文件也拒绝读取，不返回乱码")

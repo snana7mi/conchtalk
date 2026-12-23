@@ -9,11 +9,13 @@ nonisolated struct StandInAgent: Sendable {
     let type: AgentType
     let answer: [String]
     var exits = false
+    /// 启动时报告的进程。断开时 App 真的会结束它，所以只能是测试自己启动的。
+    var process: RemoteAgentProcess.Identity?
 
     func reply(to line: String) -> LoopbackSSHServer.AgentReply {
         // 第一行是启动命令，不是 JSON
         guard let request = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else {
-            return .init(lines: [])
+            return .init(lines: process.map { [Self.report($0, startLine: line)] } ?? [])
         }
         let method = request["method"] as? String
         let id = request["id"] as? Int ?? 0
@@ -44,6 +46,12 @@ nonisolated struct StandInAgent: Sendable {
         default:
             return .init(lines: [#"{"jsonrpc":"2.0","id":\#(id),"result":{"protocolVersion":1,"agentCapabilities":{},"sessionId":"s1"}}"#])
         }
+    }
+
+    /// 启动命令让 shell 打印的那一行。
+    static func report(_ process: RemoteAgentProcess.Identity, startLine: String) -> String {
+        let marker = startLine.firstMatch(of: /conchtalk-agent-[0-9A-F-]+/)?.output ?? ""
+        return "\(marker) \(process.pid) \(process.startTime)"
     }
 
     private func turn(begin: String? = nil, end: String, say: (String) -> String) -> LoopbackSSHServer.AgentReply {

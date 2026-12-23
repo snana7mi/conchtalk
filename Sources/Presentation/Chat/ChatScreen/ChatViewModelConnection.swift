@@ -164,8 +164,17 @@ extension ChatViewModel {
         try? await store.addMessage(msg, toServer: serverID)
     }
 
+    /// 退出直连模式，回到普通 AI 模式（退出按钮点击时调用）。
+    func leaveDirectMode() async {
+        // 先收回还没发出的消息，它们不能进入留给普通 AI 的摘要
+        returnQueuedDirectMessages()
+        await directSessionCoordinator.disconnect(messages: messages)
+    }
+
     /// 关闭当前服务器的 AI 任务（关闭按钮点击时调用）。
     func closeSession() async {
+        // 要在清掉排队标记之前，不然还没发给代理的消息会被当成已经发出的
+        returnQueuedDirectMessages()
         // 还没执行的消息都不再执行，包括正要入队的
         pendingEnqueueMessageIDs.removeAll()
         queuedMessageIDs.removeAll()

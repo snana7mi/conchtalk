@@ -11,6 +11,8 @@ struct ChatInputBar: View {
     let onPickFile: () -> Void
     var onBrowseRemote: (() -> Void)? = nil
     let onRemoveAttachment: (FileAttachment) -> Void
+    /// 附件现在能不能发。直连的代理只收文字，附件先留在输入栏里。
+    var canSendAttachments: Bool = true
     var presentationState: DirectModePresentationState = DirectModePresentationState(
         modeState: .inactive,
         agent: nil,
@@ -197,9 +199,9 @@ struct ChatInputBar: View {
         return presentationState.inputPlaceholderText ?? String(localized: "Type a message...", bundle: LanguageSettings.currentBundle)
     }
 
-    private var canSend: Bool {
+    var canSend: Bool {
         let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let hasAttachments = !attachments.isEmpty
+        let hasAttachments = canSendAttachments && !attachments.isEmpty
         return (hasText || hasAttachments) && isConnected
     }
 

@@ -157,8 +157,14 @@ actor DirectAgentSession: DirectAgentSessionType {
             await connection.setPermissionHandler(permissionHandler)
         }
 
-        // 连接
-        let info = try await connection.connect(cwd: resolvedCwd, resumeSessionId: resumeSessionId)
+        // 连接。失败或取消时代理可能已经启动，而这时还没有别处记着这个连接，只能在这里收尾
+        let info: AgentConnectionInfo
+        do {
+            info = try await connection.connect(cwd: resolvedCwd, resumeSessionId: resumeSessionId)
+        } catch {
+            await connection.disconnect()
+            throw error
+        }
 
         self.agentConnection = connection
         self.isConnected = true
@@ -187,12 +193,12 @@ actor DirectAgentSession: DirectAgentSessionType {
             try await conn.sendPrompt(text)
         }
         activePromptTask = task
+        // 取消以后马上又发一条时，这里可能已经是下一条的任务，不能清掉，否则那一条就取消不了
+        defer { if activePromptTask == task { activePromptTask = nil } }
 
         do {
             try await task.value
-            activePromptTask = nil
         } catch {
-            activePromptTask = nil
             if case ACPConnectionError.disconnected = error {
                 await handleDisconnect()
             }
@@ -256,7 +262,7 @@ actor DirectAgentSession: DirectAgentSessionType {
         }
     }
 
-    /// 断开连接，清理所有资源。
+    /// 断开连接，清理所有资源。服务器上的代理进程由传输层结束，它只认本次启动的那一个。
     func disconnect() async {
         activePromptTask?.cancel()
         activePromptTask = nil
@@ -266,23 +272,6 @@ actor DirectAgentSession: DirectAgentSessionType {
             await conn.disconnect()
         }
         resetConnectionState()
-
-        await cleanupRemoteACPProcess()
-    }
-
-    /// 通过 SSH 执行 kill 命令清理残留的代理进程。
-    /// 使用代理的命令作为匹配模式，避免误杀非相关进程。
-    private func cleanupRemoteACPProcess() async {
-        // wrapperCommand 非空时使用包装命令，其他代理使用 path + acpFlag
-        let processPattern = agentInfo.wrapperCommand ?? "\(agentInfo.path) \(agentInfo.type.acpFlag)"
-        // pkill -f 按完整命令行匹配；`|| true` 防止无匹配时返回非零退出码
-        let command = "pkill -f '\(processPattern)' 2>/dev/null || true"
-        do {
-            _ = try await sshClient?.executeCommand(command)
-        } catch {
-            // 清理失败不阻断断连流程（SSH 连接可能已断开）
-            print("[DirectAgentSession] Failed to cleanup remote process: \(error)")
-        }
     }
 
     // MARK: - 内部

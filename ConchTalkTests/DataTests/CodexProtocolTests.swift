@@ -98,6 +98,46 @@ struct CodexProtocolTests {
         #expect(json(data).contains("hello"))
     }
 
+    // MARK: - 一轮怎样结束
+
+    @Test("turn/completed 报告失败、中断或者带着错误，才算没有正常完成", arguments: [
+        (#"{"threadId":"t1","turn":{"id":"a","items":[],"status":"completed","error":null}}"#, false, nil),
+        // 老版本可能少字段，没有 status 按完成处理
+        (#"{"turn":{"id":"a"}}"#, false, nil),
+        ("{}", false, nil),
+        (#"{"turn":{"id":"a","status":"failed","error":{"message":"limit reached","codexErrorInfo":"usageLimitExceeded"}}}"#, true, "limit reached"),
+        (#"{"turn":{"id":"a","error":{"message":"limit reached"}}}"#, true, "limit reached"),
+        (#"{"turn":{"id":"a","status":"failed","error":{"message":" ","additionalDetails":"stream closed"}}}"#, true, "stream closed"),
+        (#"{"turn":{"id":"a","status":"failed"}}"#, true, nil),
+        (#"{"turn":{"id":"a","status":"interrupted","error":null}}"#, true, nil),
+    ] as [(String, Bool, String?)])
+    func turnFailure(params: String, isFailure: Bool, reason: String?) throws {
+        let failure = try notification("turn/completed", params).turnFailure
+        #expect((failure != nil) == isFailure)
+        #expect(failure?.reason == reason)
+    }
+
+    @Test("error 只有在 Codex 明确不再重试时才算放弃", arguments: [("true", false), ("false", true), ("null", false)])
+    func finalError(willRetry: String, isFinal: Bool) throws {
+        let notif = try notification("error", #"{"threadId":"t1","turnId":"a","willRetry":\#(willRetry),"error":{"message":"limit reached"}}"#)
+        #expect(notif.finalError?.reason == (isFinal ? "limit reached" : nil))
+        #expect(notif.threadId == "t1" && notif.turnId == "a")
+    }
+
+    @Test("原因里套着模型服务返回的 JSON 时，只显示里面的文字", arguments: [
+        (#"{"detail":"This model is not supported."}"#, "This model is not supported."),
+        (#"{"error":{"message":"This model is not supported.","type":"invalid_request_error"}}"#, "This model is not supported."),
+        ("unexpected status 401 Unauthorized: {}", "unexpected status 401 Unauthorized: {}"),
+    ])
+    func readableReason(message: String, shown: String) {
+        #expect(CodexError(CodexRPCError(code: -32600, message: message)).localizedDescription == shown)
+        #expect(CodexError(turnError: .object(["message": .string(message)])).localizedDescription == shown)
+    }
+
+    private func notification(_ method: String, _ params: String) throws -> CodexNotification {
+        try JSONDecoder().decode(CodexNotification.self, from: Data(#"{"method":"\#(method)","params":\#(params)}"#.utf8))
+    }
+
     // MARK: - 服务端请求（审批）
 
     @Test("同时有 id 和 method 的消息解码为服务端请求，而非通知")

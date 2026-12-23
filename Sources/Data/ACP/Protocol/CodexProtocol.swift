@@ -120,6 +120,33 @@ nonisolated struct CodexRPCError: Decodable, Sendable {
     let message: String?
 }
 
+/// CodexError：Codex 拒绝了请求，或者一轮没有正常完成。
+/// `reason` 是 Codex 自己的说明，原样给用户看，不加技术性的前缀。
+nonisolated struct CodexError: LocalizedError {
+    let reason: String?
+
+    /// 请求被拒绝时 JSON-RPC 回复里的 error。
+    init(_ error: CodexRPCError?) {
+        reason = Self.readable(error?.message)
+    }
+
+    /// 一轮失败时的 TurnError：`{ message, codexErrorInfo, additionalDetails }`。
+    init(turnError: AnyCodableJSON?) {
+        reason = Self.readable(turnError?["message"]?.stringValue)
+            ?? Self.readable(turnError?["additionalDetails"]?.stringValue)
+    }
+
+    var errorDescription: String? {
+        reason ?? String(localized: "Codex stopped without giving a reason.", bundle: LanguageSettings.currentBundle)
+    }
+
+    /// 有的说明就是模型服务返回的整段 JSON，例如 `{"detail":"…"}`，只取里面的文字。
+    private static func readable(_ text: String?) -> String? {
+        guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+        return AIServiceError.message(inBody: Data(text.utf8)) ?? text
+    }
+}
+
 /// CodexNotification：JSON-RPC 通知（无 id，有 method）。
 nonisolated struct CodexNotification: Decodable, Sendable {
     let method: String
@@ -141,20 +168,27 @@ nonisolated struct CodexNotification: Decodable, Sendable {
         return wrapper.delta
     }
 
-    /// 解码 turn/completed 的 turn 状态。
-    func decodeTurnStatus() throws -> String? {
-        guard let params else { return nil }
-        let data = try JSONEncoder().encode(params)
-        let wrapper = try JSONDecoder().decode(CodexTurnWrapper.self, from: data)
-        return wrapper.turn?.status
+    // MARK: turn 的开始、结束和出错
+
+    /// 通知所属的 thread。
+    var threadId: String? { params?["threadId"]?.stringValue }
+
+    /// 通知所属的 turn：turn/started 和 turn/completed 放在 `turn` 里，error 直接给 `turnId`。
+    var turnId: String? { (params?["turn"]?["id"] ?? params?["turnId"])?.stringValue }
+
+    /// turn/completed：这一轮没有正常完成的原因，正常完成时为 nil。
+    /// 逐个字段读取，老版本少了哪个都不影响其余的；没有 status 按完成处理。
+    var turnFailure: CodexError? {
+        let turn = params?["turn"]
+        let failure = CodexError(turnError: turn?["error"])
+        let didStopEarly = ["failed", "interrupted"].contains(turn?["status"]?.stringValue)
+        return didStopEarly || failure.reason != nil ? failure : nil
     }
 
-    /// 解码 thread/start 的 thread ID。
-    func decodeThreadId() throws -> String? {
-        guard let params else { return nil }
-        let data = try JSONEncoder().encode(params)
-        let wrapper = try JSONDecoder().decode(CodexThreadWrapper.self, from: data)
-        return wrapper.thread?.id ?? wrapper.threadId
+    /// error：Codex 放弃这一轮的原因。它还会自己重试时为 nil；没有 `willRetry` 时也是，以随后的 turn/completed 为准。
+    var finalError: CodexError? {
+        guard case .bool(false)? = params?["willRetry"] else { return nil }
+        return CodexError(turnError: params?["error"])
     }
 }
 
@@ -252,24 +286,6 @@ nonisolated struct CodexDeltaWrapper: Decodable, Sendable {
     let delta: String?
 }
 
-nonisolated struct CodexTurnWrapper: Decodable, Sendable {
-    let turn: CodexTurnInfo?
-}
-
-nonisolated struct CodexTurnInfo: Decodable, Sendable {
-    let id: String?
-    let status: String?
-}
-
-nonisolated struct CodexThreadWrapper: Decodable, Sendable {
-    let thread: CodexThreadInfo?
-    let threadId: String?
-}
-
-nonisolated struct CodexThreadInfo: Decodable, Sendable {
-    let id: String?
-}
-
 // MARK: - 写入 Codex stdin 的请求
 
 /// CodexRPCRequest：发送给 Codex app-server 的 JSON-RPC 请求。
@@ -327,19 +343,43 @@ extension CodexRPCRequest {
         threadId: String,
         text: String,
         model: String? = nil,
-        collaborationMode: String? = nil
+        collaborationMode: CodexCollaborationMode? = nil
     ) -> CodexRPCRequest {
         var params: [String: AnyCodableJSON] = [
             "threadId": .string(threadId),
             "input": .array([.object(["type": .string("text"), "text": .string(text)])])
         ]
         if let model { params["model"] = .string(model) }
-        if let collaborationMode { params["collaborationMode"] = .string(collaborationMode) }
+        if let collaborationMode { params["collaborationMode"] = collaborationMode.json }
         return CodexRPCRequest(id: id, method: "turn/start", params: params)
     }
 
-    static func turnInterrupt(id: Int, threadId: String) -> CodexRPCRequest {
-        CodexRPCRequest(id: id, method: "turn/interrupt", params: ["threadId": .string(threadId)])
+    /// turn/interrupt：两个 ID 都是必填，缺了 `turnId` 会被拒绝，Codex 会接着干。
+    static func turnInterrupt(id: Int, threadId: String, turnId: String) -> CodexRPCRequest {
+        CodexRPCRequest(id: id, method: "turn/interrupt", params: [
+            "threadId": .string(threadId),
+            "turnId": .string(turnId)
+        ])
+    }
+}
+
+/// CodexCollaborationMode：turn/start 里用户选的模式（plan / default）。
+/// `settings` 会盖过 thread 当前的模型和推理强度，所以要把它们一起带上，其中 `model` 是必填。
+nonisolated struct CodexCollaborationMode: Sendable {
+    let mode: String
+    let model: String?
+    let reasoningEffort: String?
+
+    var json: AnyCodableJSON {
+        .object([
+            "mode": .string(mode),
+            "settings": .object([
+                "model": model.map { .string($0) } ?? .null,
+                "reasoning_effort": reasoningEffort.map { .string($0) } ?? .null,
+                // null 表示用这个模式自带的说明
+                "developer_instructions": .null
+            ])
+        ])
     }
 }
 

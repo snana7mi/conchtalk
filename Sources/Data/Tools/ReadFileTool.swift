@@ -83,12 +83,19 @@ nonisolated struct ReadFileTool: ToolProtocol, @unchecked Sendable {
 
         // 文本模式 + 全文：优先 SFTP，传输失败才回退到有上限的 SSH。
         do {
-            return try await readTextViaSFTP(path: path, sshClient: sshClient)
+            let size = try await sshClient.sftpFileSize(path: path)
+            if size > 0 {
+                return try await readTextViaSFTP(path: path, size: size, sshClient: sshClient)
+            }
         } catch let error as ToolError {
             throw error
         } catch {
             return try await readTextViaSSH(path: path, sshClient: sshClient)
         }
+        // 写着 0 字节的不一定是空文件：/proc 里的都这样，要读了才知道。命名管道也是 0 字节，
+        // 打开后可能一直等不到内容，所以用有时限的命令读，SFTP 停不下来。
+        let text = try await readTextViaSSH(path: path, sshClient: sshClient).output
+        return ToolExecutionResult(output: Self.titled(text, path: path, byteCount: text.utf8.count))
     }
 
     /// 文件开头像二进制时拒绝，避免把二进制流进 sed/tail。探测失败则交给后续读取。
@@ -102,17 +109,16 @@ nonisolated struct ReadFileTool: ToolProtocol, @unchecked Sendable {
     }
 
     /// 先看大小和前缀，确认是可接受的文本后再读全文。
-    private func readTextViaSFTP(path: String, sshClient: SSHClientProtocol) async throws -> ToolExecutionResult {
-        let size = try await sshClient.sftpFileSize(path: path)
+    private func readTextViaSFTP(
+        path: String, size: UInt64, sshClient: SSHClientProtocol
+    ) async throws -> ToolExecutionResult {
         if size > UInt64(ReadFilePolicy.maxBytes) {
             throw ToolError.executionFailed(ReadFilePolicy.tooLargeMessage(byteCount: size))
         }
-        if size > 0 {
-            let prefixCount = min(Int(size), ReadFilePolicy.probeBytes)
-            let prefix = try await sshClient.sftpReadPrefix(path: path, maxBytes: prefixCount)
-            if ReadFilePolicy.looksBinary(prefix) {
-                throw ToolError.executionFailed(ReadFilePolicy.binaryMessage)
-            }
+        let prefixCount = min(Int(size), ReadFilePolicy.probeBytes)
+        let prefix = try await sshClient.sftpReadPrefix(path: path, maxBytes: prefixCount)
+        if ReadFilePolicy.looksBinary(prefix) {
+            throw ToolError.executionFailed(ReadFilePolicy.binaryMessage)
         }
         let data = try await sshClient.sftpReadFile(path: path)
         return try textResult(path: path, data: data)
@@ -144,6 +150,10 @@ nonisolated struct ReadFileTool: ToolProtocol, @unchecked Sendable {
         guard let text = String(data: data, encoding: .utf8) else {
             throw ToolError.executionFailed(ReadFilePolicy.binaryMessage)
         }
-        return ToolExecutionResult(output: "File: \(path) (\(data.count) bytes)\n---\n\(text)")
+        return ToolExecutionResult(output: Self.titled(text, path: path, byteCount: data.count))
+    }
+
+    private static func titled(_ text: String, path: String, byteCount: Int) -> String {
+        "File: \(path) (\(byteCount) bytes)\n---\n\(text)"
     }
 }

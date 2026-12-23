@@ -94,6 +94,7 @@ struct ReadFileToolSFTPTests {
     func readTextFileSFTP() async throws {
         let mockClient = MockSSHClient()
         let content = "Hello, World!\n"
+        mockClient.sftpFileSizeResult = UInt64(content.utf8.count)
         mockClient.sftpReadResult = content.data(using: .utf8)!
 
         let result = try await sut.execute(

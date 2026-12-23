@@ -17,6 +17,9 @@ actor SSHACPTransport: ACPTransport {
     nonisolated private let agentCommand: String
     private var stdinWriter: TTYStdinWriter?
     private var shellTask: Task<Void, Error>?
+    private let agentProcess = RemoteAgentProcess()
+    /// 收尾任务，只做一次。
+    private var closeTask: Task<Void, Never>?
 
     private let messageContinuation: AsyncThrowingStream<ACPMessage, Error>.Continuation
     nonisolated let messages: AsyncThrowingStream<ACPMessage, Error>
@@ -39,14 +42,15 @@ actor SSHACPTransport: ACPTransport {
 
         // SSH exec channel 是 non-login shell，nvm 等不在 PATH 中。
         // 先 source 用户 shell 配置加载完整 PATH，再 exec agent 命令。
-        // `exec` 替换 shell 进程，避免 agent 退出后 bash 残留接收 JSON-RPC 消息。
-        let command = SSHSessionManager.shellInitPrefix + "exec \(agentCommand)"
+        let command = SSHSessionManager.shellInitPrefix + agentProcess.startCommand(for: "exec \(agentCommand)")
         let msgContinuation = messageContinuation
         let diagLog = diagnosticLog
+        let agent = agentProcess
 
         // 使用 Task.detached 避免继承 MainActor 隔离
         let client = sshClient
         shellTask = Task.detached {
+            defer { agent.outputEnded() }
             // ACP 是纯 JSON-RPC over stdin/stdout，不需要终端仿真。
             // 优先使用 TTY（exec channel），避免 PTY 在 80 列处自动换行导致 JSON 被截断。
             var usedTTY = false
@@ -55,8 +59,8 @@ actor SSHACPTransport: ACPTransport {
                     usedTTY = true
                     writerContinuation.yield(outbound)
                     writerContinuation.finish()
-                    try await outbound.write(ByteBuffer(string: "\(command)\n"))
-                    await Self.readLoop(inbound: inbound, continuation: msgContinuation, diagnosticLog: diagLog)
+                    try await agent.launch(command, through: outbound)
+                    await Self.readLoop(inbound: inbound, continuation: msgContinuation, diagnosticLog: diagLog, agentProcess: agent)
                 }
             } catch {
                 if !usedTTY {
@@ -75,8 +79,8 @@ actor SSHACPTransport: ACPTransport {
                         try await client.withPTY(ptyRequest) { inbound, outbound in
                             writerContinuation.yield(outbound)
                             writerContinuation.finish()
-                            try await outbound.write(ByteBuffer(string: "\(command)\n"))
-                            await Self.readLoop(inbound: inbound, continuation: msgContinuation, diagnosticLog: diagLog)
+                            try await agent.launch(command, through: outbound)
+                            await Self.readLoop(inbound: inbound, continuation: msgContinuation, diagnosticLog: diagLog, agentProcess: agent)
                         }
                     } catch {
                         writerContinuation.finish(throwing: error)
@@ -114,8 +118,17 @@ actor SSHACPTransport: ACPTransport {
         try await writer.write(ByteBuffer(string: jsonString))
     }
 
+    /// 关闭传输，并结束本次启动的代理进程。
+    /// 收尾放在单独的任务里：取消连接时调用方的任务已经取消，但仍要等代理报告进程号才能结束它。
     func close() async {
-        // 先尝试优雅关闭：发送中断信号让远端进程自行退出
+        let closing = closeTask ?? Task.detached { await self.shutDown() }
+        closeTask = closing
+        await RemoteAgentProcess.wait(for: closing)
+    }
+
+    private func shutDown() async {
+        // 趁代理还在，先让服务器记下它启动了哪些进程，再请它自己退出
+        await agentProcess.end(using: sshClient)
         await sendGracefulShutdown()
 
         shellTask?.cancel()
@@ -145,7 +158,8 @@ actor SSHACPTransport: ACPTransport {
     private static func readLoop(
         inbound: TTYOutput,
         continuation: AsyncThrowingStream<ACPMessage, Error>.Continuation,
-        diagnosticLog: DiagnosticLog
+        diagnosticLog: DiagnosticLog,
+        agentProcess: RemoteAgentProcess
     ) async {
         var lineBuffer = LineBuffer()
         let decoder = JSONDecoder()
@@ -164,7 +178,7 @@ actor SSHACPTransport: ACPTransport {
                     continue
                 }
 
-                for line in lineBuffer.append(buffer.readableBytesView) {
+                for line in lineBuffer.append(buffer.readableBytesView) where !agentProcess.takeReport(line) {
                     let line = line.trimmingCharacters(in: .whitespaces)
                     guard !line.isEmpty else { continue }
 

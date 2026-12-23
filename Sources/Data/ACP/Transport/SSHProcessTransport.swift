@@ -18,6 +18,9 @@ actor SSHProcessTransport {
     nonisolated private let forcePTY: Bool
     private var stdinWriter: TTYStdinWriter?
     private var shellTask: Task<Void, Error>?
+    private let agentProcess = RemoteAgentProcess()
+    /// 收尾任务，只做一次。
+    private var closeTask: Task<Void, Never>?
 
     private let lineContinuation: AsyncThrowingStream<String, Error>.Continuation
     nonisolated let lines: AsyncThrowingStream<String, Error>
@@ -42,20 +45,22 @@ actor SSHProcessTransport {
         let (writerStream, writerContinuation) = AsyncThrowingStream<TTYStdinWriter, Error>.makeStream()
 
         // SSH exec channel 是 non-login shell，先 source 用户 shell 配置加载完整 PATH，
-        // 再 exec 进程命令。`exec` 替换 shell 进程，避免退出后 bash 残留。
+        // 再 exec 进程命令。
         let prefix = useExec ? "exec " : ""
         // forcePTY 时禁用终端回显：PTY 默认会将 stdin 输入回显到 stdout，
         // 导致 JSON-RPC 请求被回显混入响应流干扰解析。
         let echoOff = forcePTY ? "stty -echo; " : ""
-        let fullCommand = SSHSessionManager.shellInitPrefix + echoOff + "\(prefix)\(command)"
+        let fullCommand = SSHSessionManager.shellInitPrefix + echoOff + agentProcess.startCommand(for: "\(prefix)\(command)")
         print("[SSHProcessTransport] fullCommand=\(fullCommand.prefix(200))")
         let continuation = lineContinuation
         let diagLog = diagnosticLog
+        let agent = agentProcess
 
         // 使用 Task.detached 避免继承 MainActor 隔离
         let client = sshClient
         let shouldForcePTY = forcePTY
         shellTask = Task.detached {
+            defer { agent.outputEnded() }
             // PTY 辅助闭包（需要真终端的命令，或 TTY 不可用时回退）
             // forcePTY 用 500 列：终端程序会按宽度重绘屏幕，
             // 32768 列 × 24 行 = ~786KB 空格数据会堵塞管道。
@@ -76,8 +81,8 @@ actor SSHProcessTransport {
                 try await client.withPTY(ptyRequest) { inbound, outbound in
                     writerContinuation.yield(outbound)
                     writerContinuation.finish()
-                    try await outbound.write(ByteBuffer(string: "\(fullCommand)\n"))
-                    await Self.readLoop(inbound: inbound, continuation: continuation, diagnosticLog: diagLog)
+                    try await agent.launch(fullCommand, through: outbound)
+                    await Self.readLoop(inbound: inbound, continuation: continuation, diagnosticLog: diagLog, agentProcess: agent)
                 }
             }
 
@@ -98,8 +103,8 @@ actor SSHProcessTransport {
                         usedTTY = true
                         writerContinuation.yield(outbound)
                         writerContinuation.finish()
-                        try await outbound.write(ByteBuffer(string: "\(fullCommand)\n"))
-                        await Self.readLoop(inbound: inbound, continuation: continuation, diagnosticLog: diagLog)
+                        try await agent.launch(fullCommand, through: outbound)
+                        await Self.readLoop(inbound: inbound, continuation: continuation, diagnosticLog: diagLog, agentProcess: agent)
                     }
                 } catch {
                     if !usedTTY {
@@ -126,10 +131,16 @@ actor SSHProcessTransport {
         // 等待 writer 就绪
         print("[SSHProcessTransport] waiting for writer...")
         var writerIterator = writerStream.makeAsyncIterator()
-        guard let writer = try await writerIterator.next() else {
-            throw ACPTransportError.notConnected
+        do {
+            guard let writer = try await writerIterator.next() else {
+                throw ACPTransportError.notConnected
+            }
+            stdinWriter = writer
+        } catch {
+            // 等待被取消时 shell 仍在后台打开，调用方又还没拿到本对象，只能在这里收尾
+            await close()
+            throw error
         }
-        stdinWriter = writer
         print("[SSHProcessTransport] writer ready, start() complete")
     }
 
@@ -145,9 +156,17 @@ actor SSHProcessTransport {
         try await writer.write(ByteBuffer(string: text))
     }
 
-    /// 关闭传输。
+    /// 关闭传输，并结束本次启动的进程。
+    /// 收尾放在单独的任务里：取消连接时调用方的任务已经取消，但仍要等代理报告进程号才能结束它。
     func close() async {
-        // 先尝试优雅关闭：发送中断信号让远端进程自行退出
+        let closing = closeTask ?? Task.detached { await self.shutDown() }
+        closeTask = closing
+        await RemoteAgentProcess.wait(for: closing)
+    }
+
+    private func shutDown() async {
+        // 趁进程还在，先让服务器记下它启动了哪些进程，再请它自己退出
+        await agentProcess.end(using: sshClient)
         await sendGracefulShutdown()
 
         shellTask?.cancel()
@@ -174,7 +193,8 @@ actor SSHProcessTransport {
     private static func readLoop(
         inbound: TTYOutput,
         continuation: AsyncThrowingStream<String, Error>.Continuation,
-        diagnosticLog: DiagnosticLog
+        diagnosticLog: DiagnosticLog,
+        agentProcess: RemoteAgentProcess
     ) async {
         var lineBuffer = LineBuffer()
 
@@ -184,7 +204,7 @@ actor SSHProcessTransport {
                 switch chunk {
                 case .stdout(let buffer):
                     print("[SSHProcessTransport] stdout chunk: \(buffer.readableBytes) bytes")
-                    for line in lineBuffer.append(buffer.readableBytesView) {
+                    for line in lineBuffer.append(buffer.readableBytesView) where !agentProcess.takeReport(line) {
                         print("[SSHProcessTransport] yielding line: \(line.count) chars, first80=\(line.prefix(80))")
                         continuation.yield(line)
                     }

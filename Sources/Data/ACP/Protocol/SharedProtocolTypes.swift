@@ -53,4 +53,10 @@ nonisolated enum AnyCodableJSON: Codable, Sendable {
         if case .string(let s) = self { return s }
         return nil
     }
+
+    /// 便捷下标：读取对象的字段，不是对象或没有这个字段时返回 nil。
+    subscript(key: String) -> AnyCodableJSON? {
+        if case .object(let obj) = self { return obj[key] }
+        return nil
+    }
 }

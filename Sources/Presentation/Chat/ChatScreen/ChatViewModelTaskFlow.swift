@@ -26,10 +26,11 @@ extension ChatViewModel {
 
         // 直连模式：消息走 ACP（通过 DirectSessionCoordinator）
         if directSessionCoordinator.hasActiveSession {
+            // 代理只收文字。附件留在输入栏里，回到 ConchTalk AI 后还能发
+            guard !trimmedText.isEmpty else { return }
             inputText = ""
-            clearAttachments()
             error = nil
-            directSessionCoordinator.sendPrompt(trimmedText)
+            sendToDirectAgent(trimmedText)
             return
         }
 
@@ -143,7 +144,7 @@ extension ChatViewModel {
                 // 模型说完这段话后还有工具调用要执行时，进行中的回复移到它下面
                 let isReplying = intermediateMsg.role != .assistant || !state.activeSteps.isEmpty
                 if isReplying { self.isStreaming = true }
-                self.arrangeMessages(adding: intermediateMsg, isReplying: isReplying)
+                self.arrangeMessages(adding: [intermediateMsg], isReplying: isReplying)
             }
 
             // 首次同步跳过滚动触发，避免抖动

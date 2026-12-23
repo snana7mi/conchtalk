@@ -1515,6 +1515,22 @@
         }
       }
     },
+    "Codex stopped without giving a reason." : {
+      "localizations" : {
+        "ja" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Codex が停止しました。理由は示されていません。"
+          }
+        },
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Codex 停下了，但没有说明原因。"
+          }
+        }
+      }
+    },
     "Command" : {
       "localizations" : {
         "ja" : {

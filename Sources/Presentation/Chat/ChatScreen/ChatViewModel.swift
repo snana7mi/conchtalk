@@ -244,7 +244,7 @@ final class ChatViewModel {
     /// 若无历史消息则写入初始系统消息。
     func loadMessages() async {
         do {
-            let shown = Set(messages.map(\.id))
+            let shown = savedMessageIDs
             let loaded = try await store.fetchRecentMessages(forServer: serverID, limit: pageSize)
             hasOlderMessages = loaded.count >= pageSize
             if loaded.isEmpty {
@@ -375,11 +375,12 @@ final class ChatViewModel {
         directStreamScrollTask = nil
     }
 
-    /// 直连模式执行中插入占位 assistant 消息，让流式事件有渲染载体。
+    /// 直连模式执行中插入占位 assistant 消息，让流式事件有渲染载体。还在排队的消息排在它后面。
     func ensureDirectModeLoadingMessage() {
         guard !messages.contains(where: { $0.isLoading }) else { return }
         let source = directModePresentation.agentName.map { MessageSource.directAgent(agentName: $0) }
         messages.append(Message(role: .assistant, content: "", isLoading: true, source: source))
+        arrangeMessages(isReplying: true)
     }
 
     /// 节流 direct mode 的滚动触发，避免每个 token 都驱动一次 ScrollView 更新。
@@ -396,7 +397,7 @@ final class ChatViewModel {
     /// 从 SwiftData 重新加载当前服务器的全部消息。
     func reloadMessagesFromStore() async {
         do {
-            let shown = Set(messages.map(\.id))
+            let shown = savedMessageIDs
             let loaded = try await store.fetchMessages(forServer: serverID)
             guard !loaded.isEmpty else { return }
             show(loaded, replacing: shown)
@@ -406,8 +407,13 @@ final class ChatViewModel {
         }
     }
 
+    /// 界面上应该能从数据库读到的消息。排队等直连代理的还没有保存，不算在内。
+    private var savedMessageIDs: Set<UUID> {
+        Set(messages.map(\.id)).subtracting(queuedDirectMessages.map(\.id))
+    }
+
     /// 换成从数据库读到的消息。进行中的回复、还没存好的消息不在 `loaded` 里，保留在最后。
-    /// - Parameter shown: 开始读取时界面上的消息。之后才出现的也要保留。
+    /// - Parameter shown: 开始读取时的 `savedMessageIDs`。不在里面的也要保留。
     private func show(_ loaded: [Message], replacing shown: Set<UUID>) {
         let stored = Set(loaded.map(\.id))
         let unsaved = messages.filter {
@@ -483,16 +489,19 @@ final class ChatViewModel {
                 removeLoadingMessages()
             }
             agentStreamEvents = []
-            messages.append(msg)
+            // 排过队的消息轮到时，换掉它等待中的气泡
+            arrangeMessages(adding: [msg], isReplying: messages.contains(where: \.isLoading))
             try? await store.addMessage(msg, toServer: serverID)
             streamingScrollTrigger &+= 1
         case .turnReady(let turn):
             // 进行中的卡片换成保存下来的消息，一次替换，不会闪一下
-            messages = messages.filter { !$0.isLoading } + turn
+            arrangeMessages(adding: turn, isReplying: false)
             agentStreamEvents = []
             try? await store.addMessages(turn, toServer: serverID)
             streamingScrollTrigger &+= 1
         case .lifecycleChanged(let lifecycle):
+            // 会话结束了，或者清空上下文后在换新的会话
+            if lifecycle != .connected, lifecycle != .executing { returnQueuedDirectMessages() }
             switch lifecycle {
             case .executing:
                 isAgentExecuting = true
@@ -504,6 +513,7 @@ final class ChatViewModel {
                 directStreamScrollTask?.cancel()
                 directStreamScrollTask = nil
                 removeLoadingMessages()
+                sendNextQueuedDirectMessage()
             case .idle:
                 isAgentExecuting = false
                 isStreaming = false
@@ -547,10 +557,10 @@ final class ChatViewModel {
         queuedMessageIDs.insert(messageID)
     }
 
-    /// 去掉残留的排队标记：只有在队列里、或者正要入队的消息才是在排队。
+    /// 去掉残留的排队标记：只有在队列里、正要入队、或者等着直连代理的消息才是在排队。
     func removeStaleQueueMarks() {
         let queued = Set(taskCoordinator.taskQueue.tasks(for: serverID).map(\.id))
-        queuedMessageIDs.formIntersection(queued.union(pendingEnqueueMessageIDs))
+        queuedMessageIDs.formIntersection(queued.union(pendingEnqueueMessageIDs).union(queuedDirectMessages.map(\.id)))
     }
 
     /// 一条消息开始执行：去掉排队标记，在它下面显示进行中的回复。
@@ -564,13 +574,15 @@ final class ChatViewModel {
 
     /// 按实际执行的先后排列：已有的内容、进行中的回复、还没轮到的消息。
     /// - Parameters:
-    ///   - message: 要加在已有内容后面的消息。
+    ///   - added: 要加在已有内容后面的消息。已经在界面上的（排队的消息轮到了）移到这里。
     ///   - isReplying: 是否显示进行中的回复。它保持同一个 ID，进行中的步骤不会重新创建。
-    func arrangeMessages(adding message: Message? = nil, isReplying: Bool) {
+    func arrangeMessages(adding added: [Message] = [], isReplying: Bool) {
         let loading = messages.first(where: \.isLoading) ?? Message(role: .assistant, content: "", isLoading: true)
-        let settled = messages.filter { !$0.isLoading && !queuedMessageIDs.contains($0.id) }
-        let waiting = messages.filter { queuedMessageIDs.contains($0.id) }
-        messages = settled + [message, isReplying ? loading : nil].compactMap(\.self) + waiting
+        let addedIDs = Set(added.map(\.id))
+        let others = messages.filter { !$0.isLoading && !addedIDs.contains($0.id) }
+        let settled = others.filter { !queuedMessageIDs.contains($0.id) }
+        let waiting = others.filter { queuedMessageIDs.contains($0.id) }
+        messages = settled + added + (isReplying ? [loading] : []) + waiting
     }
 
     /// 撤回排队中的消息：移除队列任务 + UI 消息 + 持久化记录。
@@ -593,5 +605,42 @@ final class ChatViewModel {
             await persistTask?.value
             try? await store.deleteMessage(messageID)
         }
+    }
+
+    // MARK: - 排队等直连代理的消息
+
+    /// 代理做完手上的才发给它的消息，按发送的先后。
+    /// 发出之前只在界面上，不保存：普通 AI 从数据库读历史，不能读到还没发出的消息。
+    private var queuedDirectMessages: [Message] {
+        messages.filter { message in
+            guard queuedMessageIDs.contains(message.id), case .directAgent = message.source else { return false }
+            return true
+        }
+    }
+
+    /// 发给直连的代理。它还在做上一轮，或者前面还有消息没轮到时，先排队。
+    func sendToDirectAgent(_ text: String) {
+        if queuedDirectMessages.isEmpty, directSessionCoordinator.sendPrompt(text) { return }
+        let message = Message(role: .user, content: text, source: directModePresentation.chatMode.toMessageSource)
+        messages.append(message)
+        markAsQueued(message.id)
+    }
+
+    /// 上一轮结束了，发出排在最前面的一条。会话正在结束时发不出去，仍然排着，由 `returnQueuedDirectMessages` 收回。
+    private func sendNextQueuedDirectMessage() {
+        guard let next = queuedDirectMessages.first,
+              directSessionCoordinator.sendPrompt(next.content, messageID: next.id) else { return }
+        // 已经发出，不能再撤回
+        queuedMessageIDs.remove(next.id)
+    }
+
+    /// 收回还没发出的消息：从聊天里去掉，文字放回输入框最前面，要不要再发、发给谁由用户决定。
+    func returnQueuedDirectMessages() {
+        let returned = queuedDirectMessages
+        guard !returned.isEmpty else { return }
+        let returnedIDs = Set(returned.map(\.id))
+        queuedMessageIDs.subtract(returnedIDs)
+        messages.removeAll { returnedIDs.contains($0.id) }
+        inputText = (returned.map(\.content) + [inputText]).filter { !$0.isEmpty }.joined(separator: "\n")
     }
 }

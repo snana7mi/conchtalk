@@ -21,6 +21,8 @@ nonisolated final class LoopbackSSHServer: Sendable {
     struct AgentReply: Sendable {
         var lines: [String]
         var exits = false
+        /// 过多久才写回，像服务器还在加载用户配置。
+        var delay: Duration = .zero
     }
     typealias Agent = @Sendable (_ line: String) -> AgentReply
 
@@ -37,7 +39,10 @@ nonisolated final class LoopbackSSHServer: Sendable {
     /// - Parameters:
     ///   - home: 命令看到的 `$HOME`，不给就没有这个变量。
     ///   - agent: 代替 shell 里启动的代理应答，不给就拒绝打开 shell。
-    static func start(home: String? = nil, agent: Agent? = nil) async throws -> LoopbackSSHServer {
+    ///   - files: 通过 SFTP 能读到的文件，键是路径。
+    static func start(
+        home: String? = nil, agent: Agent? = nil, files: [String: StandInFile] = [:]
+    ) async throws -> LoopbackSSHServer {
         let state = OSAllocatedUnfairLock(uncheckedState: State())
         let listener = try await ServerBootstrap(group: MultiThreadedEventLoopGroup.singleton)
             .childChannelInitializer { channel in
@@ -57,7 +62,11 @@ nonisolated final class LoopbackSSHServer: Sendable {
                         )),
                         allocator: channel.allocator,
                         inboundChildChannelInitializer: { child, _ in
-                            child.pipeline.addHandler(SessionHandler(home: home, agent: agent))
+                            child.eventLoop.makeCompletedFuture {
+                                try child.pipeline.syncOperations.addHandlers([
+                                    StandInSFTP(files: files), SessionHandler(home: home, agent: agent),
+                                ])
+                            }
                         }
                     ))
                 }
@@ -144,15 +153,24 @@ nonisolated private final class SessionHandler: ChannelInboundHandler, Sendable 
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         guard let agent, case .byteBuffer(let bytes) = unwrapInboundIn(data).data else { return }
+        let channel = context.channel
         for line in input.withValue({ $0.append(bytes.readableBytesView) }) {
             let reply = agent(line)
-            var output = ByteBuffer(string: reply.lines.map { $0 + "\n" }.joined())
-            // 每条 SSH 消息只带 97 字节，断开的位置经常落在一个汉字中间
-            while let piece = output.readSlice(length: min(97, output.readableBytes)), piece.readableBytes > 0 {
-                context.channel.writeAndFlush(SSHChannelData(type: .channel, data: .byteBuffer(piece)), promise: nil)
+            if reply.delay > .zero {
+                channel.eventLoop.scheduleTask(in: TimeAmount(reply.delay)) { Self.send(reply, to: channel) }
+            } else {
+                Self.send(reply, to: channel)
             }
-            if reply.exits { context.channel.close(promise: nil) }
         }
+    }
+
+    private static func send(_ reply: LoopbackSSHServer.AgentReply, to channel: any Channel) {
+        var output = ByteBuffer(string: reply.lines.map { $0 + "\n" }.joined())
+        // 每条 SSH 消息只带 97 字节，断开的位置经常落在一个汉字中间
+        while let piece = output.readSlice(length: min(97, output.readableBytes)), piece.readableBytes > 0 {
+            channel.writeAndFlush(SSHChannelData(type: .channel, data: .byteBuffer(piece)), promise: nil)
+        }
+        if reply.exits { channel.close(promise: nil) }
     }
 
     private func run(_ command: String, on channel: any Channel) throws {

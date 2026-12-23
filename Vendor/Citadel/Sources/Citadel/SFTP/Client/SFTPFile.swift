@@ -179,6 +179,11 @@ public final class SFTPFile {
                         length: UInt32(consumed)
                     )
                     
+                    // ConchTalk patch: an empty buffer means end of file, even when the server announced
+                    // more: files in /sys claim a whole page, others shrink while they are being read.
+                    // This used to loop forever, waiting for bytes that do not exist.
+                    if data.readableBytes == 0 { break }
+
                     readableBytes -= UInt64(data.readableBytes)
                     buffer.writeBuffer(&data)
                 }

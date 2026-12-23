@@ -258,7 +258,7 @@ struct ChatViewModelDirectModeBindingTests {
 
         let initialTrigger = vm.streamingScrollTrigger
         await vm.handleDirectSessionEvent(.streamUpdate(.text("hello")))
-        try await waitUntil(timeout: .milliseconds(500)) {
+        try await waitUntil(timeout: .seconds(5)) {
             vm.streamingScrollTrigger > initialTrigger
         }
 

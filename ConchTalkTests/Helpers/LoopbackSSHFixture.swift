@@ -12,8 +12,8 @@ struct LoopbackSSHFixture {
     let server: Server
     private let storeURL: URL
 
-    init(home: String? = nil, agent: LoopbackSSHServer.Agent? = nil) async throws {
-        ssh = try await LoopbackSSHServer.start(home: home, agent: agent)
+    init(home: String? = nil, agent: LoopbackSSHServer.Agent? = nil, files: [String: StandInFile] = [:]) async throws {
+        ssh = try await LoopbackSSHServer.start(home: home, agent: agent, files: files)
         storeURL = FileManager.default.temporaryDirectory.appendingPathComponent("known-hosts-\(UUID().uuidString).json")
         store = KnownHostsStore(fileURL: storeURL)
         manager = SSHSessionManager(knownHostsStore: store, hostKeyPrompter: prompts)

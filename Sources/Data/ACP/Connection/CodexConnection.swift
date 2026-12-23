@@ -126,6 +126,17 @@ nonisolated enum CodexMessageTranslator {
 /// CodexConnection：通过 SSH 直接与 Codex app-server 通信。
 /// 实现 JSON-RPC 握手、thread/turn 管理和流式通知解析。
 actor CodexConnection: AgentConnection {
+    /// Turn：一轮对话，从发出 turn/start 起，到 Codex 报告结束或者 App 先结束它为止。
+    nonisolated private struct Turn {
+        let completion = BufferedCompletionSignal()
+        /// turn/start 的回复里给的 ID，中断时要用。
+        var id: String?
+        /// 是否已经收到 turn/start 的回复。
+        var isAnswered = false
+        /// error 通知里说的原因，结束通知没有说明原因时用它。
+        var reportedError: CodexError?
+    }
+
     private let sshClient: SSHClient
     private var transport: SSHProcessTransport?
     private var routerTask: Task<Void, Never>?
@@ -134,8 +145,14 @@ actor CodexConnection: AgentConnection {
     private var pendingRPC: [Int: BufferedResponseBuffer<CodexRPCResponse>] = [:]
 
     private var threadId: String?
-    private let turnCompletionSignal = BufferedCompletionSignal()
-    private let canceledTurnDrainSignal = BufferedCompletionSignal()
+    /// thread 使用的模型和推理强度，发送用户选的模式时要一起带上。
+    private var threadModel: String?
+    private var threadReasoningEffort: String?
+
+    private var currentTurn: Turn?
+    /// App 先结束、Codex 还没报告结束的 turn。它们迟到的通知不能算到下一轮头上。
+    private var endedTurnIds: Set<String> = []
+    private var canceledTurnDrainSignal = BufferedCompletionSignal()
     private var isDrainingCanceledTurn = false
     private var canceledTurnDrainTask: Task<Void, Never>?
 
@@ -187,6 +204,15 @@ actor CodexConnection: AgentConnection {
         return tid
     }
 
+    /// 采用 thread/start 或 thread/resume 打开的 thread。被拒绝时返回 false。
+    private func adoptThread(from response: CodexRPCResponse) -> Bool {
+        guard let tid = Self.threadId(from: response) else { return false }
+        threadId = tid
+        threadModel = response.result?["model"]?.stringValue
+        threadReasoningEffort = response.result?["reasoningEffort"]?.stringValue
+        return true
+    }
+
     func connect(cwd: String, resumeSessionId: String?) async throws -> AgentConnectionInfo {
         let proc = SSHProcessTransport(sshClient: sshClient, command: "codex app-server")
         try await proc.start()
@@ -225,6 +251,7 @@ actor CodexConnection: AgentConnection {
         let commands = Self.parseSkillsAsCommands(from: skillsResp)
         self.modelsInfo = modelsInfo
         self.modesInfo = modesInfo
+        if case .array(let presets)? = modesResp.result?["data"] { modePresets = presets }
 
         // 恢复既有 thread（失败时退回新建）
         var resumed = false
@@ -233,8 +260,7 @@ actor CodexConnection: AgentConnection {
                 .threadResume(id: allocRpcId(), threadId: resumeSessionId, cwd: cwd),
                 iterator: &iterator
             )
-            if let tid = Self.threadId(from: resumeResp) {
-                self.threadId = tid
+            if adoptThread(from: resumeResp) {
                 resumed = true
             } else {
                 print("[CodexConnection] thread/resume failed: \(resumeResp.error?.message ?? "no thread in response"); starting a new thread")
@@ -244,8 +270,8 @@ actor CodexConnection: AgentConnection {
         // 创建 thread
         if !resumed {
             let threadResp = try await sendRPCWithIterator(.threadStart(id: allocRpcId(), cwd: cwd), iterator: &iterator)
-            // 从 RPC 响应中提取 thread ID
-            self.threadId = Self.threadId(from: threadResp)
+            // 没有 thread 就没法对话，不能当作已经连上
+            guard adoptThread(from: threadResp) else { throw CodexError(threadResp.error) }
         }
 
         // 保存 skills 为 availableCommands
@@ -272,37 +298,53 @@ actor CodexConnection: AgentConnection {
         if isDrainingCanceledTurn {
             try await canceledTurnDrainSignal.wait()
         }
+        // 还没发出去就已经取消了
+        try Task.checkCancellation()
 
         // 将 pending model/mode 随 turn/start 一起发送
-        let turnToken = await turnCompletionSignal.beginTurn()
+        let turn = Turn()
+        currentTurn = turn
+        let mode = pendingMode.map { collaborationMode($0) }
+        pendingMode = nil
         let model = pendingModel
         pendingModel = nil
-        let mode = pendingMode
-        pendingMode = nil
-        _ = try await sendRPC(.turnStart(
-            id: allocRpcId(),
-            threadId: tid,
-            text: text,
-            model: model,
-            collaborationMode: mode
-        ))
+        var turnId: String?
+        do {
+            let response = try await sendRPC(.turnStart(
+                id: allocRpcId(),
+                threadId: tid,
+                text: text,
+                model: model,
+                collaborationMode: mode
+            ))
+            if let error = response.error { throw CodexError(error) }
+            turnId = response.result?["turn"]?["id"]?.stringValue
+        } catch {
+            // 这一轮没有开始，不会再有 turn/completed
+            await finish(turn, error: error)
+        }
+
+        if isCurrent(turn) {
+            currentTurn?.id = turnId
+            currentTurn?.isAnswered = true
+        } else if isDrainingCanceledTurn {
+            // 等回复的时候用户已经取消，现在才知道要停哪一轮
+            await interruptCanceledTurn(id: turnId)
+        }
 
         // 等待 turn/completed 通知
-        try await turnCompletionSignal.wait(for: turnToken)
+        try await turn.completion.wait()
     }
 
     func cancelPrompt() async {
-        guard let tid = threadId else { return }
-        let turnToken = await turnCompletionSignal.activeTurnToken()
-        guard turnToken > 0 else { return }
+        guard let turn = currentTurn else { return }
+        canceledTurnDrainSignal = BufferedCompletionSignal()
         isDrainingCanceledTurn = true
-        await turnCompletionSignal.fail(CancellationError(), for: turnToken)
-        canceledTurnDrainTask?.cancel()
-        canceledTurnDrainTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(1))
-            await self?.finishCanceledTurnDrainIfNeeded()
+        await finish(turn, error: CancellationError())
+        // 还没有回复时不知道要停哪一轮，由 sendPrompt 收到回复后再停
+        if turn.isAnswered {
+            await interruptCanceledTurn(id: turn.id)
         }
-        _ = try? await sendRPC(.turnInterrupt(id: allocRpcId(), threadId: tid))
     }
 
     func disconnect() async {
@@ -355,7 +397,7 @@ actor CodexConnection: AgentConnection {
                 continue
             case .request(let req):
                 // 握手阶段不应出现服务端请求；仍按默认策略回复，避免对端阻塞
-                await sendServerResponse(CodexServerRequestBridge.defaultResponse(for: req))
+                await write(CodexServerRequestBridge.defaultResponse(for: req))
             }
         }
 
@@ -447,16 +489,17 @@ actor CodexConnection: AgentConnection {
     /// 处理 Codex 服务端请求：审批类交给权限 UI，其余按默认策略回复。
     private func handleServerRequest(_ req: CodexServerRequest) async {
         guard let permRequest = CodexServerRequestBridge.permissionRequest(for: req) else {
-            await sendServerResponse(CodexServerRequestBridge.defaultResponse(for: req))
+            await write(CodexServerRequestBridge.defaultResponse(for: req))
             return
         }
         let approved = await permissionRequestHandler?(permRequest) ?? false
-        await sendServerResponse(CodexServerRequestBridge.approvalResponse(for: req, approved: approved))
+        await write(CodexServerRequestBridge.approvalResponse(for: req, approved: approved))
     }
 
-    private func sendServerResponse(_ response: CodexServerResponse) async {
+    /// 写出一条消息，不等回复。
+    private func write(_ message: some Encodable) async {
         guard let transport,
-              let data = try? JSONEncoder().encode(response),
+              let data = try? JSONEncoder().encode(message),
               let json = String(data: data, encoding: .utf8) else { return }
         try? await transport.writeLine(json)
     }
@@ -481,21 +524,13 @@ actor CodexConnection: AgentConnection {
             let update = CodexMessageTranslator.translateDelta(delta)
             await updateHandler?(update)
 
-        case "turn/completed":
-            if isDrainingCanceledTurn {
-                isDrainingCanceledTurn = false
-                canceledTurnDrainTask?.cancel()
-                canceledTurnDrainTask = nil
-                await canceledTurnDrainSignal.succeed()
-                return
-            }
-            let turnToken = await turnCompletionSignal.activeTurnToken()
-            if turnToken > 0 {
-                await turnCompletionSignal.succeed(for: turnToken)
-            }
+        case "turn/started", "turn/completed", "error":
+            // 子 agent 会用别的 threadId 发同样的通知。老版本可能不带 threadId，缺失按自己的处理
+            guard notif.threadId == nil || notif.threadId == threadId else { return }
+            await handleTurnNotification(notif)
 
         case "thread/tokenUsage/updated", "account/rateLimits/updated",
-             "thread/started", "thread/status/changed", "turn/started",
+             "thread/started", "thread/status/changed",
              "serverRequest/resolved":
             // 信息性通知，静默忽略
             break
@@ -507,6 +542,39 @@ actor CodexConnection: AgentConnection {
         }
     }
 
+    /// 处理自己这个 thread 的 turn 通知。
+    private func handleTurnNotification(_ notif: CodexNotification) async {
+        // App 已经先结束的一轮，不能影响当前这一轮
+        let isEnded = notif.turnId.map { endedTurnIds.contains($0) } ?? false
+
+        switch notif.method {
+        case "turn/started":
+            // 真正开始之前的中断会被拒绝，所以已经取消的一轮开始时要再停一次
+            if isEnded { await interruptCanceledTurn(id: notif.turnId) }
+
+        case "turn/completed":
+            if let id = notif.turnId { endedTurnIds.remove(id) }
+            if isDrainingCanceledTurn {
+                await finishCanceledTurnDrainIfNeeded()
+            } else if !isEnded, let turn = currentTurn {
+                let failure = notif.turnFailure
+                await finish(turn, error: failure.map { $0.reason == nil ? turn.reportedError ?? $0 : $0 })
+            }
+
+        case "error":
+            guard !isEnded, let error = notif.finalError, let turn = currentTurn else { return }
+            currentTurn?.reportedError = error
+            // 后面一般紧跟着 turn/completed；如果这一轮还没开始就出错，就等不到它，由 App 来结束
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(1))
+                await self?.endFailedTurn(turn, error: error)
+            }
+
+        default:
+            break
+        }
+    }
+
     /// 处理断开连接。
     private func handleDisconnect() async {
         if isDrainingCanceledTurn {
@@ -515,9 +583,8 @@ actor CodexConnection: AgentConnection {
             canceledTurnDrainTask = nil
             await canceledTurnDrainSignal.fail(ACPConnectionError.disconnected)
         }
-        let turnToken = await turnCompletionSignal.activeTurnToken()
-        if turnToken > 0 {
-            await turnCompletionSignal.fail(ACPConnectionError.disconnected, for: turnToken)
+        if let turn = currentTurn {
+            await finish(turn, error: ACPConnectionError.disconnected)
         }
         for (_, buffer) in pendingRPC {
             await buffer.fail(ACPConnectionError.disconnected)
@@ -526,9 +593,49 @@ actor CodexConnection: AgentConnection {
         await disconnectHandler?()
     }
 
+    // MARK: - Turn 的结束
+
+    private func isCurrent(_ turn: Turn) -> Bool {
+        currentTurn?.completion === turn.completion
+    }
+
+    /// 结束当前这一轮，让 sendPrompt 返回。`error` 为 nil 表示正常完成。
+    private func finish(_ turn: Turn, error: (any Error)?) async {
+        guard isCurrent(turn) else { return }
+        currentTurn = nil
+        if let error {
+            await turn.completion.fail(error)
+        } else {
+            await turn.completion.succeed()
+        }
+    }
+
+    /// 报错以后没有等到 turn/completed，由 App 来结束这一轮。
+    private func endFailedTurn(_ turn: Turn, error: CodexError) async {
+        guard isCurrent(turn) else { return }
+        if let id = currentTurn?.id { endedTurnIds.insert(id) }
+        await finish(turn, error: error)
+    }
+
+    /// 让 Codex 停下用户取消的一轮。它报告结束之前下一条提示先等着，最多 1 秒。
+    private func interruptCanceledTurn(id: String?) async {
+        if isDrainingCanceledTurn {
+            canceledTurnDrainTask?.cancel()
+            canceledTurnDrainTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled else { return }
+                await self?.finishCanceledTurnDrainIfNeeded()
+            }
+        }
+        guard let id, let threadId else { return }
+        endedTurnIds.insert(id)
+        await write(CodexRPCRequest.turnInterrupt(id: allocRpcId(), threadId: threadId, turnId: id))
+    }
+
     private func finishCanceledTurnDrainIfNeeded() async {
         guard isDrainingCanceledTurn else { return }
         isDrainingCanceledTurn = false
+        canceledTurnDrainTask?.cancel()
         canceledTurnDrainTask = nil
         await canceledTurnDrainSignal.succeed()
     }
@@ -599,6 +706,7 @@ actor CodexConnection: AgentConnection {
     /// 设置 model（Codex 的 model 切换通过 turn/start 参数传递，不是独立 RPC）。
     func setModel(modelId: String) {
         pendingModel = modelId
+        threadModel = modelId
         if let modelsInfo {
             self.modelsInfo = ModelsInfo(
                 currentModelId: modelId,
@@ -609,6 +717,18 @@ actor CodexConnection: AgentConnection {
 
     /// 待发送的 mode（下次 turn/start 时生效）。
     private var pendingMode: String?
+    /// collaborationMode/list 给出的模式，里面可能指定了模型和推理强度。
+    private var modePresets: [AnyCodableJSON] = []
+
+    /// 刚选的模型优先，其次是模式自己指定的，都没有就沿用 thread 现在的。
+    private func collaborationMode(_ modeId: String) -> CodexCollaborationMode {
+        let preset = modePresets.first { $0["mode"]?.stringValue == modeId }
+        return CodexCollaborationMode(
+            mode: modeId,
+            model: pendingModel ?? preset?["model"]?.stringValue ?? threadModel ?? modelsInfo?.currentModelId,
+            reasoningEffort: preset?["reasoning_effort"]?.stringValue ?? threadReasoningEffort
+        )
+    }
 
     /// 设置 mode（同 model，通过 turn/start 参数传递）。
     func setMode(modeId: String) {

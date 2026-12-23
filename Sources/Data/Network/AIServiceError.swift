@@ -52,7 +52,7 @@ nonisolated enum AIServiceError: LocalizedError {
 nonisolated extension AIServiceError {
     /// 从错误响应里取出说明。
     init(statusCode: Int, body: Data) {
-        if let message = Self.object(from: body).flatMap(Self.message) {
+        if let message = Self.message(inBody: body) {
             self = .apiError(statusCode: statusCode, message: message)
             return
         }
@@ -76,6 +76,11 @@ nonisolated extension AIServiceError {
             500
         }
         self = .apiError(statusCode: statusCode, message: Self.message(in: json) ?? "Unknown stream error")
+    }
+
+    /// 从服务返回的 JSON 里取出错误说明。不是 JSON，或者里面没有说明时返回 nil。
+    static func message(inBody body: Data) -> String? {
+        object(from: body).flatMap(message)
     }
 
     private static let statusCodes: [(keyword: String, statusCode: Int)] = [

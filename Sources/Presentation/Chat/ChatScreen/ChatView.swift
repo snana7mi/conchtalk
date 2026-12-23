@@ -183,6 +183,7 @@ struct ChatView: View {
                     onPickFile: { isFilePickerPresented = true },
                     onBrowseRemote: { showRemoteBrowser = true },
                     onRemoveAttachment: { viewModel.removeAttachment($0) },
+                    canSendAttachments: !viewModel.directSessionCoordinator.hasActiveSession,
                     presentationState: viewModel.directModePresentation,
                     isConnectingToAgent: viewModel.directSessionCoordinator.isConnectingToAgent,
                     hasConfigData: !viewModel.directSessionCoordinator.state.metadata.configOptions.isEmpty || !viewModel.directSessionCoordinator.state.metadata.commands.isEmpty || viewModel.directSessionCoordinator.state.metadata.models != nil || viewModel.directSessionCoordinator.state.metadata.modes != nil,
@@ -260,7 +261,7 @@ struct ChatView: View {
             if viewModel.directModePresentation.isActive {
                 // 直连模式：退出直连，回到普通 AI 模式
                 Button {
-                    Task { await viewModel.directSessionCoordinator.disconnect(messages: viewModel.messages) }
+                    Task { await viewModel.leaveDirectMode() }
                 } label: {
                     Image(systemName: "escape")
                         .foregroundStyle(viewModel.directModePresentation.modeColors.accentColor)

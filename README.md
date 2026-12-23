@@ -36,6 +36,7 @@ ConchTalk currently supports two ways to work:
    Configure your own endpoint, API key, and model. ConchTalk speaks four API formats natively: OpenAI-compatible Chat Completions, OpenAI Responses, Anthropic Messages, and Google Gemini. There is no ConchTalk-hosted fallback. On iOS 27 or later with Apple Intelligence, you can use **Apple Private Cloud Compute** instead of an endpoint.
 2. **Direct agent mode**
    If a compatible agent is already available on the remote server, ConchTalk can connect to it directly over SSH — no daemon or relay service is installed on your server. Reconnecting within 14 days resumes the previous agent session (ACP `session/resume` or `session/load`, Claude Code `--resume`, Codex `thread/resume`); clearing the context starts a fresh one. When an ACP agent reports `usage_update`, the direct-mode sheet shows how much of the agent's context window is in use. The agent's tool calls stay in the chat after each turn, in the same form as ConchTalk's own steps, and are left out of what ConchTalk's own model sees. When an agent requests tool approval via `session/request_permission` (ACP), `control_request` / `can_use_tool` (Claude Code, launched with `--permission-prompt-tool stdio`), or `item/commandExecution/requestApproval` / `item/fileChange/requestApproval` (Codex app-server, threads started with `approvalPolicy: on-request`), the app shows a permission dialog and responds with the ACP-compliant `outcome`/`optionId` (auto-denied after 300 seconds with no action).
+   Messages you send while the agent is still working wait and are sent one by one as each turn ends; until then you can withdraw them. If the session ends first, their text goes back into the input field.
 
 The current codebase includes built-in support or detection for agents such as:
 
@@ -205,7 +206,7 @@ Key runtime paths:
 - **Steps in the chat**: the agent loop reports `ToolStepEvent`s that update the running `ActiveToolStep`s in `TaskStreamingStateStore`; finished calls are saved with their `ToolOutcome`. Direct agents' tool calls are normalized to `AgentToolStep` and saved as the same kind of message, so both use one `ToolStepView`
 - **SSH execution**: remote commands run through isolated exec channels rather than a shared persistent shell state
 - **Background task management**: `TaskExecutionCoordinator` orchestrates task queuing, execution, approval continuations, and post-processing; `PerServerTaskQueue` manages per-server FIFO queues; `LiveActivityManager` starts a Live Activity to extend background runtime and surface task status on the Lock Screen and Dynamic Island; a native 30-second background task acts as fallback
-- **Direct agent mode**: `DirectAgentSession` routes connections to Claude Code, Codex, or ACP-based agents depending on agent type; tool permission requests from the agent surface a user approval dialog with ACP-compliant responses
+- **Direct agent mode**: `DirectAgentSession` routes connections to Claude Code, Codex, or ACP-based agents depending on agent type; tool permission requests from the agent surface a user approval dialog with ACP-compliant responses. Each agent reports its process ID and start time when it starts, so leaving ends only that process and the ones it started, never an agent the user runs on the same server
 
 ## Platform and Tech Stack
 

@@ -1,0 +1,16 @@
+diff --git a/Vendor/Citadel/Sources/Citadel/SFTP/Client/SFTPFile.swift b/Vendor/Citadel/Sources/Citadel/SFTP/Client/SFTPFile.swift
+index 2873db5..1d03d33 100644
+--- a/Vendor/Citadel/Sources/Citadel/SFTP/Client/SFTPFile.swift
++++ b/Vendor/Citadel/Sources/Citadel/SFTP/Client/SFTPFile.swift
+@@ -179,6 +179,11 @@ public final class SFTPFile {
+                         length: UInt32(consumed)
+                     )
+                     
++                    // ConchTalk patch: an empty buffer means end of file, even when the server announced
++                    // more: files in /sys claim a whole page, others shrink while they are being read.
++                    // This used to loop forever, waiting for bytes that do not exist.
++                    if data.readableBytes == 0 { break }
++
+                     readableBytes -= UInt64(data.readableBytes)
+                     buffer.writeBuffer(&data)
+                 }

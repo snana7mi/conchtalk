@@ -204,6 +204,7 @@ DirectSessionCoordinator.connect(agent:cwd:sshClient:)
 
 发送消息:
 ChatViewModel.sendMessage() [直连代理时]
+  → ChatViewModel.sendToDirectAgent()                [代理还在忙时先排队：只在界面上，发出时才保存]
   → DirectSessionCoordinator.sendPrompt()
     → DirectAgentSession.sendPrompt()
       → ClaudeCodeConnection / ACPAgentConnection 写入
@@ -211,6 +212,13 @@ ChatViewModel.sendMessage() [直连代理时]
         → yield(.streamUpdate)                        [进行中的内容]
     → 一轮结束、取消或断线 → yield(.turnReady)        [代理说的话和执行的步骤，按发生的顺序]
   → ChatViewModel 收到事件 → 更新 UI 并保存
+    → 代理空闲了 → sendNextQueuedDirectMessage()     [发出下一条排队的消息]
+    → 会话先结束 → returnQueuedDirectMessages()      [没发出的文字放回输入框，不交给普通 AI 或别的代理]
+
+断开、连接失败或取消:
+DirectAgentSession.disconnect()，或 connect() 出错时
+  → SSHProcessTransport / SSHACPTransport.close()
+    → RemoteAgentProcess.end()                        [只结束本次启动的代理和它启动的进程，按启动时报告的进程号和启动时间核对]
 ```
 
 ### 后台任务管理

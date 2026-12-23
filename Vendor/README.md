@@ -15,7 +15,7 @@
 
 | 目录 | 上游来源 | 本地改动 |
 |---|---|---|
-| `Citadel/` | [orlandos-nl/Citadel](https://github.com/orlandos-nl/Citadel) tag `0.12.1`（`ae8562f`） | `Package.swift`：swift-nio-ssh 依赖改为 `.package(path: "../swift-nio-ssh")`；删除 `CitadelServerExample` 示例目标、仅示例使用的 ColorizeSwift 依赖和 `CitadelTests` 目标。`Sources/Citadel/ClientSession.swift` 应用 `patches/citadel-close-on-failed-handshake.patch`：握手失败时关闭 TCP 连接（上游只返回错误，连接会留到服务端登录超时）；新增 `Sources/Citadel/TTY/Client/RunningCommand.swift`：执行一条命令并分别给出标准输出、标准错误、退出码与信号，可以中途关闭（上游的执行接口在退出码非 0 时直接抛错，拿不到信号，也区分不出命令是否已经发出） |
+| `Citadel/` | [orlandos-nl/Citadel](https://github.com/orlandos-nl/Citadel) tag `0.12.1`（`ae8562f`） | `Package.swift`：swift-nio-ssh 依赖改为 `.package(path: "../swift-nio-ssh")`；删除 `CitadelServerExample` 示例目标、仅示例使用的 ColorizeSwift 依赖和 `CitadelTests` 目标。`Sources/Citadel/ClientSession.swift` 应用 `patches/citadel-close-on-failed-handshake.patch`：握手失败时关闭 TCP 连接（上游只返回错误，连接会留到服务端登录超时）；`Sources/Citadel/SFTP/Client/SFTPFile.swift` 应用 `patches/citadel-read-all-stops-at-eof.patch`：`readAll()` 读到文件末尾就结束（上游要等到读满开始时报告的大小，遇到 `/sys` 里的文件或读取途中变短的文件会一直循环下去）；新增 `Sources/Citadel/TTY/Client/RunningCommand.swift`：执行一条命令并分别给出标准输出、标准错误、退出码与信号，可以中途关闭（上游的执行接口在退出码非 0 时直接抛错，拿不到信号，也区分不出命令是否已经发出） |
 | `swift-nio-ssh/` | [Wellz26/swift-nio-ssh](https://github.com/Wellz26/swift-nio-ssh) tag `0.3.7`（`d88989f`） | `Sources/NIOSSH/Keys And Signatures/NIOSSHSignature.swift` 应用 `patches/swift-nio-ssh-GHSA-998x-vgvp-xwpc.patch`（即 apple commit `31cdc3c` 的源码部分）；`Package.swift` 仅保留 `NIOSSH` 库目标（删除示例、测试、swift-docc-plugin） |
 | `patches/` | — | 所应用补丁的原始 diff，便于审查/重放 |
 
@@ -48,6 +48,7 @@ xcodebuild -project ConchTalk.xcodeproj -scheme ConchTalk -destination 'generic/
 3. 运行 `xcodebuild -resolvePackageDependencies`，确认 `Package.resolved` 中 swift-nio-ssh 版本包含修复。
 4. 删除整个 `Vendor/` 目录，构建并跑测试。`HostKeyFirstConnectionTests` 会检查握手失败后连接是否已关闭；
    上游没有这项修复时它会超时失败，需要继续保留补丁或向上游提交。
+   `SFTPReadTests` 同样会检查 `readAll()` 能否读完比报告的大小短的文件。
    `NIOSSHClient.run` 依赖本地新增的 `startCommand(_:)`，上游没有这个接口；恢复上游前要先把 `RunningCommand.swift` 改写成
    app 内的扩展，或提交给上游。
 
