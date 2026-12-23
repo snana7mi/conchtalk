@@ -339,10 +339,11 @@ struct AgentLoopTests {
 
         #expect(messages.last?.content == "ok")
         #expect(ai.callCount("sendSimpleMessage") == 1)
-        let last = try #require(ai.callHistory.last?.history)
-        #expect(last.contains { $0.content.contains("could not be summarised") })
-        #expect(last.contains { $0.content == "earlier" })
-        #expect(last.count < history.count)
+        let last = try #require(ai.callHistory.last)
+        #expect(last.message == "go")
+        #expect(last.history?.first?.content.contains("could not be summarised") == true)
+        #expect(last.history?.contains { $0.content == "earlier" } == false)
+        #expect(try #require(last.history?.count) < history.count)
     }
 
     @Test("空间用完、交接说明又写不成时，每次请求前只试一遍")

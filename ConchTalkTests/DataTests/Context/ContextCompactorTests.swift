@@ -18,8 +18,9 @@ struct ContextCompactorTests {
     /// 30 条 × 约 1000 token，头部约 10 条要被压缩。
     private func makeLargeHistory() -> [Message] {
         let filler = String(repeating: "x", count: 4_000)
+        let start = Date(timeIntervalSinceNow: -3_600)
         return (0..<30).map { i in
-            TestFixtures.makeMessage(role: i % 2 == 0 ? .user : .assistant, content: "\(i) " + filler)
+            TestFixtures.makeMessage(role: i % 2 == 0 ? .user : .assistant, content: "\(i) " + filler, timestamp: start.addingTimeInterval(Double(i)))
         }
     }
 
