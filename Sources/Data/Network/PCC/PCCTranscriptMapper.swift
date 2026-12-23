@@ -78,6 +78,8 @@ nonisolated enum PCCTranscriptMapper {
             let id = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(9))
             var toolCall = ToolCall(id: id, toolName: call.toolName, argumentsJSON: data, explanation: explanation)
             toolCall.responseID = responseID
+            // 参数没写完时，框架会把 JSON 补齐，半截命令看起来也是完整的。标出来，上层就不会执行
+            if !call.arguments.isComplete { toolCall.truncatedByMaxTokens = true }
             return toolCall
         }
     }
@@ -93,10 +95,11 @@ nonisolated enum PCCTranscriptMapper {
     static func reasoningText(in entries: some Collection<Transcript.Entry>) -> String {
         entries.compactMap { entry -> String? in
             guard case .reasoning(let reasoning) = entry else { return nil }
-            return reasoning.segments.compactMap { segment -> String? in
+            let text = reasoning.segments.compactMap { segment -> String? in
                 if case .text(let text) = segment { return text.content }
                 return nil
             }.joined()
+            return text.isEmpty ? nil : text
         }.joined(separator: "\n")
     }
 

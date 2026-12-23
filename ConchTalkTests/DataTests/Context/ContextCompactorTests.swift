@@ -144,6 +144,22 @@ struct ContextCompactorTests {
         #expect(prompt.contains("omitted from the middle"))
     }
 
+    @Test("模型说要压缩的对话太长：只带一半再写一次，还是太长就算了", arguments: [80_000, 1_000])
+    func noteWriterRetriesWithLess(longestAccepted: Int) async throws {
+        let aiService = MockAIService()
+        aiService.simpleMessageHandler = { prompt in
+            guard prompt.count <= longestAccepted else { throw AIServiceError.apiError(statusCode: 413, message: "too large") }
+            return "NOTE"
+        }
+        let history = [Message(role: .user, content: "collect the codes")] + (0..<10).map { fileRead($0, length: 24_000) }
+        let compacted = await ContextCompactor(aiService: aiService, memoryService: nil)
+            .compact(serverID: UUID(), messages: history, budget: ContextBudget(maxTokens: 60_000))
+        #expect((compacted?.first?.content.contains("NOTE") == true) == (longestAccepted == 80_000))
+        let lengths = aiService.callHistory.compactMap(\.message?.count)
+        try #require(lengths.count == 2)
+        #expect(lengths[1] < lengths[0] * 2 / 3)
+    }
+
     @Test("用户最近一次的要求原样保留")
     func keepsLatestRequest() async throws {
         let compacted = try #require(await makeCompactor(summaryText: "S").compact(serverID: UUID(), messages: longRun(callsPerReply: 1), budget: budget))

@@ -58,9 +58,6 @@ private func collectContent(_ stream: AsyncStream<StreamingDelta>) async -> (con
     return (content, errors)
 }
 
-private func send(_ service: RoutingAIService) -> AsyncStream<StreamingDelta> {
-    service.sendMessageStreaming("hi", conversationHistory: [], serverContext: "", serverID: nil, permissionLevel: .standard, serverName: "s", serverCapabilities: .unknown)
-}
 
 // MARK: - 设置
 
@@ -126,6 +123,12 @@ struct AIProviderSettingsTests {
         #expect(settings.hasCustomEndpointConfigured)
         settings.modelName = "  "
         #expect(!settings.hasCustomEndpointConfigured)
+        settings.modelName = "m"
+        settings.endpointURL = " "
+        #expect(!settings.hasCustomEndpointConfigured)
+        settings.endpointURL = "https://x"
+        settings.apiKey = ""
+        #expect(!settings.hasCustomEndpointConfigured)
     }
 }
 
@@ -160,43 +163,57 @@ struct PCCFallbackPolicyTests {
 
 @Suite("RoutingAIService")
 struct RoutingAIServiceTests {
-    @Test("未选用 PCC 时直接走自有端点")
-    func usesCustomWhenNotSelected() async {
+    /// 两种流式请求：用户的消息，和执行完工具以后的结果。
+    enum Request: CaseIterable {
+        case message, toolResult
+
+        func send(to service: RoutingAIService) -> AsyncStream<StreamingDelta> {
+            switch self {
+            case .message:
+                service.sendMessageStreaming("hi", conversationHistory: [], serverContext: "", serverID: nil, permissionLevel: .standard, serverName: "s", serverCapabilities: .unknown)
+            case .toolResult:
+                service.sendToolResultStreaming("50%", forToolCall: TestFixtures.makeToolCall(), conversationHistory: [], serverContext: "", serverID: nil, permissionLevel: .standard, serverName: "s", serverCapabilities: .unknown)
+            }
+        }
+    }
+
+    @Test("未选用 PCC 时直接走自有端点", arguments: Request.allCases)
+    func usesCustomWhenNotSelected(request: Request) async {
         let custom = StubAIService(deltas: [.content("custom"), .done])
         let pcc = StubAIService(deltas: [.content("pcc"), .done])
         let service = RoutingAIService(custom: custom, pcc: pcc, isPCCSelected: { false }, isCustomEndpointConfigured: { true })
-        let result = await collectContent(send(service))
+        let result = await collectContent(request.send(to: service))
         #expect(result.content == "custom")
         #expect(pcc.streamCalls == 0)
     }
 
-    @Test("PCC 首个事件即失败时回退到自有端点")
-    func fallsBackBeforeOutput() async {
+    @Test("PCC 首个事件即失败时回退到自有端点", arguments: Request.allCases)
+    func fallsBackBeforeOutput(request: Request) async {
         let custom = StubAIService(deltas: [.content("custom"), .done])
         let pcc = StubAIService(deltas: [.error(PCCServiceError(failure: .networkFailure))])
         let service = RoutingAIService(custom: custom, pcc: pcc, isPCCSelected: { true }, isCustomEndpointConfigured: { true })
-        let result = await collectContent(send(service))
+        let result = await collectContent(request.send(to: service))
         #expect(result.content == "custom")
         #expect(result.errors.isEmpty)
     }
 
-    @Test("未配置自有端点时把 PCC 错误交给上层")
-    func surfacesErrorWithoutCustom() async {
+    @Test("未配置自有端点时把 PCC 错误交给上层", arguments: Request.allCases)
+    func surfacesErrorWithoutCustom(request: Request) async {
         let custom = StubAIService(deltas: [.content("custom")])
         let pcc = StubAIService(deltas: [.error(PCCServiceError(failure: .serviceUnavailable))])
         let service = RoutingAIService(custom: custom, pcc: pcc, isPCCSelected: { true }, isCustomEndpointConfigured: { false })
-        let result = await collectContent(send(service))
+        let result = await collectContent(request.send(to: service))
         #expect(result.content.isEmpty)
         #expect((result.errors.first as? PCCServiceError)?.failure == .serviceUnavailable)
         #expect(custom.streamCalls == 0)
     }
 
-    @Test("已输出内容后失败不再回退，避免重复回答")
-    func noFallbackAfterOutput() async {
+    @Test("已输出内容后失败不再回退，避免重复回答", arguments: Request.allCases)
+    func noFallbackAfterOutput(request: Request) async {
         let custom = StubAIService(deltas: [.content("custom")])
         let pcc = StubAIService(deltas: [.content("partial"), .error(PCCServiceError(failure: .networkFailure))])
         let service = RoutingAIService(custom: custom, pcc: pcc, isPCCSelected: { true }, isCustomEndpointConfigured: { true })
-        let result = await collectContent(send(service))
+        let result = await collectContent(request.send(to: service))
         #expect(result.content == "partial")
         #expect(result.errors.count == 1)
         #expect(custom.streamCalls == 0)

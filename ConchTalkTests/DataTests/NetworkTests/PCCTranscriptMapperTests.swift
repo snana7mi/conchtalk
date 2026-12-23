@@ -36,12 +36,26 @@ struct PCCTranscriptMapperTests {
         let calls = PCCTranscriptMapper.toolCalls(in: entries)
         #expect(calls.map(\.id) == ["call_1"])
         #expect(calls.first?.toolName == "execute_ssh_command")
+        #expect(try calls.first?.arguments.value(String.self, forProperty: "command") == "df -h")
 
         guard case .toolOutput(let output) = entries[2] else { Issue.record("expected tool output"); return }
         #expect(output.id == "call_1")
         #expect(output.toolName == "execute_ssh_command")
+        #expect(text(of: output.segments) == "/dev/sda1 50%")
 
-        guard case .response = entries[3] else { Issue.record("expected response"); return }
+        guard case .response(let response) = entries[3] else { Issue.record("expected response"); return }
+        #expect(text(of: response.segments) == "Disk is half full.")
+    }
+
+    @available(iOS 27.0, macOS 27.0, *)
+    private func text(of segments: [Transcript.Segment]) -> String {
+        segments.map { if case .text(let text) = $0 { text.content } else { "?" } }.joined()
+    }
+
+    /// 工具参数交给模型时的样子。
+    @available(iOS 27.0, macOS 27.0, *)
+    private func declaredParameters(of tool: PCCToolProxy) throws -> [String: Any] {
+        try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(tool.parameters)) as? [String: Any])
     }
 
     @Test("模型工具调用转换为应用 ToolCall，保留参数与说明，ID 改用各家都接受的写法")
@@ -81,6 +95,13 @@ struct PCCTranscriptMapperTests {
         ]]
         let proxies = PCCToolProxy.proxies(fromOpenAIDefinitions: definitions)
         #expect(proxies.map(\.name) == ["execute_ssh_command"])
+        let schema = try declaredParameters(of: proxies[0])
+        #expect(schema["required"] as? [String] == ["command"])
+        let properties = try #require(schema["properties"] as? [String: [String: Any]])
+        #expect(properties.keys.sorted() == ["command", "mode", "nested", "paths", "timeout"])
+        #expect(properties.compactMapValues { $0["type"] as? String } == ["command": "string", "mode": "string", "paths": "array", "timeout": "integer"])
+        #expect(properties["command"]?["description"] as? String == "Shell command")
+        #expect(properties["mode"]?["enum"] as? [String] == ["read", "write"])
         #expect(PCCSchemaConverter.primaryType(of: ["type": ["null", "number"]]) == "number")
     }
 
@@ -97,7 +118,18 @@ struct PCCTranscriptMapperTests {
             let function: [String: Any] = ["name": tool.name, "description": tool.description, "parameters": tool.parametersSchema]
             return ["type": "function", "function": function]
         }
-        #expect(PCCToolProxy.proxies(fromOpenAIDefinitions: definitions).map(\.name) == tools.map(\.name))
+        let proxies = PCCToolProxy.proxies(fromOpenAIDefinitions: definitions)
+        #expect(proxies.map(\.name) == tools.map(\.name))
+        for (tool, proxy) in zip(tools, proxies) {
+            let declared = try declaredParameters(of: proxy)
+            #expect(parameterNames(in: declared) == parameterNames(in: tool.parametersSchema), "\(tool.name)")
+        }
+    }
+
+    /// 参数名，必填的后面加 `*`。
+    private func parameterNames(in schema: [String: Any]) -> [String] {
+        let required = schema["required"] as? [String] ?? []
+        return (schema["properties"] as? [String: Any] ?? [:]).keys.map { required.contains($0) ? "\($0)*" : $0 }.sorted()
     }
 
     @Test("上下文超限交给上层压缩后重试；PCC 自身的故障交给路由；其他错误原样交出")
@@ -107,6 +139,9 @@ struct PCCTranscriptMapperTests {
         #expect((PCCAIService.reported(overflow) as? AIServiceError)?.isContextOverflow == true)
         let network = PrivateCloudComputeLanguageModel.Error.networkFailure(.init(debugDescription: "net"))
         #expect((PCCAIService.reported(network) as? PCCServiceError)?.failure == .networkFailure)
+        // 请求太频繁时 Apple 会拒绝一段时间，长任务很容易遇到
+        let busy = LanguageModelError.rateLimited(.init(resetDate: nil, debugDescription: "slow down"))
+        #expect((PCCAIService.reported(busy) as? PCCServiceError)?.failure == .serviceUnavailable)
         let refusal = LanguageModelError.refusal(.init(explanation: "no", debugDescription: "no"))
         #expect(PCCAIService.reported(refusal) is LanguageModelError)
     }

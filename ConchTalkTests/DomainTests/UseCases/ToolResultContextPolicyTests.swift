@@ -69,6 +69,22 @@ struct ToolResultContextPolicyTests {
         #expect(shortened?.allSatisfy(\.hasStaleThinking) == true)
     }
 
+    @Test("最近的结果也太长：每次把最长的减半，短的不动，直到没有大段结果")
+    func halvesLongestOutputs() throws {
+        func output(_ length: Int) -> String { "HEAD" + String(repeating: "x", count: length - 8) + "TAIL" }
+        var history = [Message(role: .user, content: output(50_000)), toolMessage(output(16_000)), toolMessage(output(9_000)), toolMessage(output(3_000))]
+        let limits = [8_000, 4_000, 2_000]
+        for limit in limits {
+            history = try #require(ToolResultContextPolicy.halvingLongestOutputs(in: history))
+            let texts = history.dropFirst().map(ToolResultText.text)
+            #expect(texts.allSatisfy { $0.count < limit + 200 && $0.hasPrefix("HEAD") && $0.hasSuffix("TAIL") })
+            #expect((texts[2].count == 3_000) == (limit > 3_000))
+        }
+        #expect(ToolResultContextPolicy.halvingLongestOutputs(in: history) == nil)
+        #expect(history[0].content.count == 50_000)
+        #expect(history.allSatisfy { $0.hasStaleThinking })
+    }
+
     @Test("新一轮开始时：边界按批推进，更早的消息内容不变（提示缓存友好）")
     func clearingIsCacheStable() {
         let big = String(repeating: "y", count: 3_000)

@@ -52,7 +52,7 @@ ConchTalk does not operate a backend that receives, proxies, or synchronizes you
 |---|---|
 | Server metadata, chat history, memories, settings, and task state | Stored on your device |
 | SSH passwords, private keys, and provider API keys | Stored in the iOS Keychain |
-| AI prompts and relevant context | Your configured AI endpoint, or Apple Private Cloud Compute if you choose it |
+| AI prompts and relevant context | Your configured AI endpoint. If you choose Apple Private Cloud Compute, Apple; when that is unavailable or has reached its daily limit, your own endpoint if you have configured one |
 | SSH commands, files, and direct-agent messages | Your configured remote server |
 | Optional web-search queries | Your selected Brave, Exa, AnySearch, or Tavily service |
 | Public IP resolved from a configured server host | The public Country API at `api.country.is`, for a two-letter country code |
@@ -79,8 +79,8 @@ None of these flows passes through a ConchTalk account, gateway, relay, or cloud
 - Show a live plan checklist for multi-step work (`update_plan`) and ask you a question with tappable answer choices when it needs a decision (`ask_user`)
 - Keep a task running after you leave the app: tasks you start in the foreground are handed to iOS continued processing (`BGContinuedProcessingTask`, iOS 26+), with progress and a Stop button in the system UI
 - Read `~/AGENTS.md` and the `name`/`description` of `~/.agents/skills/*/SKILL.md` on the server (read-only, once per connection) and include them as server reference context
-- Keep working through long tasks: large tool outputs keep their head and tail, and results from earlier turns are shortened only when a new turn starts (stable for prompt caching). When space runs out, the earlier conversation is replaced with a handoff note that keeps the goal, your limits, what was changed, what was found, and the next step, and your next message continues from that note. Only if no note can be written are older outputs shortened, and as a last resort dropped. The context budget is capped to the model's context window minus the reply budget
-- Recover from interruptions: a dropped connection is reported to the model as "may or may not have finished", so it checks the server before running anything again; AI requests are retried with backoff, and steps that already ran are kept when you stop a task or a request fails
+- Keep working through long tasks: large tool outputs keep their head and tail, and results from earlier turns are shortened only when a new turn starts (stable for prompt caching). When space runs out, the earlier conversation is replaced with a handoff note that keeps the goal, your limits, what was changed, what was found, and the next step, and your next message continues from that note. Only if no note can be written are older outputs shortened, and as a last resort dropped. If the newest outputs alone are too long for the model, they are shortened too. The context budget is capped to the model's context window minus the reply budget
+- Recover from interruptions: a dropped connection is reported to the model as "may or may not have finished", so it checks the server before running anything again; requests to your own AI endpoint are retried with backoff, and steps that already ran are kept when you stop a task or a request fails
 - Run consecutive read-only tool calls from one model response in parallel (up to 4), while writes, approvals, and special tools stay serial and in order
 - Set a per-server command allow list and deny list, and revoke saved always-allow rules from the same screen
 
@@ -198,7 +198,7 @@ Sources/
 Key runtime paths:
 
 - **Chat session coordination**: `ChatSessionCoordinator` acts as the single source of truth for a chat session; direct agent mode is managed by `DirectSessionCoordinator`
-- **AI requests**: `RoutingAIService` sends each request to the provider chosen in Settings. `UserAIService` reads the endpoint, API key, model, and API format stored by the user, then calls that provider directly; `PCCAIService` (iOS 27+) calls Apple Private Cloud Compute through the Foundation Models framework. If Private Cloud Compute fails before any output, the request goes to the user's own endpoint when one is configured. There is no platform token, account entitlement, managed endpoint, or fallback gateway
+- **AI requests**: `RoutingAIService` sends each request to the provider chosen in Settings. `UserAIService` reads the endpoint, API key, model, and API format stored by the user, then calls that provider directly; `PCCAIService` (iOS 27+) calls Apple Private Cloud Compute through the Foundation Models framework. If Private Cloud Compute is unavailable, cannot be reached, or has reached a limit, and nothing has been output yet, the request goes to the user's own endpoint when one is configured. There is no platform token, account entitlement, managed endpoint, or fallback gateway
 - **AI agent loop**: `ExecuteNaturalLanguageCommandUseCase` drives the cycle of model response → tool call → tool result → next model response
 - **Subagent orchestration**: `dispatch_subagent` is intercepted in the agent loop and run by `SubagentRunner`, which executes roles defined under `Subagents/` with bounded concurrency, restricted tool registries (no nested dispatch), and confirmation requests serialized through `SubagentApprovalGate`
 - **Tool execution path**: tool calls are checked by `ToolSafetyGate` and executed through `StreamingToolExecutor` when streaming is supported

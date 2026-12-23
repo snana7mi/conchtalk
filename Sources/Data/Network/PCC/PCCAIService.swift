@@ -11,7 +11,8 @@ import FoundationModels
 @available(iOS 27.0, macOS 27.0, *)
 nonisolated final class PCCAIService: AIServiceProtocol, ToolScopableAIService, @unchecked Sendable {
     /// 工具结果回填后用于驱动下一轮回复的提示（Foundation Models 每轮需要一个新的 prompt）。
-    static let toolContinuationPrompt = "[System: The tool results are above. Continue the task.]"
+    /// 它看起来像用户说的话。回复要用用户最近一条消息的语言，所以写明这一句不算。
+    static let toolContinuationPrompt = "[System: The tool results are above. Continue the task. This line is not from the user; keep writing in the language of the user's own latest message.]"
 
     private let toolRegistry: ToolRegistryProtocol
     private let skillRegistry: any SkillLookingUp
@@ -63,8 +64,15 @@ nonisolated final class PCCAIService: AIServiceProtocol, ToolScopableAIService, 
         }
     }
 
-    /// 把 Foundation Models 的 PCC 错误映射为 `PCCFailure`；其他错误（如安全拦截、上下文超限）返回 nil。
+    /// 把 Foundation Models 的错误映射为 `PCCFailure`；与请求内容有关的错误（如安全拦截、上下文超限）返回 nil。
     static func failure(from error: Error) -> PCCFailure? {
+        if let error = error as? LanguageModelError {
+            switch error {
+            // 限流是短时间内请求太多，和每日限额是两回事
+            case .rateLimited, .timeout: return .serviceUnavailable
+            default: return nil
+            }
+        }
         guard let pccError = error as? PrivateCloudComputeLanguageModel.Error else { return nil }
         switch pccError {
         case .quotaLimitReached(let info): return .quotaLimitReached(resetDate: info.resetDate)
@@ -240,8 +248,12 @@ nonisolated final class PCCAIService: AIServiceProtocol, ToolScopableAIService, 
             }
         } catch let error as LanguageModelSession.ToolCallError where error.underlyingError is PCCToolInterception {
             // 模型请求调用工具：取出这次的全部调用，交回上层执行。
-            let calls = PCCTranscriptMapper.toolCalls(in: session.transcript.dropFirst(historyCount))
-            for call in PCCTranscriptMapper.toolCalls(from: calls, responseID: UUID().uuidString) {
+            // 会话有了正文才产出快照，没说话就直接调用时，思考内容也只在记录里。
+            let entries = session.transcript.dropFirst(historyCount)
+            if let delta = PCCStreamDiff.delta(previous: emittedReasoning, current: PCCTranscriptMapper.reasoningText(in: entries)) {
+                continuation.yield(.reasoning(delta))
+            }
+            for call in PCCTranscriptMapper.toolCalls(from: PCCTranscriptMapper.toolCalls(in: entries), responseID: UUID().uuidString) {
                 continuation.yield(.toolCall(call))
             }
         } catch is CancellationError {

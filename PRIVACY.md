@@ -10,7 +10,7 @@ ConchTalk ("the app", "we", "us") is an AI-assisted SSH client for iOS. We do no
 - We do **not** require or provide a ConchTalk account, sign-in, subscription, or billing profile.
 - Server configurations, chat history, memories, and system profiles are stored locally on your device.
 - SSH passwords, private keys, and AI or optional web-search provider API keys are stored in the iOS Keychain.
-- AI requests are sent directly to the AI endpoint you configure, under that provider's terms. If you choose Apple Private Cloud Compute as the AI provider (iOS 27 or later), your prompts, conversation context, and SSH command output are processed by Apple Private Cloud Compute instead.
+- AI requests are sent directly to the AI endpoint you configure, under that provider's terms. If you choose Apple Private Cloud Compute as the AI provider (iOS 27 or later), your prompts, conversation context, and SSH command output are processed by Apple Private Cloud Compute instead. When it is unavailable or has reached its daily limit, they go to your own endpoint if you have configured one.
 - When you enable web search, search queries are sent directly to the Brave, Exa, AnySearch, or Tavily service you select, under that provider's terms.
 - SSH traffic is sent directly to remote machines you configure. There is no ConchTalk relay.
 - To display a server's country, the public IP address resolved from its configured host is sent directly to the third-party Country API at `api.country.is`.

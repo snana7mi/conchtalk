@@ -9,6 +9,7 @@ import FoundationModels
 private nonisolated struct ScriptedModel: LanguageModel {
     enum Step: Sendable {
         case text(String)
+        case thinking(String)
         /// 工具调用的一段参数。`group` 不同的调用分属不同的条目。
         case call(group: String, id: String, arguments: String)
         case failure(any Error)
@@ -29,6 +30,8 @@ private nonisolated struct ScriptedModel: LanguageModel {
                 switch step {
                 case .text(let text):
                     await channel.send(.response(entryID: "answer", action: .appendText(text, tokenCount: 1)))
+                case .thinking(let text):
+                    await channel.send(.reasoning(entryID: "thoughts", action: .appendText(text, tokenCount: 1)))
                 case .call(let group, let id, let arguments):
                     await channel.send(.toolCalls(entryID: group, action: .toolCall(
                         id: id, name: "execute_ssh_command", action: .appendArguments(arguments, tokenCount: 1)
@@ -73,12 +76,13 @@ struct PCCStreamingTests {
         for await delta in stream {
             switch delta {
             case .content(let text): texts.append(text)
+            case .reasoning(let text): texts.append("thinking: \(text)")
             case .toolCall(let call):
                 responseIDs.insert(call.responseID)
-                texts.append("run: \(try call.decodedArguments()["command"] as? String ?? "?")")
+                texts.append("\(call.isTruncated ? "cut off" : "run"): \(try call.decodedArguments()["command"] as? String ?? "?")")
             case .done: texts.append("done")
             case .error(let error): texts.append("error: \(error)")
-            case .reasoning, .retrying, .usage: break
+            case .retrying, .usage: break
             }
         }
         #expect(responseIDs.count <= 1, "同一次回复里的调用要有同一个 responseID")
@@ -111,6 +115,26 @@ struct PCCStreamingTests {
         let expected = ["Let me check.", "run: df -h", "run: uptime", "run: free -m", "done"]
         #expect(try await received(steps) == expected)
         #expect(try await received(steps, history: []) == expected)
+    }
+
+    @Test("没说话就直接调用工具时，思考内容也交出，而且只交一次")
+    func reportsThinkingBeforeCalls() async throws {
+        guard #available(iOS 27.0, macOS 27.0, *) else { return }
+        let thinking = ScriptedModel.Step.thinking("The disk may be full.")
+        let call = ScriptedModel.Step.call(group: "a", id: "N1", arguments: #"{"command":"df -h"}"#)
+        #expect(try await received([thinking, call]) == ["thinking: The disk may be full.", "run: df -h", "done"])
+        let spoken = try await received([thinking, .text("Let me check."), call])
+        #expect(spoken == ["thinking: The disk may be full.", "Let me check.", "run: df -h", "done"])
+    }
+
+    @Test("命令还没写完回复就结束：标记为截断，上层不会执行")
+    func marksCutOffCalls() async throws {
+        guard #available(iOS 27.0, macOS 27.0, *) else { return }
+        let steps: [ScriptedModel.Step] = [
+            .call(group: "a", id: "N1", arguments: #"{"command":"uptime"}"#),
+            .call(group: "a", id: "N2", arguments: #"{"command":"rm -rf /srv/data"#),
+        ]
+        #expect(try await received(steps) == ["run: uptime", "cut off: rm -rf /srv/data", "done"])
     }
 
     @Test("没有调用工具时，只交出正文")
