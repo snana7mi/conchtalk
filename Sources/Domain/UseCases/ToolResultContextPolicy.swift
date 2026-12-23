@@ -5,6 +5,7 @@ import Foundation
 /// 1. 单条输出超过上限时保留头尾（错误信息和汇总通常在结尾）。
 /// 2. 新一轮开始时，把很久以前的结果缩短一次（`settled`）。
 /// 3. 运行途中只有空间不够、又写不成交接说明时才再缩短（`clearingOldOutputs`），平时不改已经发过的内容。
+/// 4. 模型仍然说太长时，最近的结果也逐步缩短（`halvingLongestOutputs`）。
 nonisolated enum ToolResultContextPolicy {
     /// 单条工具输出发给模型的字符上限。
     static let maxToolOutputChars = 32_000
@@ -99,6 +100,18 @@ nonisolated enum ToolResultContextPolicy {
             changed = true
         }
         return changed ? cleared.map(markingThinkingStale) : nil
+    }
+
+    /// 最近的结果也太长时调用：最长的那些各留一半，头尾都在。没有大段结果可以缩短就返回 nil。
+    static func halvingLongestOutputs(in history: [Message]) -> [Message]? {
+        let texts = history.map { $0.toolCall == nil ? "" : ToolResultText.text(for: $0) }
+        let limit = (texts.map(\.count).max() ?? 0) / 2
+        guard limit >= clearableMinChars else { return nil }
+        var halved = history
+        for index in history.indices where texts[index].count > limit {
+            halved[index].resultForModel = headTail(texts[index], limit: limit)
+        }
+        return halved.map(markingThinkingStale)
     }
 
     /// 前面的内容改过以后，Claude 的思考块不能再原样发回。

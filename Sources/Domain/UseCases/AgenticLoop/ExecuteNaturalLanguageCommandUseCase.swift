@@ -628,9 +628,20 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
                 case 2: await compact(&run, mustShrink: true, writesNote: false)
                 default: false
                 }
-                guard madeRoom else { throw error }
+                guard madeRoom || shortenNewestOutputs(&run) else { throw error }
             }
         }
+    }
+
+    /// 同一次回复里的几份输出拆不开，加起来可能就超过了小窗口。别的办法都不行时，最近的输出也缩短。
+    /// - Returns: 历史是否变短了。
+    private func shortenNewestOutputs(_ run: inout Run) -> Bool {
+        var changed = false
+        while run.remaining < run.budget.reserve, let halved = ToolResultContextPolicy.halvingLongestOutputs(in: run.history) {
+            run.history = halved
+            changed = true
+        }
+        return changed
     }
 
     private func stream(_ run: Run) async throws -> AIReply {

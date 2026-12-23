@@ -10,7 +10,9 @@ struct SubagentRunnerTests {
         aiService: MockAIService,
         baseTools: [ToolProtocol],
         registry: SubagentRegistry,
-        maxConcurrent: Int = 2
+        maxConcurrent: Int = 2,
+        serverID: UUID? = nil,
+        maxContextTokens: Int = 100_000
     ) -> SubagentRunner {
         let base = ToolRegistry(tools: baseTools)
         return SubagentRunner(
@@ -18,12 +20,13 @@ struct SubagentRunnerTests {
             sshClient: MockSSHClient(),
             baseToolRegistry: base,
             registry: registry,
-            serverID: nil,
+            serverID: serverID,
             permissionLevel: .standard,
             serverContext: "ctx",
             approvalGate: SubagentApprovalGate(),
             parentConfirm: { _ in .denied },
-            maxConcurrent: maxConcurrent
+            maxConcurrent: maxConcurrent,
+            maxContextTokens: maxContextTokens
         )
     }
 
@@ -60,6 +63,34 @@ struct SubagentRunnerTests {
         let results = await runner.run(tasks: [SubagentTask(subagentType: "explorer", prompt: "find auth")])
         #expect(results[0].succeeded == false)
         #expect(results[0].outcome.isEmpty)
+    }
+
+    @Test("窗口被大段输出占满时，写好交接说明再继续；模型说太长时也一样", arguments: [10_000, 100_000])
+    func compactsWhenSpaceRunsOut(maxContextTokens: Int) async throws {
+        let ai = MockAIService()
+        let reads = ["a.log", "b.log"].map { path in
+            [StreamingDelta.toolCall(TestFixtures.makeToolCall(id: path, toolName: "read_file", arguments: ["path": path])), .done]
+        }
+        // 预算是 10,000 时应用自己发现空间不够，否则要等模型拒绝
+        let rejection: [[StreamingDelta]] = maxContextTokens > 10_000
+            ? [[.error(AIServiceError.apiError(statusCode: 413, message: "too large"))]] : []
+        ai.streamingResponses = reads + rejection + [[.content("b.log shows the failure"), .done]]
+        ai.simpleMessageResult = "HANDOFF"
+        let output = ToolExecutionResult(output: String(repeating: "x", count: 16_000), isSuccess: true)
+        let runner = makeRunner(
+            aiService: ai,
+            baseTools: [MockTool(name: "read_file", executeResult: output)],
+            registry: SubagentRegistry(preloaded: [def("explorer")]),
+            serverID: UUID(),
+            maxContextTokens: maxContextTokens
+        )
+        let results = await runner.run(tasks: [SubagentTask(subagentType: "explorer", prompt: "find the failure")])
+
+        #expect(results[0].succeeded)
+        #expect(results[0].outcome == "b.log shows the failure")
+        let last = try #require(ai.callHistory.last?.history)
+        #expect(last.contains { $0.isHandoffNote && $0.content.contains("HANDOFF") })
+        #expect(last.contains { $0.content.contains("find the failure") })
     }
 
     @Test("未知角色返回失败结果，不抛错")

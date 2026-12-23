@@ -15,7 +15,7 @@ ConchTalk 是一个运行在 iOS 上的 AI 个人助手应用，通过 SSH 连�
 - **UI**: SwiftUI
 - **持久化**: SwiftData
 - **SSH**: Citadel 0.12.1（基于 SwiftNIO SSH；临时以本地包 vendored 于 `Vendor/`，swift-nio-ssh 打了 GHSA-998x-vgvp-xwpc 补丁，恢复上游步骤见 `Vendor/README.md`）
-- **AI 接入**: 用户自有 API（OpenAI Compatible / OpenAI Responses / Anthropic / Google Gemini）+ ACP Direct Mode
+- **AI 接入**: 用户自有 API（OpenAI Compatible / OpenAI Responses / Anthropic / Google Gemini）、Apple Foundation Models on Private Cloud Compute（iOS 27+，`RoutingAIService` 按设置路由，PCC 不可用时改走自有端点）+ ACP Direct Mode
 - **构建**: Xcode project（`PBXFileSystemSynchronizedRootGroup`，Sources/ 下文件自动包含）
 - **部署目标**: iOS 26+
 
@@ -284,7 +284,8 @@ SettingsView
   → KeychainService.saveAPIKey()                  [API key 存 Keychain]
 
 普通 AI 请求:
-UserAIService.currentConfig()
+RoutingAIService                                  [按设置选择服务；选了 Apple PCC 时走 PCCAIService，失败时按 PCCRecovery 重试，或改走下面的自有端点]
+  → UserAIService.currentConfig()
   → 强制读取用户配置的 endpoint/API key/model
   → APIFormatStrategy                             [按接口格式生成请求、解析响应；端点拒绝某个参数时给出替代写法]
   → AIRequestExecutor                             [设备直连用户选择的 AI 服务商，按 RetryPolicy 重试，用 StrategyMemory 记住被拒绝过的写法]
@@ -343,3 +344,4 @@ README 是项目对外的第一印象，保持与代码同步。
 - Swift 6 strict concurrency 下，跨 actor 边界传递的类型必须是 `Sendable`
 - Citadel SSH 命令执行返回的字符串可能包含 ANSI 转义序列，需用 `strippingANSIEscapes()` 清理
 - `ShellChannel` 对非零 exit code 可能抛异常，探测类命令用 `|| true` 兜底
+- Apple PCC 用到的权限 `com.apple.developer.private-cloud-compute` 要向 Apple 申请，App ID 获批之前无法给真机版和发布版签名

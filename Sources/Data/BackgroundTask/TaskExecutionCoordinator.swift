@@ -394,7 +394,8 @@ final class TaskExecutionCoordinator {
             },
             approvalPolicyStore: contextFactory.approvalPolicyStore,
             approvalPreviewBuilder: contextFactory.approvalPreviewBuilder,
-            maxConcurrent: BoundedParallelMap.defaultMaxConcurrent
+            maxConcurrent: BoundedParallelMap.defaultMaxConcurrent,
+            maxContextTokens: useCase.maxContextTokens
         )
 
         // 绑定回调

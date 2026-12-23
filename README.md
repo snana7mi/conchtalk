@@ -6,7 +6,7 @@ ConchTalk is an AI personal assistant for iOS that connects to your own remote m
 
 It is designed for natural-language-driven work such as server operations, file manipulation, web retrieval, data processing, and coding workflows. The app orchestrates AI, SSH execution, tool calling, and direct agent connections in a single interface.
 
-ConchTalk is fully bring-your-own-service and has no ConchTalk-operated backend. There is no ConchTalk account or sign-in, subscription or billing system, managed AI/search gateway, request relay, or cloud sync. You configure your own AI endpoint, API key, and model, and regular AI requests are sent directly from the app to that provider.
+ConchTalk is fully bring-your-own-service and has no ConchTalk-operated backend. There is no ConchTalk account or sign-in, subscription or billing system, managed AI/search gateway, request relay, or cloud sync. You configure your own AI endpoint, API key, and model, and regular AI requests are sent directly from the app to that provider. On iOS 27 or later you can choose Apple Private Cloud Compute instead, which needs no API key.
 
 ## Download on the App Store
 
@@ -33,7 +33,7 @@ ConchTalk is fully bring-your-own-service and has no ConchTalk-operated backend.
 ConchTalk currently supports two ways to work:
 
 1. **Your own AI API**
-   Configure your own endpoint, API key, and model. ConchTalk speaks four API formats natively: OpenAI-compatible Chat Completions, OpenAI Responses, Anthropic Messages, and Google Gemini. There is no ConchTalk-hosted fallback.
+   Configure your own endpoint, API key, and model. ConchTalk speaks four API formats natively: OpenAI-compatible Chat Completions, OpenAI Responses, Anthropic Messages, and Google Gemini. There is no ConchTalk-hosted fallback. On iOS 27 or later with Apple Intelligence, you can use **Apple Private Cloud Compute** instead of an endpoint.
 2. **Direct agent mode**
    If a compatible agent is already available on the remote server, ConchTalk can connect to it directly over SSH — no daemon or relay service is installed on your server. Reconnecting within 14 days resumes the previous agent session (ACP `session/resume` or `session/load`, Claude Code `--resume`, Codex `thread/resume`); clearing the context starts a fresh one. When an ACP agent reports `usage_update`, the direct-mode sheet shows how much of the agent's context window is in use. The agent's tool calls stay in the chat after each turn, in the same form as ConchTalk's own steps, and are left out of what ConchTalk's own model sees. When an agent requests tool approval via `session/request_permission` (ACP), `control_request` / `can_use_tool` (Claude Code, launched with `--permission-prompt-tool stdio`), or `item/commandExecution/requestApproval` / `item/fileChange/requestApproval` (Codex app-server, threads started with `approvalPolicy: on-request`), the app shows a permission dialog and responds with the ACP-compliant `outcome`/`optionId` (auto-denied after 300 seconds with no action).
 
@@ -52,7 +52,7 @@ ConchTalk does not operate a backend that receives, proxies, or synchronizes you
 |---|---|
 | Server metadata, chat history, memories, settings, and task state | Stored on your device |
 | SSH passwords, private keys, and provider API keys | Stored in the iOS Keychain |
-| AI prompts and relevant context | Your configured AI endpoint |
+| AI prompts and relevant context | Your configured AI endpoint. If you choose Apple Private Cloud Compute, Apple; when that is unavailable or has reached its daily limit, your own endpoint if you have configured one |
 | SSH commands, files, and direct-agent messages | Your configured remote server |
 | Optional web-search queries | Your selected Brave, Exa, AnySearch, or Tavily service |
 | Public IP resolved from a configured server host | The public Country API at `api.country.is`, for a two-letter country code |
@@ -79,13 +79,14 @@ None of these flows passes through a ConchTalk account, gateway, relay, or cloud
 - Show a live plan checklist for multi-step work (`update_plan`) and ask you a question with tappable answer choices when it needs a decision (`ask_user`)
 - Keep a task running after you leave the app: tasks you start in the foreground are handed to iOS continued processing (`BGContinuedProcessingTask`, iOS 26+), with progress and a Stop button in the system UI
 - Read `~/AGENTS.md` and the `name`/`description` of `~/.agents/skills/*/SKILL.md` on the server (read-only, once per connection) and include them as server reference context
-- Keep working through long tasks: large tool outputs keep their head and tail, and results from earlier turns are shortened only when a new turn starts (stable for prompt caching). When space runs out, the earlier conversation is replaced with a handoff note that keeps the goal, your limits, what was changed, what was found, and the next step, and your next message continues from that note. Only if no note can be written are older outputs shortened, and as a last resort dropped. The context budget is capped to the model's context window minus the reply budget
+- Keep working through long tasks: large tool outputs keep their head and tail, and results from earlier turns are shortened only when a new turn starts (stable for prompt caching). When space runs out, the earlier conversation is replaced with a handoff note that keeps the goal, your limits, what was changed, what was found, and the next step, and your next message continues from that note. Only if no note can be written are older outputs shortened, and as a last resort dropped. If the newest outputs alone are too long for the model, they are shortened too. The context budget is capped to the model's context window minus the reply budget
 - Recover from interruptions: a dropped connection is reported to the model as "may or may not have finished", so it checks the server before running anything again; AI requests are retried with backoff, and steps that already ran are kept when you stop a task or a request fails
 - Run consecutive read-only tool calls from one model response in parallel (up to 4), while writes, approvals, and special tools stay serial and in order
 - Set a per-server command allow list and deny list, and revoke saved always-allow rules from the same screen
 
 ### AI settings
 
+- **Provider** (iOS 27 or later): your custom endpoint, or *Apple Private Cloud Compute*, Apple's server model. It needs no API key, and Apple sets a daily limit per person. When it is unavailable or the limit is reached, ConchTalk uses your custom endpoint if one is configured. Of the settings below, only Thinking Level applies to it.
 - **API Format**: choose the one your provider offers.
   - *OpenAI Compatible* (Chat Completions) works with most providers and local servers. When OpenAI answers that a model can only call tools in the Responses API, ConchTalk switches to it on its own.
   - *OpenAI Responses* is OpenAI's newer API, also offered by DeepSeek, xAI, OpenRouter, and others. Conversations are not stored by the provider (`store: false`).
@@ -181,7 +182,7 @@ Sources/
 │   ├── Chat/               # ChatMessageRepository and chat data layer
 │   ├── Context/            # Token budgeting and context compaction
 │   ├── Memory/             # Per-server facts: saving, learning from conversations, prompt section
-│   ├── Network/            # Direct user-configured AI API clients and format adapters
+│   ├── Network/            # AI clients: user-configured APIs with format adapters, Apple Private Cloud Compute
 │   ├── Persistence/        # SwiftData models and storage
 │   ├── Security/           # Keychain
 │   ├── Settings/           # Local settings
@@ -197,7 +198,7 @@ Sources/
 Key runtime paths:
 
 - **Chat session coordination**: `ChatSessionCoordinator` acts as the single source of truth for a chat session; direct agent mode is managed by `DirectSessionCoordinator`
-- **AI requests**: `UserAIService` reads the endpoint, API key, model, and API format stored by the user, then calls that provider directly; there is no platform token, account entitlement, managed endpoint, or fallback gateway
+- **AI requests**: `RoutingAIService` sends each request to the provider chosen in Settings. `UserAIService` reads the endpoint, API key, model, and API format stored by the user, then calls that provider directly; `PCCAIService` (iOS 27+) calls Apple Private Cloud Compute through the Foundation Models framework. If Private Cloud Compute is unavailable, cannot be reached, or has reached a limit, the request goes to the user's own endpoint when one is configured; otherwise temporary failures are retried with backoff. If a reply breaks off after part of it was shown, it is first requested again from Private Cloud Compute. There is no platform token, account entitlement, managed endpoint, or fallback gateway
 - **AI agent loop**: `ExecuteNaturalLanguageCommandUseCase` drives the cycle of model response → tool call → tool result → next model response
 - **Subagent orchestration**: `dispatch_subagent` is intercepted in the agent loop and run by `SubagentRunner`, which executes roles defined under `Subagents/` with bounded concurrency, restricted tool registries (no nested dispatch), and confirmation requests serialized through `SubagentApprovalGate`
 - **Tool execution path**: tool calls are checked by `ToolSafetyGate` and executed through `StreamingToolExecutor` when streaming is supported

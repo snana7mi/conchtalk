@@ -6,7 +6,7 @@ ConchTalk 是一个运行在 iOS 上的 AI 个人助手应用。它通过 SSH �
 
 它面向自然语言驱动的远程工作流，例如：服务器运维、文件处理、网页抓取、数据处理以及编码协作。应用负责在 AI、SSH、工具调用和远程代理直连之间完成统一编排。
 
-ConchTalk 完全采用用户自有服务路线，不运营任何 ConchTalk 后端：不包含 ConchTalk 账号或登录、订阅或计费系统、托管的 AI/搜索网关、请求中继或云同步。用户必须配置自己的 AI endpoint、API key 和 model，普通 AI 请求由 App 直接发送给用户选择的服务商。
+ConchTalk 完全采用用户自有服务路线，不运营任何 ConchTalk 后端：不包含 ConchTalk 账号或登录、订阅或计费系统、托管的 AI/搜索网关、请求中继或云同步。用户必须配置自己的 AI endpoint、API key 和 model，普通 AI 请求由 App 直接发送给用户选择的服务商。在 iOS 27 或更高版本上，也可以改用 Apple 私有云计算（Private Cloud Compute），不需要 API key。
 
 ## App Store 下载
 
@@ -33,7 +33,7 @@ ConchTalk 完全采用用户自有服务路线，不运营任何 ConchTalk 后�
 ConchTalk 当前支持两种工作模式：
 
 1. **用户自有 AI API**
-   用户必须配置自己的 endpoint、API key 和 model。原生支持四种接口格式：OpenAI 兼容的 Chat Completions、OpenAI Responses、Anthropic Messages、Google Gemini。不存在 ConchTalk 托管的兜底路线。
+   用户必须配置自己的 endpoint、API key 和 model。原生支持四种接口格式：OpenAI 兼容的 Chat Completions、OpenAI Responses、Anthropic Messages、Google Gemini。不存在 ConchTalk 托管的兜底路线。在支持 Apple 智能的 iOS 27 或更高版本设备上，可以用 **Apple 私有云计算**代替 endpoint。
 2. **直连代理模式**
    如果远程服务器上已存在兼容代理，ConchTalk 可以直接通过 SSH 与该代理通信，无需在服务器上安装任何守护进程或中继服务。14 天内重新连接会恢复上一次代理会话（ACP `session/resume` / `session/load`、Claude Code `--resume`、Codex `thread/resume`），清除上下文则开始新会话；ACP 代理上报 `usage_update` 时，直连设置面板会显示代理上下文窗口的占用情况。代理调用工具的步骤在每轮结束后仍留在聊天里，显示方式与 ConchTalk 自己的步骤相同，但不会发给 ConchTalk 自己使用的模型。
 
@@ -52,7 +52,7 @@ ConchTalk 不运营用于接收、代理或同步应用数据的后端。网络�
 |---|---|
 | 服务器信息、聊天记录、记忆、设置与任务状态 | 存储在用户设备上 |
 | SSH 密码、私钥与服务商 API Key | 存储在 iOS Keychain 中 |
-| AI 提示词与相关上下文 | 用户配置的 AI endpoint |
+| AI 提示词与相关上下文 | 用户配置的 AI endpoint。选择 Apple 私有云计算时发给 Apple；它不可用或达到每日限额时，如果配置了自有 endpoint，就发给该 endpoint |
 | SSH 命令、文件与直连代理消息 | 用户配置的远程服务器 |
 | 可选的联网搜索查询 | 用户选择的 Brave、Exa、AnySearch 或 Tavily 服务 |
 | 从服务器主机解析得到的公网 IP | 第三方公开 Country API（`api.country.is`），用于获取两位国家代码 |
@@ -79,13 +79,14 @@ ConchTalk 不运营用于接收、代理或同步应用数据的后端。网络�
 - 多步任务实时显示计划清单（`update_plan`）；需要你做决定时以可点选项提问（`ask_user`）
 - 离开 App 后任务继续运行：前台发起的任务交给 iOS 持续处理（`BGContinuedProcessingTask`，iOS 26+），系统界面显示进度并提供停止按钮
 - 只读读取服务器上的 `~/AGENTS.md` 以及 `~/.agents/skills/*/SKILL.md` 的 name / description（每次连接读取一次），作为服务器参考上下文
-- 长任务可以一直做下去：超长工具输出保留首尾，以前轮次的结果只在新一轮开始时缩短（对 prompt cache 友好）。空间不够时，把较早的对话换成一份交接说明，保留目标、你的限制、改过什么、查到什么和下一步，你的下一条消息也从它接着；写不成说明时才缩短较早的输出，最后才删掉。上下文预算自动限制在「模型上下文窗口 − 回复预算」以内
+- 长任务可以一直做下去：超长工具输出保留首尾，以前轮次的结果只在新一轮开始时缩短（对 prompt cache 友好）。空间不够时，把较早的对话换成一份交接说明，保留目标、你的限制、改过什么、查到什么和下一步，你的下一条消息也从它接着；写不成说明时才缩短较早的输出，最后才删掉；光是最近的输出就超出模型窗口时，也会缩短它们。上下文预算自动限制在「模型上下文窗口 − 回复预算」以内
 - 中断后能接着做：命令执行途中断线时，会告诉模型「可能执行了，也可能没有」，让它先查服务器现状再决定，不会直接重跑；AI 请求失败会间隔重试；你停止任务或请求出错时，已经执行的步骤都会保留
 - 同一次模型响应中连续的只读工具调用并行执行（最多 4 个）；写操作、审批与特殊工具保持串行且顺序不变
 - 为每台服务器设置命令允许/拒绝列表，并在同一页撤销已保存的「始终允许」规则
 
 ### AI 设置
 
+- **服务来源**（iOS 27 或更高版本）：自定义端点，或 *Apple 私有云计算*（Apple 的服务器模型）。后者不需要 API key，Apple 对每人每天的用量有限额。它不可用或达到限额时，如果配置了自定义端点，ConchTalk 会改用该端点。下面的设置中只有「思考力度」对它有效。
 - **API 格式**：按服务商提供的接口选择。
   - *OpenAI Compatible*（Chat Completions）：适用于大多数服务商和本地模型服务。OpenAI 提示某个模型只能在 Responses 接口里调用工具时，ConchTalk 会自动改用该接口。
   - *OpenAI Responses*：OpenAI 的新接口，DeepSeek、xAI、OpenRouter 等也提供。对话不保存在服务商那里（`store: false`）。
@@ -172,7 +173,7 @@ Sources/
 │   ├── Chat/               # ChatMessageRepository 等聊天数据层
 │   ├── Context/            # Token 预算与上下文压缩
 │   ├── Memory/             # 每台服务器的事实：保存、从对话里整理、放进提示词
-│   ├── Network/            # 用户自有 AI API 客户端与接口协议适配
+│   ├── Network/            # AI 客户端：用户自有 API 与接口协议适配、Apple 私有云计算
 │   ├── Persistence/        # SwiftData 模型与存储
 │   ├── Security/           # Keychain
 │   ├── Settings/           # 本地设置
@@ -188,7 +189,7 @@ Sources/
 主要运行路径包括：
 
 - **聊天会话协调**：`ChatSessionCoordinator` 作为聊天会话的单一状态源；直连模式由 `DirectSessionCoordinator` 管理
-- **AI 请求**：`UserAIService` 读取用户保存的 endpoint、API key、model 和 API 格式后直接请求该服务商；不存在平台 token、账户权限、托管 endpoint 或兜底网关
+- **AI 请求**：`RoutingAIService` 按设置把请求交给所选的服务。`UserAIService` 读取用户保存的 endpoint、API key、model 和 API 格式后直接请求该服务商；`PCCAIService`（iOS 27+）通过 Foundation Models 框架请求 Apple 私有云计算。私有云计算不可用、连不上或达到用量限制时，如果配置了自有 endpoint，就改用它；没有配置时，暂时的故障会间隔重试。已经显示了一部分才断开时，先向私有云计算重新请求。不存在平台 token、账户权限、托管 endpoint 或兜底网关
 - **AI agent loop**：由 `ExecuteNaturalLanguageCommandUseCase` 驱动，按”模型回复 → 工具调用 → 工具结果 → 下一轮模型回复”的方式循环推进
 - **Subagent 编排**：`dispatch_subagent` 在 agent loop 中被拦截并交给 `SubagentRunner` 执行；角色定义来自 `Subagents/`，执行时受并发上限、受限工具表（禁止嵌套分派）和 `SubagentApprovalGate` 串行确认保护
 - **工具执行路径**：工具调用先经过 `ToolSafetyGate` 校验，再由支持流式的 `StreamingToolExecutor` 执行

@@ -373,6 +373,40 @@ struct AgentLoopTests {
         #expect(retry.history?.map(\.isHandoffNote) == [true])
     }
 
+    /// 读到的内容很长，头尾可以认出来。
+    private func registerLongRead() {
+        let log = "FIRST LINE" + String(repeating: "x", count: 15_000) + "LAST LINE"
+        registry.register(MockTool(name: "read_file", executeResult: ToolExecutionResult(output: log)))
+    }
+
+    @Test("同一次回复里的几份输出加起来就太长：都缩短到模型能接受为止")
+    func shortensNewestOutputs() async throws {
+        registerLongRead()
+        let overflow: [StreamingDelta] = [.error(AIServiceError.apiError(statusCode: 413, message: "too large"))]
+        ai.streamingResponses = [reply(call("a"), call("b"), call("c")), overflow, overflow, reply(text: "ok")]
+        let messages = try await makeUseCase().execute(userMessage: "go", conversationHistory: [], serverContext: "")
+
+        #expect(messages.last?.content == "ok")
+        let lengths = try (1...3).map { try results(inRequest: $0).values.map(\.count).max() ?? 0 }
+        #expect(lengths[1] < lengths[0] * 2 / 3 && lengths[2] < lengths[1] * 2 / 3)
+        let last = try results(inRequest: 3)
+        #expect(last.keys.sorted() == ["a", "b", "c"])
+        #expect(last.values.allSatisfy { $0.contains("FIRST LINE") && $0.hasSuffix("LAST LINE") })
+        // 聊天里仍是完整的输出
+        #expect(messages.first?.toolOutput?.count == 15_019)
+    }
+
+    @Test("缩短到头还是太长：停下来，把错误告诉用户")
+    func overflowThatNeverEnds() async throws {
+        registerLongRead()
+        let overflow: [StreamingDelta] = [.error(AIServiceError.apiError(statusCode: 413, message: "too large"))]
+        ai.streamingResponses = [reply(call("a"), call("b"))] + Array(repeating: overflow, count: 20)
+        await #expect(throws: AIServiceError.self) {
+            try await makeUseCase().execute(userMessage: "go", conversationHistory: [], serverContext: "")
+        }
+        #expect(ai.callHistory.count < 8)
+    }
+
     @Test("没有可以缩短的内容时，把错误告诉用户")
     func overflowWithNothingToShorten() async throws {
         ai.streamingResponses = [[.error(AIServiceError.apiError(statusCode: 413, message: "too large"))], reply(text: "ok")]

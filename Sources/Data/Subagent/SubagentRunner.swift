@@ -24,6 +24,8 @@ nonisolated final class SubagentRunner: SubagentRunning, @unchecked Sendable {
     private let maxConcurrent: Int
     /// 子循环的最大迭代轮数（比主循环更小，更快收敛）。
     private let subMaxIterations: Int
+    /// 模型上下文窗口可用的 token 数。
+    private let maxContextTokens: Int
 
     /// 初始化编排器并注入子循环所需依赖。
     /// - Parameters:
@@ -38,6 +40,7 @@ nonisolated final class SubagentRunner: SubagentRunning, @unchecked Sendable {
     ///   - parentConfirm: 父级确认入口，复用主循环的审批通道。
     ///   - maxConcurrent: 并发上限（默认 2，内部夹紧到至少 1）。
     ///   - subMaxIterations: 子循环最大轮数（默认 12）。
+    ///   - maxContextTokens: 模型上下文窗口可用的 token 数，与主循环相同。
     init(
         aiService: AIServiceProtocol,
         sshClient: SSHClientProtocol,
@@ -51,7 +54,8 @@ nonisolated final class SubagentRunner: SubagentRunning, @unchecked Sendable {
         approvalPolicyStore: ApprovalPolicyProviding = NoOpApprovalPolicy(),
         approvalPreviewBuilder: ApprovalPreviewProviding = ApprovalPreviewBuilder(),
         maxConcurrent: Int = BoundedParallelMap.defaultMaxConcurrent,
-        subMaxIterations: Int = 12
+        subMaxIterations: Int = 12,
+        maxContextTokens: Int = 100_000
     ) {
         self.aiService = aiService
         self.sshClient = sshClient
@@ -66,6 +70,7 @@ nonisolated final class SubagentRunner: SubagentRunning, @unchecked Sendable {
         self.approvalPreviewBuilder = approvalPreviewBuilder
         self.maxConcurrent = max(1, maxConcurrent)
         self.subMaxIterations = subMaxIterations
+        self.maxContextTokens = maxContextTokens
     }
 
     /// 并发执行任务并按输入顺序回填结果。
@@ -92,8 +97,8 @@ nonisolated final class SubagentRunner: SubagentRunning, @unchecked Sendable {
         let restricted = makeRestrictedRegistry(for: def)
         let scopedAIService: AIServiceProtocol
         let scopedPrompt: String
-        if let userAIService = aiService as? UserAIService {
-            scopedAIService = userAIService.withToolRegistry(
+        if let scopableAIService = aiService as? any ToolScopableAIService {
+            scopedAIService = scopableAIService.withToolRegistry(
                 restricted,
                 trustedInstructions: def.systemPrompt
             )
@@ -119,6 +124,9 @@ nonisolated final class SubagentRunner: SubagentRunning, @unchecked Sendable {
             approvalPolicyStore: approvalPolicyStore,
             approvalPreviewBuilder: approvalPreviewBuilder
         )
+        // 窗口小的模型读几段大输出就满了，和主循环一样压缩。这里没有用户说的话，不用来整理记忆。
+        sub.maxContextTokens = maxContextTokens
+        sub.contextCompactor = ContextCompactor(aiService: aiService, memoryService: nil)
         // 确认请求经串行闸冒泡到父回调，避免并行子 agent 的确认互相覆盖。
         sub.onToolCallNeedsConfirmation = { [approvalGate, parentConfirm] request in
             await approvalGate.requestConfirmation(request, via: parentConfirm)

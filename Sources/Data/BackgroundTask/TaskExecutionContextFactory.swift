@@ -76,7 +76,7 @@ struct TaskExecutionContextFactory {
             serverID: serverID,
             memoryService: memoryService
         )
-        return (registry, (aiService as? UserAIService)?.withToolRegistry(registry) ?? aiService)
+        return (registry, (aiService as? any ToolScopableAIService)?.withToolRegistry(registry, trustedInstructions: nil) ?? aiService)
     }
 
     // MARK: - Permission Resolution

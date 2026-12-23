@@ -2,7 +2,7 @@
 import Foundation
 
 /// AIRequestExecutor：
-/// 所有接口格式共用。只有这一层会重试，上层拿到的错误都是重试过、或者重试也没用的。
+/// 所有接口格式共用。自有端点只在这一层重试（PCC 在 `RoutingAIService`），上层拿到的错误都是重试过、或者重试也没用的。
 nonisolated struct AIRequestExecutor: Sendable {
     let session: URLSession
     var retryPolicy = RetryPolicy()

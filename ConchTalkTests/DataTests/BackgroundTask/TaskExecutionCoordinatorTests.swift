@@ -343,7 +343,10 @@ struct TaskExecutionCoordinatorTests {
         sshManager.registerClientForTesting(serverID: server.id, client: NIOSSHClient())
 
         // B 和 C 都在 A 执行途中发出，时间早于 A 的回答
-        let questions = ["A", "B", "C"].map { Message(role: .user, content: "question \($0)") }
+        let start = Date(timeIntervalSinceNow: -1)
+        let questions = ["A", "B", "C"].enumerated().map { index, name in
+            Message(role: .user, content: "question \(name)", timestamp: start + Double(index) / 1_000)
+        }
         try await store.addMessages(questions, toServer: server.id)
         for question in questions {
             coordinator.enqueueTask(
