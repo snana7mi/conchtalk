@@ -56,7 +56,7 @@ struct ThinkingBubbleView: View {
         }
         .padding(.horizontal, isCompact ? 10 : Theme.bubblePadding)
         .padding(.vertical, isCompact ? 4 : Theme.bubblePadding)
-        .background(isCompact && !isExpanded ? .clear : Theme.reasoningBubbleColor)
+        .chatCardBackground(isCompact && !isExpanded ? .clear : Theme.reasoningBubbleColor)
         .clipShape(RoundedRectangle(cornerRadius: Theme.bubbleCornerRadius))
         .onChange(of: isLiveStreaming) { oldValue, newValue in
             if !oldValue && newValue {

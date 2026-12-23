@@ -10,6 +10,8 @@ struct AgentStreamView: View {
     /// 点按已结束的步骤时打开详情。
     var onOpenStep: ((ToolStep) -> Void)? = nil
 
+    @Environment(\.isOnBrandColor) private var isOnBrandColor
+
     /// 事件流里报告的代理名称。直连模式的气泡上已经写了名称，没有这个事件。
     private var agentName: String? {
         events.lazy.compactMap { if case .agentConnected(let name) = $0 { name } else { nil } }.first
@@ -29,7 +31,7 @@ struct AgentStreamView: View {
                         .scaleEffect(0.7)
                     Text(String(localized: "代理执行中...", bundle: LanguageSettings.currentBundle))
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(isOnBrandColor ? .primary : .secondary)
                 }
                 .padding(.horizontal, 4)
             }
@@ -88,12 +90,12 @@ struct AgentStreamView: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(accentColor.opacity(0.08))
         .overlay(alignment: .leading) {
             Rectangle()
                 .fill(accentColor.opacity(0.5))
                 .frame(width: 3)
         }
+        .chatCardBackground(accentColor.opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 

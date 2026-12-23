@@ -435,6 +435,7 @@ struct ChatMessageListView: View {
             .scrollTargetLayout()
             .padding(.vertical, 8)
             .environment(\.colorScheme, textScheme)
+            .environment(\.isOnBrandColor, viewModel.directModePresentation.isActive)
         }
         .scrollPosition($scrollPosition)
         .scrollDismissesKeyboard(.interactively)

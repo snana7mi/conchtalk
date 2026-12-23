@@ -51,7 +51,7 @@ struct PlanChecklistView: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(tint.opacity(0.08))
+        .chatCardBackground(tint.opacity(0.08))
         .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 

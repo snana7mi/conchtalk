@@ -56,7 +56,7 @@ struct UserQuestionCardView: View {
         }
         .padding(Theme.bubblePadding)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.purple.opacity(0.06))
+        .chatCardBackground(Color.purple.opacity(0.06))
         .overlay {
             RoundedRectangle(cornerRadius: Theme.bubbleCornerRadius)
                 .stroke(Color.purple.opacity(isActive ? 0.35 : 0.12), lineWidth: 1)

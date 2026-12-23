@@ -78,6 +78,25 @@ final class ChatWindow {
         }
     }
 
+    /// 列表里某一点画出来有多亮，0 是黑色，1 是白色。
+    func brightness(at point: CGPoint) throws -> Double {
+        let point = try list.convert(point, to: window)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let picture = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
+        }
+        let image = try #require(picture.cgImage)
+        let pixel = try #require(CGContext(
+            data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 1,
+            space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue
+        ))
+        // CGContext 的原点在左下角
+        let bottom = CGFloat(image.height) - 1 - point.y.rounded(.down)
+        pixel.draw(image, in: CGRect(x: -point.x.rounded(.down), y: -bottom, width: CGFloat(image.width), height: CGFloat(image.height)))
+        return Double(try #require(pixel.data).load(as: UInt8.self)) / 255
+    }
+
     /// 等列表停到最新消息，最多等 `limit`。
     func waitUntilAtEnd(limit: Duration = .seconds(10)) async throws {
         let deadline = ContinuousClock.now + limit

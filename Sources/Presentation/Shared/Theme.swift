@@ -8,6 +8,8 @@ enum Theme {
     static let userBubbleColor = Color.blue
     static let assistantBubbleColor = Color.secondary.opacity(0.15)
     static let commandBubbleColor = Color.secondary.opacity(0.1)
+    /// 直连时卡片的底色，垫在代理的品牌色上。
+    static let directCardColor = Color.black.opacity(0.7)
     static let systemMessageColor = Color.secondary.opacity(0.3)
     static let destructiveColor = Color.red
     static let safeColor = Color.green

@@ -62,7 +62,7 @@ struct ToolStepView: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Theme.commandBubbleColor)
+        .chatCardBackground(Theme.commandBubbleColor)
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .contentShape(RoundedRectangle(cornerRadius: 12))
         .accessibilityElement(children: .combine)
