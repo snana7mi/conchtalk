@@ -36,6 +36,18 @@ nonisolated enum AnyCodableJSON: Codable, Sendable {
         }
     }
 
+    /// 转成普通的 Swift 值，用于拼装 ACP 的动态字段。
+    var plainValue: any Sendable {
+        switch self {
+        case .string(let value): value
+        case .number(let value): Int(exactly: value) ?? value
+        case .bool(let value): value
+        case .null: NSNull()
+        case .array(let values): values.map(\.plainValue)
+        case .object(let values): values.mapValues(\.plainValue)
+        }
+    }
+
     /// 便捷属性：提取字符串值，非 string 类型返回 nil。
     var stringValue: String? {
         if case .string(let s) = self { return s }

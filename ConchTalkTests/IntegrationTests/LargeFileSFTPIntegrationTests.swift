@@ -56,7 +56,7 @@ struct LargeFileSFTPIntegrationTests {
 
         let path = testFilePath()
         let size = 5 * 1024 * 1024 // 5MB
-        let data = Data(count: size)
+        let data = Data((0..<size).map { _ in UInt8.random(in: 0...255) })
         let chunkSize = 256 * 1024 // 256KB
 
         // 使用 actor 安全地收集进度回调
@@ -72,6 +72,10 @@ struct LargeFileSFTPIntegrationTests {
         )
         defer { Task { _ = try? await client.execute(command: "rm -f \(path)") } }
 
+        // 每一块都要写到自己的位置，不能都从文件开头写
+        let readBack = try await client.sftpReadFile(path: path)
+        #expect(sha256Hash(readBack) == sha256Hash(data), "分块写入的内容应与原始数据一致")
+
         let records = await collector.records
         #expect(records.count > 1, "进度回调应被多次调用，实际调用 \(records.count) 次")
 
@@ -80,6 +84,29 @@ struct LargeFileSFTPIntegrationTests {
             #expect(last.bytesWritten == last.totalBytes, "最终进度应等于总大小")
             #expect(last.totalBytes == Int64(size), "总大小应等于 5MB")
         }
+    }
+
+    /// 上传途中停止：剩下的不再传，目标文件和临时文件都不留下。
+    @Test
+    func cancellingStopsTheUpload() async throws {
+        let config = try #require(IntegrationTestConfig.load())
+        let client = try await config.connectSSH()
+        defer { Task { await client.disconnect() } }
+
+        let path = testFilePath()
+        let size = 200 * 1024 * 1024
+        let written = LockedBox<Int64>(0)
+        let upload = Task {
+            try await client.sftpWriteFileChunked(path: path, data: Data(count: size)) { bytes, _ in written.set(bytes) }
+        }
+        while written.value == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        upload.cancel()
+        await #expect(throws: CancellationError.self) { try await upload.value }
+
+        #expect(written.value < size)
+        let name = (path as NSString).lastPathComponent
+        let leftovers = try await client.execute(command: "ls -A /tmp | grep -F '\(name)' || true")
+        #expect(leftovers.isEmpty)
     }
 
     // MARK: - downloadLargeFile

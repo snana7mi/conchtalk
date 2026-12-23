@@ -305,7 +305,7 @@ struct OpenAITruncationTests {
             (id: "c2", name: "write_file", args: #"{"path":"/b","content":"xx"#),
             (id: "c3", name: "get_time", args: ""),
             (id: nil, name: "broken", args: "{}"),
-        ], finishReason: "length")
+        ], isTruncated: true)
         #expect(calls.count == 3)
         #expect(!calls[0].isTruncated)
         #expect(calls[1].isTruncated)
@@ -333,29 +333,30 @@ struct OpenAITruncationTests {
 
 // MARK: - 自愈策略
 
-@Suite("UserAIService thinking fallback")
+@Suite("Rejected request parameters")
 struct ThinkingFallbackTests {
 
     @Test("Anthropic：adaptive 被拒切 manual；模型默认档位不重试")
     func anthropicFallback() throws {
         let error = AIServiceError.apiError(statusCode: 400, message: "adaptive thinking is not supported on this model")
         let strategy = AnthropicFormatStrategy(thinkingLevel: .high)
-        let fallback = try #require(UserAIService.thinkingFallbackStrategy(for: error, strategy: strategy) as? AnthropicFormatStrategy)
+        let fallback = try #require(strategy.adjusted(after: error) as? AnthropicFormatStrategy)
         #expect(fallback.thinkingModeOverride == .manual)
         // 同一模式不重复切换
-        #expect(UserAIService.thinkingFallbackStrategy(for: error, strategy: fallback) == nil)
-        #expect(UserAIService.thinkingFallbackStrategy(for: error, strategy: AnthropicFormatStrategy()) == nil)
+        #expect(fallback.adjusted(after: error) == nil)
+        #expect(AnthropicFormatStrategy().adjusted(after: error) == nil)
     }
 
     @Test("OpenAI：reasoning_effort 被拒时去掉该参数；其他错误不重试")
     func openAIFallback() throws {
         let error = AIServiceError.apiError(statusCode: 400, message: "Unsupported parameter: 'reasoning_effort' is not supported with this model.")
-        let fallback = try #require(UserAIService.thinkingFallbackStrategy(for: error, strategy: OpenAIFormatStrategy(reasoningEffort: "low")) as? OpenAIFormatStrategy)
-        #expect(fallback.reasoningEffort == nil)
-        let other = AIServiceError.apiError(statusCode: 400, message: "bad request")
-        #expect(UserAIService.thinkingFallbackStrategy(for: other, strategy: OpenAIFormatStrategy(reasoningEffort: "low")) == nil)
-        let serverError = AIServiceError.apiError(statusCode: 500, message: "reasoning_effort")
-        #expect(UserAIService.thinkingFallbackStrategy(for: serverError, strategy: OpenAIFormatStrategy(reasoningEffort: "low")) == nil)
+        let strategy = OpenAIFormatStrategy(reasoningEffort: "low")
+        let fallback = try #require(strategy.adjusted(after: error))
+        let body = try fallback.buildStreamingRequestBody(messages: [], model: "m", toolDefinitions: [])
+        #expect(!String(decoding: body, as: UTF8.self).contains("reasoning_effort"))
+        #expect(fallback.adjusted(after: error) == nil)
+        #expect(strategy.adjusted(after: AIServiceError.apiError(statusCode: 400, message: "bad request")) == nil)
+        #expect(!AIServiceError.apiError(statusCode: 500, message: "reasoning_effort").isRejection)
     }
 }
 

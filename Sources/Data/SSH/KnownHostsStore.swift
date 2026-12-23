@@ -249,10 +249,9 @@ nonisolated private final class HostKeyFileLock {
 
 extension KnownHostsStore {
 
-    /// 创建会先向用户展示 SHA256 指纹的主机密钥校验器。
-    /// `prompter == nil` 时首次连接和密钥变化都失败，不会静默信任。
-    func makeValidator(host: String, port: Int, prompter: (any HostKeyPrompting)?) -> SSHHostKeyValidator {
-        let validator = ConfirmingHostKeyValidator(store: self, host: host, port: port, prompter: prompter)
-        return .custom(validator)
+    /// 创建只认已保存指纹的主机密钥校验器。
+    /// 首次连接和密钥变化都会让握手失败，由调用方断开后再请用户确认，不会静默信任。
+    func makeValidator(host: String, port: Int) -> SSHHostKeyValidator {
+        .custom(KnownHostKeyValidator(store: self, host: host, port: port))
     }
 }

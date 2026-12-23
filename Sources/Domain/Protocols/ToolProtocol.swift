@@ -125,6 +125,17 @@ nonisolated protocol ToolProtocol: Sendable {
     /// - Throws: 参数缺失、参数非法或远端执行失败时抛出。
     func execute(arguments: [String: Any], sshClient: SSHClientProtocol) async throws -> ToolExecutionResult
 
+    /// 执行工具，并在执行过程中回报进度或到目前为止的输出，供聊天实时显示。
+    /// 回报的内容只用于显示，不会进入最终结果。默认不回报。
+    func execute(
+        arguments: [String: Any],
+        sshClient: SSHClientProtocol,
+        onOutput: @escaping @Sendable (String) async -> Void
+    ) async throws -> ToolExecutionResult
+
+    /// 本次调用最多允许执行多少秒，超过后执行器不再等待。
+    func executionTimeLimit(arguments: [String: Any]) -> TimeInterval
+
     /// 是否支持流式执行（逐块返回输出）。
     var supportsStreaming: Bool { get }
 
@@ -140,6 +151,16 @@ nonisolated protocol ToolProtocol: Sendable {
 
 nonisolated extension ToolProtocol {
     var isAvailable: Bool { true }
+
+    func execute(
+        arguments: [String: Any],
+        sshClient: SSHClientProtocol,
+        onOutput: @escaping @Sendable (String) async -> Void
+    ) async throws -> ToolExecutionResult {
+        try await execute(arguments: arguments, sshClient: sshClient)
+    }
+
+    func executionTimeLimit(arguments: [String: Any]) -> TimeInterval { 120 }
 
     var supportsStreaming: Bool { false }
 

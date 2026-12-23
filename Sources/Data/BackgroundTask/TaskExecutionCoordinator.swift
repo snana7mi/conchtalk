@@ -34,9 +34,6 @@ final class TaskExecutionCoordinator {
     /// AI 服务。
     private let aiService: AIServiceProtocol
 
-    /// 上下文组装器（可选）。
-    private let contextBuilder: ContextBuilder?
-
     /// 上下文压缩器（可选）。
     private let contextCompactor: ContextCompactor?
 
@@ -75,7 +72,6 @@ final class TaskExecutionCoordinator {
         messageRepository: ChatMessageRepository,
         contextFactory: TaskExecutionContextFactory,
         aiService: AIServiceProtocol,
-        contextBuilder: ContextBuilder? = nil,
         contextCompactor: ContextCompactor? = nil,
         keepAlive: BackgroundKeepAlive,
         notificationService: NotificationService,
@@ -88,7 +84,6 @@ final class TaskExecutionCoordinator {
         self.messageRepository = messageRepository
         self.contextFactory = contextFactory
         self.aiService = aiService
-        self.contextBuilder = contextBuilder
         self.contextCompactor = contextCompactor
         self.keepAlive = keepAlive
         self.notificationService = notificationService
@@ -120,50 +115,45 @@ final class TaskExecutionCoordinator {
     /// - Returns: 是否真正从队列移除（false 表示该 ID 不在队列中——尚未入队或已开始执行）。
     @discardableResult
     func cancelQueuedTask(serverID: UUID, taskID: UUID) -> Bool {
-        taskQueue.cancel(serverID: serverID, taskID: taskID)
+        guard taskQueue.cancel(serverID: serverID, taskID: taskID) else { return false }
+        resumePromptWaiter(taskID, outcome: .failure("Cancelled"))
+        return true
+    }
+
+    /// 排队的任务都不再执行。
+    func clearQueue(for serverID: UUID) {
+        for task in taskQueue.tasks(for: serverID) { cancelQueuedTask(serverID: serverID, taskID: task.id) }
     }
 
     // MARK: - Public API: Enqueue
 
     /// 将指令排入队列；若该服务器当前无活跃任务，则立即启动。
-    /// - Parameter taskID: 任务 ID；传入触发该任务的用户消息 ID，使撤回/执行态判定与消息精确对应。
+    /// - Parameter taskID: 触发该任务的用户消息 ID。这条消息要先存好，任务开始时从数据库读取它之前的对话。
     func enqueueTask(
         taskID: UUID = UUID(),
         serverID: UUID,
         text: String,
         server: Server,
-        messages: [Message],
         attachments: [FileAttachment] = []
     ) {
-        let queued = QueuedTask(id: taskID, serverID: serverID, text: text, attachments: attachments)
-        taskQueue.enqueue(queued)
-        if !lifecycleManager.hasActiveTask(for: serverID) {
-            dequeueAndExecuteNext(serverID: serverID, messages: messages, server: server)
-        }
+        taskQueue.enqueue(QueuedTask(id: taskID, serverID: serverID, text: text, attachments: attachments))
+        startNextTask(serverID: serverID, server: server)
     }
 
     /// 在一台服务器上跑一条提示词并等待结束。
     /// 确认仍进入 `handleToolCallConfirmation(serverID:)`，按服务器分槽，不会把批准复制到其他服务器。
+    /// - Parameter onUserMessage: 这条消息存好、即将入队时调用。
     func runPrompt(
         server: Server,
         prompt: String,
-        history: [Message],
         onUserMessage: ((Message) -> Void)? = nil
     ) async -> ServerPromptOutcome {
         let user = Message(role: .user, content: prompt)
-        onUserMessage?(user)
-        var messages = history.filter { !$0.isLoading && $0.id != user.id }
-        messages.append(user)
         try? await messageRepository.appendMessage(user, toServer: server.id)
+        onUserMessage?(user)
         return await withCheckedContinuation { continuation in
             promptWaiters[user.id] = continuation
-            enqueueTask(
-                taskID: user.id,
-                serverID: server.id,
-                text: prompt,
-                server: server,
-                messages: messages
-            )
+            enqueueTask(taskID: user.id, serverID: server.id, text: prompt, server: server)
         }
     }
 
@@ -195,6 +185,14 @@ final class TaskExecutionCoordinator {
                 self?.cleanupTask(serverID: sid)
             }
         )
+    }
+
+    /// 用户断开了这台服务器：停下正在执行的任务，排队的也不再执行。
+    /// 自动重连时用 `cancelTasks`，排队的消息会接着执行。
+    @discardableResult
+    func stopAll(forServer serverID: UUID) async -> [UUID] {
+        clearQueue(for: serverID)
+        return await cancelTasks(forServer: serverID)
     }
 
     // MARK: - Public API: Query
@@ -231,7 +229,6 @@ final class TaskExecutionCoordinator {
     // MARK: - Public API: Approval
 
     /// 统一的审批结果回传（替代旧 approveToolCall/denyToolCall 的内部逻辑）。
-    /// - Parameter outcome: 四态审批结果（denied / approvedOnce / approvedForSession / approvedAlways）。
     func resolveToolCall(for serverID: UUID, outcome: CommandApproval) {
         reconcileExpiredApproval(for: serverID)
         resolveApprovalContinuation(for: serverID, result: outcome)
@@ -261,8 +258,6 @@ final class TaskExecutionCoordinator {
             $0.pendingAgentConnection = false
             $0.preferredAgentType = nil
             $0.agentCwd = nil
-            $0.agentDirectories = nil
-            $0.agentHomePath = nil
         }
     }
 
@@ -283,59 +278,27 @@ final class TaskExecutionCoordinator {
 
     // MARK: - Internal: Dequeue & Execute
 
-    /// 从队列取出下一条指令并启动执行；失败时继续尝试下一条。
-    private func dequeueAndExecuteNext(serverID: UUID, messages: [Message], server: Server) {
-        guard let next = taskQueue.dequeue(for: serverID) else { return }
-        do {
-            try startTask(
-                taskID: next.id,
-                serverID: serverID,
-                text: next.text,
-                messages: messages,
-                server: server,
-                attachments: next.attachments
-            )
-        } catch {
-            // 启动失败（如 alreadyRunning），跳过并尝试下一条。批处理等待者不能因此挂起。
-            resumePromptWaiter(
-                next.id,
-                outcome: .failure("Could not start the task.")
-            )
-            dequeueAndExecuteNext(serverID: serverID, messages: messages, server: server)
-        }
-    }
-
-    /// 启动任务执行。
-    private func startTask(
-        taskID: UUID,
-        serverID: UUID,
-        text: String,
-        messages: [Message],
-        server: Server,
-        attachments: [FileAttachment] = []
-    ) throws {
-        guard !lifecycleManager.hasActiveTask(for: serverID) else {
-            throw BackgroundTaskError.alreadyRunning
-        }
+    /// 没有任务在执行时，取出下一条排队的指令并启动。
+    /// 检查、取出和启动之间没有 `await`，所以不会有两条同时启动，也不会取出了却没有执行。
+    private func startNextTask(serverID: UUID, server: Server) {
+        guard !lifecycleManager.hasActiveTask(for: serverID), let next = taskQueue.dequeue(for: serverID) else { return }
 
         // 初始化流式状态（携带当前执行任务 ID，供排队标记摘除与撤回判定使用）
         stateStore.initState(
             for: serverID,
-            state: TaskStreamingState(isStreaming: true, currentTaskID: taskID)
+            state: TaskStreamingState(isStreaming: true, currentTaskID: next.id)
         )
 
         let task = Task { [weak self] in
             guard let self else { return }
-            await self.executeTask(
-                taskID: taskID,
-                serverID: serverID,
-                text: text,
-                messages: messages,
-                server: server,
-                attachments: attachments
-            )
-            // 任务完成后自动启动下一条排队指令
-            await self.drainQueueAfterTaskCompletion(serverID: serverID, server: server)
+            let outcome = await self.executeTask(next, server: server)
+            // 排队的消息发出得早，执行却在这次运行之后，所以移到它写下的内容后面。
+            // 要在通知界面之前完成，界面收到通知就会重新加载聊天记录
+            let waiting = self.taskQueue.tasks(for: serverID).map(\.id)
+            try? await self.messageRepository.moveMessagesToEnd(waiting, forServer: serverID)
+            self.resumePromptWaiter(next.id, outcome: outcome)
+            self.cleanupTask(serverID: serverID)
+            self.startNextTask(serverID: serverID, server: server)
         }
 
         lifecycleManager.registerTask(BackgroundTask(
@@ -344,6 +307,8 @@ final class TaskExecutionCoordinator {
             serverName: server.name,
             serverIconData: FlagImageRenderer.resolveServerIconData(server: server, size: 300)
         ))
+        // 排队的消息轮到时，界面要马上显示它在执行，而不是等到模型开始回复
+        stateStore.notifyObserver(for: serverID)
 
         // 用户在前台发起（或前台排队启动）的任务：申请持续处理，退到后台后可继续执行到完成。
         if isAppInForeground {
@@ -353,11 +318,11 @@ final class TaskExecutionCoordinator {
 
     // MARK: - Internal: Task Execution
 
-    /// 截取当前任务之前的对话历史。
+    /// 执行一条用户消息时要带上的历史。
     ///
-    /// `messages` 可能已经包含当前用户消息以及之后排队的用户消息。仅按任务消息 ID
-    /// 截取前缀，既避免当前消息被 AIService 再次追加，也避免未来消息提前泄漏给当前任务。
-    /// 找不到任务消息时返回空历史，避免把边界不明的消息误当作上下文。
+    /// 它前面的全部内容，加上它排队期间上一个任务做完的步骤和回答：那些的时间比它晚，但执行它时已经发生了。
+    /// 不含它自己（由 AIService 追加），也不含在它之后发的、还没轮到的消息。
+    /// 找不到这条消息时返回空历史，避免把边界不明的消息误当作上下文。
     nonisolated static func conversationHistory(
         before taskID: UUID,
         in messages: [Message]
@@ -365,68 +330,50 @@ final class TaskExecutionCoordinator {
         guard let taskIndex = messages.firstIndex(where: { $0.id == taskID }) else {
             return []
         }
-        return messages[..<taskIndex].filter { !$0.isLoading }
+        let whileQueued = messages[(taskIndex + 1)...].filter { $0.role != .user }
+        return (messages[..<taskIndex] + whileQueued).filter { !$0.isLoading }
     }
 
-    private func executeTask(
-        taskID: UUID,
-        serverID: UUID,
-        text: String,
-        messages: [Message],
-        server: Server,
-        attachments: [FileAttachment] = []
-    ) async {
-        var outcome = ServerPromptOutcome.failure("The task did not finish.")
-        defer {
-            resumePromptWaiter(taskID, outcome: outcome)
-            cleanupTask(serverID: serverID)
-        }
-
+    private func executeTask(_ queued: QueuedTask, server: Server) async -> ServerPromptOutcome {
+        let serverID = queued.serverID
         // 获取 SSH 客户端
         guard let sshClient = contextFactory.getClient(for: serverID) else {
             let message = SSHError.notConnected.localizedDescription
-            outcome = .failure(message)
             try? await messageRepository.appendSystemMessage(
                 String(localized: "Error: \(message)",
                        bundle: LanguageSettings.currentBundle),
                 type: .error,
                 toServer: serverID
             )
-            return
+            return .failure(message)
         }
 
         // 解析权限
         let effectivePermissionLevel = contextFactory.resolvePermissionLevel(server: server)
-        let localizedTexts = ExecuteNaturalLanguageCommandUseCase.LocalizedTexts(
-            userRejectedCommand: "User rejected this command"
-        )
 
-        // 构建任务级工具注册表
-        let effectiveToolRegistry = contextFactory.makeTaskToolRegistry(serverID: serverID)
+        // 构建任务级工具，模型看到的和实际能执行的是同一份
+        let (effectiveToolRegistry, taskAIService) = contextFactory.makeTaskTools(serverID: serverID, aiService: aiService)
 
         // 创建用例
         let useCase = ExecuteNaturalLanguageCommandUseCase(
-            aiService: aiService,
+            aiService: taskAIService,
             sshClient: sshClient,
             toolRegistry: effectiveToolRegistry,
             serverID: serverID,
             permissionLevel: effectivePermissionLevel,
-            localizedTexts: localizedTexts,
             approvalPolicyStore: contextFactory.approvalPolicyStore,
             approvalPreviewBuilder: contextFactory.approvalPreviewBuilder
         )
 
-        useCase.attachments = attachments
+        useCase.attachments = queued.attachments
         useCase.serverName = server.name
-        useCase.contextBuilder = contextBuilder
         useCase.contextCompactor = contextCompactor
         useCase.maxContextTokens = AISettings.loadMaxContextTokens()
 
         // 构建服务器上下文
         let serverContext = await contextFactory.buildServerContext(
             serverID: serverID,
-            server: server,
-            userInput: text
+            server: server
         )
 
         // 注入 subagent 编排器：复用主审批通道（parentConfirm = handleToolCallConfirmation），
@@ -455,25 +402,21 @@ final class TaskExecutionCoordinator {
 
         // 执行 agentic loop
         do {
-            let filteredMessages = Self.conversationHistory(before: taskID, in: messages)
+            // 从数据库读，不用界面上的列表：那里可能只有最近一页，也可能正在重新加载
+            let messages = try await messageRepository.reloadMessages(forServer: serverID)
             // 直接 await：useCase 是 nonisolated，本就在 MainActor 之外执行，无需 Task.detached；
             // 而 detached 会切断结构化并发的取消传播——外层 Task 被取消时，detached 子任务收不到
             // 取消标志，AI/SSH 实际工作仍会继续跑。直接 await 让取消正确传到 execute 内部。
             let resultMessages = try await useCase.execute(
-                userMessage: text,
-                conversationHistory: filteredMessages,
+                userMessage: queued.text,
+                conversationHistory: Self.conversationHistory(before: queued.id, in: messages),
                 serverContext: serverContext
             )
 
-            guard lifecycleManager.hasActiveTask(for: serverID) else {
-                outcome = .failure("Cancelled")
-                return
-            }
+            guard lifecycleManager.hasActiveTask(for: serverID) else { return .failure("Cancelled") }
 
             // 持久化结果消息
             try? await messageRepository.appendMessages(resultMessages, toServer: serverID)
-            let assistantText = resultMessages.last(where: { $0.role == .assistant })?.content ?? ""
-            outcome = ServerPromptOutcome(succeeded: true, assistantText: assistantText, errorSummary: nil)
 
             // 后处理
             if let bgTask = lifecycleManager.task(for: serverID) {
@@ -485,34 +428,41 @@ final class TaskExecutionCoordinator {
                     serverIconData: bgTask.serverIconData
                 )
             }
+            return ServerPromptOutcome(succeeded: true, assistantText: Self.closingText(of: resultMessages) ?? "", errorSummary: nil)
         } catch is CancellationError {
             print("[TEC] Task cancelled for server \(serverID)")
-            outcome = .failure("Cancelled")
-            guard lifecycleManager.hasActiveTask(for: serverID) else { return }
-
-            // 保存部分消息
-            if let state = stateStore.state(for: serverID) {
-                let partialContent = state.activeContentText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !partialContent.isEmpty {
-                    let partialMsg = Message(
-                        role: .assistant,
-                        content: partialContent,
-                        reasoningContent: state.activeReasoningText.isEmpty ? nil : state.activeReasoningText
-                    )
-                    try? await messageRepository.appendMessage(partialMsg, toServer: serverID)
-                }
+            if lifecycleManager.hasActiveTask(for: serverID) {
+                await saveUnfinishedRun(useCase.recordedMessages, serverID: serverID)
             }
+            return .failure("Cancelled")
         } catch {
-            outcome = .failure(error.localizedDescription)
-            guard lifecycleManager.hasActiveTask(for: serverID) else { return }
+            guard lifecycleManager.hasActiveTask(for: serverID) else { return .failure(error.localizedDescription) }
             print("[TEC] Task error for server \(serverID): \(error)")
+            await saveUnfinishedRun(useCase.recordedMessages, serverID: serverID)
             try? await messageRepository.appendSystemMessage(
                 String(localized: "Error: \(error.localizedDescription)",
                        bundle: LanguageSettings.currentBundle),
                 type: .error,
                 toServer: serverID
             )
+            return .failure(error.localizedDescription)
         }
+    }
+
+    /// 中途停下时保存已经完成的步骤，以及屏幕上还没说完的话。
+    private func saveUnfinishedRun(_ recorded: [Message], serverID: UUID) async {
+        var messages = recorded
+        if let state = stateStore.state(for: serverID) {
+            let partialContent = state.activeContentText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !partialContent.isEmpty {
+                messages.append(Message(
+                    role: .assistant,
+                    content: partialContent,
+                    reasoningContent: state.activeReasoningText.isEmpty ? nil : state.activeReasoningText
+                ))
+            }
+        }
+        try? await messageRepository.appendMessages(messages, toServer: serverID)
     }
 
     // MARK: - Internal: Callback Binding
@@ -527,14 +477,12 @@ final class TaskExecutionCoordinator {
             return await self.handleToolCallConfirmation(serverID: serverID, request: request)
         }
 
-        useCase.onAgentConnectionSuggested = { [weak self] preferredAgent, cwd, directories, homePath in
+        useCase.onAgentConnectionSuggested = { [weak self] preferredAgent, cwd in
             guard let self else { return .cancelled }
             return await self.handleAgentConnectionRequest(
                 serverID: serverID,
                 preferredAgent: preferredAgent,
-                cwd: cwd,
-                directories: directories,
-                homePath: homePath
+                cwd: cwd
             )
         }
 
@@ -561,7 +509,7 @@ final class TaskExecutionCoordinator {
         useCase.onAgentStreamEvents = { [weak self] events in
             guard let self, self.lifecycleManager.hasActiveTask(for: serverID) else { return }
             self.stateStore.updateState(for: serverID) {
-                $0.agentStreamEvents.append(contentsOf: events)
+                for event in events { $0.agentStreamEvents.merge(event) }
                 if let last = events.last {
                     if case .completed = last {
                         $0.isAgentExecuting = false
@@ -573,11 +521,17 @@ final class TaskExecutionCoordinator {
             self.stateStore.scheduleNotify(for: serverID)
         }
 
-        useCase.onToolOutputUpdate = { [weak self] output in
+        useCase.onToolStep = { [weak self] event in
             guard let self, self.lifecycleManager.hasActiveTask(for: serverID) else { return }
-            self.stateStore.updateState(for: serverID) { $0.liveToolOutput = output }
+            self.stateStore.updateState(for: serverID) { $0.activeSteps.apply(event) }
             self.stateStore.scheduleNotify(for: serverID)
             self.continuedProcessing?.heartbeat(serverID: serverID)
+        }
+
+        useCase.onRetrying = { [weak self] active in
+            guard let self, self.lifecycleManager.hasActiveTask(for: serverID) else { return }
+            self.stateStore.updateState(for: serverID) { $0.isRetrying = active }
+            self.stateStore.scheduleNotify(for: serverID)
         }
 
         useCase.onContextCompressing = { [weak self] active in
@@ -593,10 +547,11 @@ final class TaskExecutionCoordinator {
             }
             self.stateStore.updateState(for: serverID) {
                 $0.latestIntermediateMessage = message
+                // 和消息一起推送，聊天里「进行中」直接变成结果，中间不会空一下
+                if let call = message.toolCall { $0.activeSteps.remove(callID: call.id) }
                 $0.activeContentText = ""
                 $0.activeReasoningText = ""
                 $0.isReasoningActive = false
-                $0.liveToolOutput = nil
                 $0.agentStreamEvents = []
             }
             self.notifyStateChange(for: serverID)
@@ -648,9 +603,7 @@ final class TaskExecutionCoordinator {
     private func handleAgentConnectionRequest(
         serverID: UUID,
         preferredAgent: String?,
-        cwd: String?,
-        directories: [String]?,
-        homePath: String?
+        cwd: String?
     ) async -> AgentConnectionResult {
         guard lifecycleManager.hasActiveTask(for: serverID) else { return .cancelled }
 
@@ -659,8 +612,6 @@ final class TaskExecutionCoordinator {
             $0.pendingAgentConnection = true
             $0.preferredAgentType = preferredAgent
             $0.agentCwd = cwd
-            $0.agentDirectories = directories
-            $0.agentHomePath = homePath
         }
         notifyStateChange(for: serverID)
 
@@ -672,8 +623,6 @@ final class TaskExecutionCoordinator {
             $0.pendingAgentConnection = false
             $0.preferredAgentType = nil
             $0.agentCwd = nil
-            $0.agentDirectories = nil
-            $0.agentHomePath = nil
         }
 
         return result
@@ -687,7 +636,7 @@ final class TaskExecutionCoordinator {
         guard approvalContinuations[serverID] != nil,
               let deadline = approvalDeadlines[serverID],
               Date() >= deadline else { return false }
-        resolveApprovalContinuation(for: serverID, result: .denied)
+        resolveApprovalContinuation(for: serverID, result: .expired)
         stateStore.updateState(for: serverID) {
             $0.pendingToolCall = nil
             $0.pendingConfirmationRequest = nil
@@ -705,7 +654,7 @@ final class TaskExecutionCoordinator {
         if approvalContinuations[serverID] != nil,
            let deadline = approvalDeadlines[serverID],
            Date() >= deadline {
-            resolveApprovalContinuation(for: serverID, result: .denied)
+            resolveApprovalContinuation(for: serverID, result: .expired)
             stateStore.updateState(for: serverID) {
                 $0.pendingToolCall = nil
                 $0.pendingConfirmationRequest = nil
@@ -722,8 +671,6 @@ final class TaskExecutionCoordinator {
                 $0.pendingAgentConnection = false
                 $0.preferredAgentType = nil
                 $0.agentCwd = nil
-                $0.agentDirectories = nil
-                $0.agentHomePath = nil
             }
             resolved = true
         }
@@ -731,22 +678,6 @@ final class TaskExecutionCoordinator {
             notifyStateChange(for: serverID)
         }
         return resolved
-    }
-
-    // MARK: - Internal: Queue Drain
-
-    /// 任务完成后，从持久化层加载最新消息，并启动下一条排队指令。
-    private func drainQueueAfterTaskCompletion(serverID: UUID, server: Server) async {
-        guard !taskQueue.isEmpty(for: serverID) else { return }
-        guard !lifecycleManager.hasActiveTask(for: serverID) else { return }
-        let latestMessages: [Message]
-        do {
-            latestMessages = try await messageRepository.reloadMessages(forServer: serverID)
-        } catch {
-            print("[TEC] drainQueue: 加载消息失败 \(error)")
-            latestMessages = []
-        }
-        dequeueAndExecuteNext(serverID: serverID, messages: latestMessages, server: server)
     }
 
     // MARK: - Internal: Cleanup
@@ -791,18 +722,22 @@ final class TaskExecutionCoordinator {
 
     // MARK: - Post Processing
 
-    /// 任务结束后善后：profile 刷新、通知发送。
-    /// 回复通知预览：本轮以 ask_user 提问结束时显示问题，否则显示最后一条 AI 回复。
-    nonisolated static func replyNotificationPreview(for resultMessages: [Message]) -> String? {
-        if let last = resultMessages.last, last.role == .command,
-           let toolCall = last.toolCall, let question = UserQuestion.from(toolCall: toolCall) {
-            return String(question.question.prefix(100))
+    /// 一次运行最后说的话：AI 的回复、ask_user 的问题，或者没有得到答案时的说明。
+    /// 步骤之间说的话不算，它们不是结果。
+    nonisolated static func closingText(of resultMessages: [Message]) -> String? {
+        guard let last = resultMessages.last(where: { $0.systemMessageType != .aiContext }) else { return nil }
+        if last.role == .command {
+            return last.toolCall.flatMap { UserQuestion.from(toolCall: $0) }?.question
         }
-        guard let lastAssistant = resultMessages.last(where: { $0.role == .assistant }),
-              !lastAssistant.content.isEmpty else { return nil }
-        return String(lastAssistant.content.prefix(100))
+        return last.content.isEmpty ? nil : last.content
     }
 
+    /// 回复通知的预览。
+    nonisolated static func replyNotificationPreview(for resultMessages: [Message]) -> String? {
+        closingText(of: resultMessages).map { String($0.prefix(100)) }
+    }
+
+    /// 任务结束后善后：profile 刷新、通知发送。
     private func postProcessTask(
         serverID: UUID,
         resultMessages: [Message],
@@ -848,7 +783,7 @@ final class TaskExecutionCoordinator {
     /// 默认审批超时时长（秒）。
     private static let defaultApprovalTimeoutSeconds: TimeInterval = 300
 
-    /// 挂起等待工具审批结果。超时自动拒绝。
+    /// 挂起等待工具审批结果。超时按没有人回应处理，不会执行。
     private func waitForApproval(
         serverID: UUID,
         timeoutSeconds: TimeInterval? = nil
@@ -863,7 +798,7 @@ final class TaskExecutionCoordinator {
             self.approvalTimeoutTasks[serverID] = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(timeout))
                 guard !Task.isCancelled else { return }
-                self?.resolveApprovalContinuation(for: serverID, result: .denied)
+                self?.resolveApprovalContinuation(for: serverID, result: .expired)
             }
         }
     }

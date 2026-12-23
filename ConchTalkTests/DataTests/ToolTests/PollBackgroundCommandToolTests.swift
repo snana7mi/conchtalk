@@ -54,9 +54,22 @@ struct PollBackgroundCommandToolTests {
         #expect(result.output.contains("status=running"))
         let command = try #require(mock.executedCommands.first)
         #expect(command.contains("tail -n 200"))
-        #expect(command.contains("kill -0 42"))
+        #expect(command.contains("pid=42\n"))
         #expect(command.contains(shellEscape("/tmp/conchtalk-bg/job.log")))
         #expect(mock.callHistory.last?.arguments["reclaimOnTimeout"] == "true")
+    }
+
+    @Test("等待时间不超过上限，连接超时跟着加长")
+    func waitIsClamped() async throws {
+        let mock = MockSSHClient()
+        let arguments: [String: Any] = ["log_path": "/tmp/conchtalk-bg/job.log", "pid": 42, "wait_seconds": 9_999, "explanation": "test"]
+        _ = try await sut.execute(arguments: arguments, sshClient: mock)
+
+        let command = try #require(mock.executedCommands.first)
+        #expect(command.contains("pid=42\n"))
+        #expect(command.contains("-lt 120 ]"))
+        #expect(mock.callHistory.last?.arguments["timeout"] == "150.0")
+        #expect(sut.executionTimeLimit(arguments: arguments) == 150 + SSHSessionManager.reconnectAllowance)
     }
 
     @Test("pid 必须是数字")

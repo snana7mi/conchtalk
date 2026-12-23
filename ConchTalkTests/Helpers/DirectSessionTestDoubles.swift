@@ -131,6 +131,9 @@ actor FakeDirectAgentSession: DirectAgentSessionType {
             updateHandler?(.agentThoughtChunk(.text(TextContent(text: "thinking"))))
             updateHandler?(.agentMessageChunk(.text(TextContent(text: "partial reply"))))
             throw ACPConnectionError.disconnected
+        case .stream(let updates, let error):
+            updates.forEach { updateHandler?($0) }
+            if let error { throw error }
         }
     }
 
@@ -147,6 +150,11 @@ actor FakeDirectAgentSession: DirectAgentSessionType {
 
     func emit(_ update: SessionUpdate) {
         updateHandler?(update)
+    }
+
+    /// 测试用：模拟服务器或代理进程断开。
+    func loseConnection() {
+        disconnectHandler?()
     }
 
     func disconnect() async {
@@ -176,6 +184,8 @@ enum PromptBehavior {
     case succeedImmediate
     case waitForDisconnect
     case streamThenDisconnect
+    /// 依次发出这些更新，然后结束或报错。
+    case stream([SessionUpdate], error: Error? = nil)
 }
 
 enum ConnectBehavior {

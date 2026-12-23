@@ -67,13 +67,16 @@ nonisolated enum PCCTranscriptMapper {
     }
 
     /// 把模型发起的工具调用转换为应用内 `ToolCall`，交给现有审批 / 执行流程。
+    /// ID 换成 9 位字母数字：之后改用自有端点时，历史里的 ID 会原样发过去，而 Mistral 只收这种写法。
+    /// PCC 用不到原来的 ID，每次请求都按历史重新生成记录。
     static func toolCalls(from transcriptCalls: [Transcript.ToolCall], responseID: String) -> [ToolCall] {
         transcriptCalls.map { call in
             let json = call.arguments.jsonString
             let data = Data(json.utf8)
             let arguments = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             let explanation = (arguments?["explanation"] as? String) ?? call.toolName
-            var toolCall = ToolCall(id: call.id, toolName: call.toolName, argumentsJSON: data, explanation: explanation)
+            let id = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(9))
+            var toolCall = ToolCall(id: id, toolName: call.toolName, argumentsJSON: data, explanation: explanation)
             toolCall.responseID = responseID
             return toolCall
         }

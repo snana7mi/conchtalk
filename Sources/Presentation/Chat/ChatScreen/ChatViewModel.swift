@@ -42,9 +42,10 @@ final class ChatViewModel {
     var streamingScrollTrigger: UInt = 0
     /// 直连模式流式滚动节流任务，避免每个 chunk 都触发一次 UI 滚动更新。
     var directStreamScrollTask: Task<Void, Never>?
-    /// 工具执行过程中的实时输出文本，供 UI 在加载气泡中展示命令执行进度。
-    /// `nil` = 无工具执行，`""` = 工具已启动但尚无输出，非空 = 有输出内容。
-    var liveToolOutput: String? = nil
+    /// 正在处理、还没有结果的工具调用。
+    var activeSteps: [ActiveToolStep] = []
+    /// 与 AI 服务的连接出了问题，正在重试。
+    var isRetrying: Bool = false
     /// 编码代理流式事件（已解析）。
     var agentStreamEvents: [AgentStreamEvent] = []
     /// 是否正在执行编码代理。
@@ -53,17 +54,17 @@ final class ChatViewModel {
     var attachments: [FileAttachment] = []
     /// 已发送但尚未上传完成的附件，跨消息保持可用直到上传成功。
     var pendingAttachments: [FileAttachment] = []
-    /// 防止 syncAfterTaskCompletion 被并发重入调用。
-    var isSyncingAfterCompletion = false
     /// 当前处于排队等待状态的消息 ID 集合（显示为半透明虚幻样式）。
     var queuedMessageIDs: Set<UUID> = []
-    /// 正在等待入队的消息 ID 集合（deferredEnqueueTask 进行中、尚未进入 coordinator 队列）。
-    /// 兜底自愈（syncAfterTaskCompletion / loadMessages 的交集修剪）据此区分
-    /// 「尚在入队途中」与「已不在排队」：前者的排队标记绝不能被摘除，
-    /// 否则入队前的撤回拦截会误判用户已撤回，导致消息被静默丢弃。
+    /// 进行中的回复在回答哪条消息。
+    private var answeringMessageID: UUID?
+    /// 已发出、正在保存、还没有进入 coordinator 队列的消息 ID。
+    /// 从这里去掉就不会再入队，撤回和断开连接都靠它。
     var pendingEnqueueMessageIDs: Set<UUID> = []
-    /// 延迟 enqueue 任务（等待全量历史加载），disconnect 时需取消。
+    /// 最近一条消息的保存和入队，前面的都排在它之前。
     var deferredEnqueueTask: Task<Void, Never>?
+    /// 撤回的消息。数据库里要过一会儿才删掉，这期间重新加载不能让它们再出现。
+    private var recalledMessageIDs: Set<UUID> = []
     /// 用户消息持久化任务句柄（按消息 ID）。撤回时先等待写入完成再删除，
     /// 防止「删除跑在插入前 → 消息复活」。持久化完成后自移除。
     var messagePersistTasks: [UUID: Task<Void, Never>] = [:]
@@ -119,14 +120,14 @@ final class ChatViewModel {
     private let toolRegistry: ToolRegistryProtocol
     let keychainService: KeychainServiceProtocol
     let taskCoordinator: TaskExecutionCoordinator
-    private let memoryReader: MemoryReader
-    private let retainService: RetainService
+    /// 这台服务器的长期记忆，聊天菜单里可以查看。
+    let memoryService: MemoryService
     let speechCoordinator: SpeechInputCoordinator
     /// 授权策略仓储（供服务器信息页的 Trusted Actions 管理使用）。
     let approvalPolicyStore: ApprovalPolicyStore
 
     /// 初始化聊天视图模型并注入业务依赖。
-    init(server: Server, store: SwiftDataStore, sshManager: SSHSessionManager, aiService: AIServiceProtocol, toolRegistry: ToolRegistryProtocol, keychainService: KeychainServiceProtocol, taskCoordinator: TaskExecutionCoordinator, memoryReader: MemoryReader, retainService: RetainService, speechCoordinator: SpeechInputCoordinator, approvalPolicyStore: ApprovalPolicyStore) {
+    init(server: Server, store: SwiftDataStore, sshManager: SSHSessionManager, aiService: AIServiceProtocol, toolRegistry: ToolRegistryProtocol, keychainService: KeychainServiceProtocol, taskCoordinator: TaskExecutionCoordinator, memoryService: MemoryService, speechCoordinator: SpeechInputCoordinator, approvalPolicyStore: ApprovalPolicyStore) {
         self.server = server
         self.store = store
         self.sshManager = sshManager
@@ -134,8 +135,7 @@ final class ChatViewModel {
         self.toolRegistry = toolRegistry
         self.keychainService = keychainService
         self.taskCoordinator = taskCoordinator
-        self.memoryReader = memoryReader
-        self.retainService = retainService
+        self.memoryService = memoryService
         self.speechCoordinator = speechCoordinator
         self.approvalPolicyStore = approvalPolicyStore
         let iconData = FlagImageRenderer.resolveServerIconData(server: server, size: 300)
@@ -169,38 +169,25 @@ final class ChatViewModel {
 
     // MARK: - Context Break
 
-    /// 最后一条 contextBreak 消息在 messages 数组中的索引（转发 derivedState 缓存）。
-    var lastContextBreakIndex: Int? { derivedState.lastContextBreakIndex }
+    /// 接在同一方的话或步骤后面、不重复显示头像的消息 ID（转发 derivedState 缓存）。
+    var idsWithoutAvatar: Set<UUID> { derivedState.idsWithoutAvatar }
 
     /// break 之前的消息 ID 集合（用于 UI 透明度判断），O(1) 查找（转发 derivedState 缓存）。
     var messageIDsBeforeBreak: Set<UUID> { derivedState.messageIDsBeforeBreak }
 
     /// 是否可以触发 context break
     var canTriggerContextBreak: Bool {
-        return !isProcessing && queuedMessageIDs.isEmpty
+        return !isProcessing && !isAgentExecuting && queuedMessageIDs.isEmpty
     }
 
-    /// 触发上下文断点：将最近消息写入 Memory，插入分隔消息并持久化。
+    /// 每次清理上下文后整理记忆的结果，显示在那条分隔线下面。
+    private(set) var learningResults: [UUID: MemoryService.LearningResult] = [:]
+
+    /// 清理上下文：插入分隔消息，模型不再看到它之前的对话。其中值得长期记住的整理进记忆。
     func triggerContextBreak() async {
         guard canTriggerContextBreak else { return }
 
-        // 1. 异步刷入 Memory（只处理上次 break 到现在的消息）
-        let messagesForRetain: [Message]
-        if let breakIndex = lastContextBreakIndex {
-            messagesForRetain = Array(messages.suffix(from: messages.index(after: breakIndex)))
-        } else {
-            messagesForRetain = messages
-        }
-
-        let serverID = self.serverID
-        let retainService = self.retainService
-        Task.detached {
-            print("[ContextBreak] Memory retain started for server \(serverID)")
-            await retainService.retain(serverID: serverID, recentMessages: messagesForRetain)
-            print("[ContextBreak] Memory retain completed for server \(serverID)")
-        }
-
-        // 2. 插入 contextBreak 分隔消息
+        // 1. 插入 contextBreak 分隔消息
         let breakMessage = Message(
             role: .system,
             content: "",
@@ -208,8 +195,11 @@ final class ChatViewModel {
         )
         messages.append(breakMessage)
 
-        // 3. 持久化
+        // 2. 持久化
         try? await store.addMessage(breakMessage, toServer: serverID)
+
+        // 3. 整理记忆，不等它完成
+        Task { await learn(beforeBreak: breakMessage.id) }
 
         // 4. 触觉反馈
         HapticFeedback.contextBreak()
@@ -218,6 +208,22 @@ final class ChatViewModel {
         if directModePresentation.isActive {
             _ = await directSessionCoordinator.rotateAfterContextBreak()
         }
+    }
+
+    /// 从一次清理上下文之前的那段对话里整理记忆。
+    func learn(beforeBreak breakID: UUID) async {
+        // 清理完就锁屏或切走很常见，向系统多要一点时间整理完
+        let keepAlive = BackgroundKeepAlive()
+        keepAlive.beginBackgroundKeepAlive()
+        defer { keepAlive.endBackgroundKeepAlive() }
+        learningResults[breakID] = nil
+        // 从数据库读这段对话，界面上可能只加载了最近一页
+        let stored = (try? await store.fetchMessages(forServer: serverID)) ?? messages
+        let conversation = ExecuteNaturalLanguageCommandUseCase.currentContext(in: Array(stored.prefix { $0.id != breakID }))
+        let result = await memoryService.learn(from: conversation, for: serverID)
+        guard result != .nothingNew else { return }
+        learningResults[breakID] = result
+        streamingScrollTrigger &+= 1
     }
 
     /// 服务器图标数据（初始化时一次性解析并缓存），用于通知等场景。
@@ -234,18 +240,19 @@ final class ChatViewModel {
     /// prepend 标记，供 View 层区分 append/prepend 滚动行为。
     private(set) var isPrependingMessages = false
 
-    /// 加载当前服务器消息；若无历史消息则写入初始系统消息。
-    /// 加载完成后检查是否有活跃后台任务，若有则恢复 UI 状态。
+    /// 打开聊天页面时调用：加载当前服务器消息，并开始接收任务的进度，直到 `detachObserver`。
+    /// 若无历史消息则写入初始系统消息。
     func loadMessages() async {
         do {
+            let shown = Set(messages.map(\.id))
             let loaded = try await store.fetchRecentMessages(forServer: serverID, limit: pageSize)
             hasOlderMessages = loaded.count >= pageSize
             if loaded.isEmpty {
                 let systemMsg = Message(role: .system, content: String(localized: "Connected to \(server.name) (\(server.host))", bundle: LanguageSettings.currentBundle), systemMessageType: .info)
                 try await store.addMessage(systemMsg, toServer: serverID)
-                messages = [systemMsg]
+                show([systemMsg], replacing: shown)
             } else {
-                messages = loaded
+                show(loaded, replacing: shown)
                 // 检测并恢复异常中断的直连模式（App 被杀时 exitDirectMode 未执行）
                 await recoverOrphanedDirectModeState()
             }
@@ -253,26 +260,18 @@ final class ChatViewModel {
             self.error = error.localizedDescription
         }
 
-        // 恢复后台任务的 UI 状态
-        if taskCoordinator.hasActiveTask(for: serverID) {
-            isProcessing = true
-            // 添加 loading 指示器（若消息列表末尾不是 loading）
-            if !messages.contains(where: { $0.isLoading }) {
-                let loadingMsg = Message(id: UUID(), role: .assistant, content: "", isLoading: true)
-                messages.append(loadingMsg)
-            }
-            // 以「队列 ∪ 等待入队」修剪排队标记：已被 dequeue 执行的消息摘除标记
-            let stillQueuedIDs = Set(taskCoordinator.taskQueue.tasks(for: serverID).map(\.id))
-            queuedMessageIDs.formIntersection(stillQueuedIDs.union(pendingEnqueueMessageIDs))
-        } else if taskCoordinator.taskQueue.isEmpty(for: serverID) {
-            // 自愈 stale 状态：任务运行中用户离开页面（observer 注销）后任务完成，
-            // syncAfterTaskCompletion 不会触发（它只经 observer 回调进入），
-            // isProcessing 与排队标记会残留——导致新消息被错误排队且 observer 永不挂载。
-            // 重进页面时无活动任务且队列为空 → 复位处理状态、清掉残留标记
-            //（仍在等待入队的消息除外，其标记必须保留）。
-            isProcessing = false
-            queuedMessageIDs.formIntersection(pendingEnqueueMessageIDs)
+        // 页面关着的时候没有收到通知，任务可能已经开始、结束，或者换成了下一条
+        removeStaleQueueMarks()
+        isProcessing = hasActiveBackgroundTask
+        if isProcessing {
+            arrangeMessages(isReplying: true)
+        } else if !directSessionCoordinator.hasActiveSession {
+            // 直连代理的进度由直连会话自己维护，不在这里清理
+            removeLoadingMessages()
+            clearTransientStreamingState()
         }
+        // 和上面的检查之间没有 `await`，不会错过任务结束的通知。页面已经关掉时不再接收
+        if !Task.isCancelled { attachObserver() }
     }
 
     // MARK: - 分页加载
@@ -292,6 +291,8 @@ final class ChatViewModel {
                 beforeTimestamp: firstMessage.timestamp,
                 beforeID: firstMessage.id
             )
+            // 读取期间列表整个重新加载过，这一页接不上了
+            guard messages.first?.id == firstMessage.id else { return }
 
             if older.isEmpty {
                 hasOlderMessages = false
@@ -308,41 +309,6 @@ final class ChatViewModel {
         } catch {
             self.error = error.localizedDescription
         }
-    }
-
-    /// AI 任务启动前确保完整对话历史已加载。
-    /// - Returns: 是否成功加载了全部历史（`false` 表示中途出错，历史不完整）。
-    @discardableResult
-    func ensureFullHistoryLoaded() async -> Bool {
-        // 等待进行中的分页加载完成，避免并发 prepend
-        while isLoadingOlderMessages {
-            try? await Task.sleep(for: .milliseconds(50))
-        }
-        isLoadingOlderMessages = true
-        defer { isLoadingOlderMessages = false }
-
-        while hasOlderMessages {
-            guard let firstMessage = messages.first else { break }
-            do {
-                let older = try await store.fetchOlderMessages(
-                    forServer: serverID,
-                    limit: pageSize,
-                    beforeTimestamp: firstMessage.timestamp,
-                    beforeID: firstMessage.id
-                )
-                if older.isEmpty {
-                    hasOlderMessages = false
-                    break
-                }
-                messages.insert(contentsOf: older, at: 0)
-                if older.count < pageSize {
-                    hasOlderMessages = false
-                }
-            } catch {
-                return false
-            }
-        }
-        return true
     }
 
     // MARK: - 直连模式恢复
@@ -400,7 +366,9 @@ final class ChatViewModel {
         isReasoningActive = false
         activeReasoningText = ""
         activeContentText = ""
-        liveToolOutput = nil
+        activeSteps = []
+        isRetrying = false
+        isContextCompressing = false
         agentStreamEvents = []
         isAgentExecuting = false
         directStreamScrollTask?.cancel()
@@ -425,16 +393,27 @@ final class ChatViewModel {
         }
     }
 
-    /// 从 SwiftData 重新加载当前服务器消息。
+    /// 从 SwiftData 重新加载当前服务器的全部消息。
     func reloadMessagesFromStore() async {
         do {
+            let shown = Set(messages.map(\.id))
             let loaded = try await store.fetchMessages(forServer: serverID)
-            if !loaded.isEmpty {
-                messages = loaded
-            }
+            guard !loaded.isEmpty else { return }
+            show(loaded, replacing: shown)
+            hasOlderMessages = false
         } catch {
             print("[ChatVM] Failed to reload messages: \(error)")
         }
+    }
+
+    /// 换成从数据库读到的消息。进行中的回复、还没存好的消息不在 `loaded` 里，保留在最后。
+    /// - Parameter shown: 开始读取时界面上的消息。之后才出现的也要保留。
+    private func show(_ loaded: [Message], replacing shown: Set<UUID>) {
+        let stored = Set(loaded.map(\.id))
+        let unsaved = messages.filter {
+            !stored.contains($0.id) && ($0.isLoading || !shown.contains($0.id) || messagePersistTasks[$0.id] != nil)
+        }
+        messages = loaded.filter { !recalledMessageIDs.contains($0.id) } + unsaved
     }
 
     // MARK: - 协调器初始化与回调绑定
@@ -503,8 +482,15 @@ final class ChatViewModel {
             if msg.role == .assistant {
                 removeLoadingMessages()
             }
+            agentStreamEvents = []
             messages.append(msg)
             try? await store.addMessage(msg, toServer: serverID)
+            streamingScrollTrigger &+= 1
+        case .turnReady(let turn):
+            // 进行中的卡片换成保存下来的消息，一次替换，不会闪一下
+            messages = messages.filter { !$0.isLoading } + turn
+            agentStreamEvents = []
+            try? await store.addMessages(turn, toServer: serverID)
             streamingScrollTrigger &+= 1
         case .lifecycleChanged(let lifecycle):
             switch lifecycle {
@@ -531,15 +517,7 @@ final class ChatViewModel {
                 break
             }
         case .streamUpdate(let agentEvent):
-            if case .text(let text) = agentEvent,
-               case .text(let previous)? = agentStreamEvents.last {
-                agentStreamEvents[agentStreamEvents.count - 1] = .text(previous + text)
-            } else if case .thinking(let text) = agentEvent,
-                      case .thinking(let previous)? = agentStreamEvents.last {
-                agentStreamEvents[agentStreamEvents.count - 1] = .thinking(previous + text)
-            } else {
-                agentStreamEvents.append(agentEvent)
-            }
+            agentStreamEvents.merge(agentEvent)
             scheduleDirectStreamScroll()
         case .contextSummaryReady(let summary):
             let aiMsg = Message(role: .system, content: summary, systemMessageType: .aiContext)
@@ -569,9 +547,30 @@ final class ChatViewModel {
         queuedMessageIDs.insert(messageID)
     }
 
-    /// 将消息从排队状态移除（开始执行时调用）。
+    /// 去掉残留的排队标记：只有在队列里、或者正要入队的消息才是在排队。
+    func removeStaleQueueMarks() {
+        let queued = Set(taskCoordinator.taskQueue.tasks(for: serverID).map(\.id))
+        queuedMessageIDs.formIntersection(queued.union(pendingEnqueueMessageIDs))
+    }
+
+    /// 一条消息开始执行：去掉排队标记，在它下面显示进行中的回复。
     func markAsExecuting(_ messageID: UUID) {
         queuedMessageIDs.remove(messageID)
+        guard answeringMessageID != messageID else { return }
+        answeringMessageID = messageID
+        isProcessing = true
+        arrangeMessages(isReplying: true)
+    }
+
+    /// 按实际执行的先后排列：已有的内容、进行中的回复、还没轮到的消息。
+    /// - Parameters:
+    ///   - message: 要加在已有内容后面的消息。
+    ///   - isReplying: 是否显示进行中的回复。它保持同一个 ID，进行中的步骤不会重新创建。
+    func arrangeMessages(adding message: Message? = nil, isReplying: Bool) {
+        let loading = messages.first(where: \.isLoading) ?? Message(role: .assistant, content: "", isLoading: true)
+        let settled = messages.filter { !$0.isLoading && !queuedMessageIDs.contains($0.id) }
+        let waiting = messages.filter { queuedMessageIDs.contains($0.id) }
+        messages = settled + [message, isReplying ? loading : nil].compactMap(\.self) + waiting
     }
 
     /// 撤回排队中的消息：移除队列任务 + UI 消息 + 持久化记录。
@@ -581,11 +580,12 @@ final class ChatViewModel {
         let removed = taskCoordinator.cancelQueuedTask(serverID: serverID, taskID: messageID)
         // 无论成败都摘掉排队标记
         queuedMessageIDs.remove(messageID)
-        // removed == false 有两种情形：任务正在执行（撤回失败，保留消息）；
-        // 尚未入队（撤回生效，deferredEnqueueTask 内的拦截保证其不会再入队）
+        pendingEnqueueMessageIDs.remove(messageID)
+        // removed == false 有两种情形：任务正在执行（撤回失败，保留消息）；尚未入队（撤回生效，之后不会再入队）
         if !removed && taskCoordinator.isExecutingTask(taskID: messageID, serverID: serverID) {
             return
         }
+        recalledMessageIDs.insert(messageID)
         messages.removeAll { $0.id == messageID }
         let persistTask = messagePersistTasks.removeValue(forKey: messageID)
         Task { [store] in

@@ -28,6 +28,7 @@ struct ChatView: View {
     @State private var showServerInfo = false
     @State private var showRunbooks = false
     @State private var showSaveRunbook = false
+    @State private var showMemory = false
     @State private var runbookModel: RunbookListModel?
 
     var body: some View {
@@ -57,11 +58,6 @@ struct ChatView: View {
 
             // SSH 连接已在上层导航流程建立，此处仅检查状态。
             _ = await viewModel.checkExistingConnection()
-
-            // 若有活跃后台任务，注册 observer 接续流式状态
-            if viewModel.hasActiveBackgroundTask {
-                viewModel.attachObserver()
-            }
 
             healthCheckActive = true
             if runbookModel == nil, let runbookCatalog {
@@ -114,6 +110,9 @@ struct ChatView: View {
                 )
             }
         }
+        .sheet(isPresented: $showMemory) {
+            ServerMemoryView(serverID: viewModel.serverID, memoryService: viewModel.memoryService)
+        }
         .sheet(isPresented: $showSaveRunbook) {
             if let runbookModel {
                 SaveRunbookSheet(
@@ -165,7 +164,8 @@ struct ChatView: View {
             ChatMessageListView(
                 viewModel: viewModel,
                 isNearBottom: $isNearBottom,
-                onServerAvatarTap: { showServerInfo = true }
+                onServerAvatarTap: { showServerInfo = true },
+                onShowMemory: { showMemory = true }
             )
 
             Divider()
@@ -244,11 +244,16 @@ struct ChatView: View {
                     } label: {
                         Label(String(localized: "Runbooks", bundle: LanguageSettings.currentBundle), systemImage: "text.book.closed")
                     }
+                    Button {
+                        showMemory = true
+                    } label: {
+                        Label(String(localized: "Assistant Memory", bundle: LanguageSettings.currentBundle), systemImage: "bookmark")
+                    }
                 } label: {
                     Image(systemName: "text.book.closed")
                         .foregroundStyle(.secondary)
                 }
-                .accessibilityLabel(String(localized: "Runbooks", bundle: LanguageSettings.currentBundle))
+                .accessibilityLabel(String(localized: "Runbooks and Memory", bundle: LanguageSettings.currentBundle))
             }
 
             // 右侧按钮

@@ -1,19 +1,6 @@
 /// 文件说明：TaskLifecycleManager，AI 任务生命周期管理。
 import Foundation
 
-/// BackgroundTaskError：任务生命周期错误。
-enum BackgroundTaskError: LocalizedError {
-    case alreadyRunning
-
-    var errorDescription: String? {
-        switch self {
-        case .alreadyRunning:
-            return String(localized: "A task is already running. Stop it first.",
-                          bundle: LanguageSettings.currentBundle)
-        }
-    }
-}
-
 /// BackgroundTask：任务包装。
 struct BackgroundTask {
     let task: Task<Void, Never>
@@ -192,13 +179,13 @@ final class TaskLifecycleManager {
             finalState.isStreaming = false
             finalState.isReasoningActive = false
             finalState.isContextCompressing = false
+            finalState.isRetrying = false
+            finalState.activeSteps = []
             finalState.pendingToolCall = nil
             finalState.confirmationDeadline = nil
             finalState.pendingAgentConnection = false
             finalState.preferredAgentType = nil
             finalState.agentCwd = nil
-            finalState.agentDirectories = nil
-            finalState.agentHomePath = nil
             observer(finalState)
         }
 

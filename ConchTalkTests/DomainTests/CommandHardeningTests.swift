@@ -64,6 +64,12 @@ struct CommandHardeningTests {
         #expect(CommandHardening.isAutoSafe(command) == true, "应自动放行: \(command)")
     }
 
+    /// 每一条都在 Linux 上实际执行过，确实会改动文件或分支。
+    @Test("看起来只读、实际会改动的写法不自动放行", arguments: disguisedChanges)
+    func disguisedChangeNeedsReview(command: String) {
+        #expect(CommandHardening.classifyCommand(command, isDestructive: false) == .needsConfirmation, "不应自动放行: \(command)")
+    }
+
     @Test("递归删除受保护路径被禁止", arguments: forbiddenRm)
     func recursiveRmOfProtectedPaths(command: String) {
         #expect(CommandHardening.isForbidden(command) == true, "应禁止: \(command)")
@@ -125,7 +131,7 @@ struct CommandHardeningTests {
     }
 }
 
-private let wrapperNotAutoSafe = [
+private nonisolated let wrapperNotAutoSafe = [
     "env ls",
     "env FOO=1 ls -la",
     "env rm -rf /tmp/build",
@@ -145,7 +151,7 @@ private let wrapperNotAutoSafe = [
     "dash -c 'ls'",
 ]
 
-private let destructiveAllowlisted = [
+private nonisolated let destructiveAllowlisted = [
     "find . -delete",
     "find . -execdir rm {} +",
     "find . -ok echo {} \\;",
@@ -171,7 +177,40 @@ private let destructiveAllowlisted = [
     "git diff --output=out.patch",
 ]
 
-private let readOnlyAllowlisted = [
+private nonisolated let disguisedChanges = [
+    // 展开后才出现的选项
+    "find z$IFS-delete",
+    "find z {-delete,}",
+    "echo -delete; find z $_",
+    "printf -v HOME %s -delete; find z ~",
+    "printf {-v,HOME} -delete; find z ~",
+    "env A=b$IFS''rm$IFS''victim",
+    // 引号规则不同，后面的命令藏在「引号」里
+    "ls #'\nrm victim\n'",
+    "echo $'\\'' ; rm victim '...'",
+    // 会写文件、改状态或启动别的程序的选项
+    "sort -o out s",
+    "sort -ro out s",
+    "sort --outp=out s",
+    "sort --compress-program=./run s",
+    "uniq s out",
+    "uniq - out",
+    "uniq -- -s out",
+    "file -C -m magic",
+    "journalctl --vacuum-time=1s",
+    "journalctl --rot",
+    "journalctl --cursor-file=/tmp/c",
+    "ss -K dst 10.0.0.1",
+    "ifconfig eth0 down",
+    "ip -ba /tmp/commands",
+    "git log --output=out",
+    "git diff --outp=out",
+    "git branch extra",
+    "git branch -f main HEAD~3",
+    "git branch -m old new",
+]
+
+private nonisolated let readOnlyAllowlisted = [
     "ls -la",
     "cat /etc/hosts",
     "ps aux",
@@ -196,14 +235,28 @@ private let readOnlyAllowlisted = [
     "git diff",
     "git diff --stat",
     "git log -1",
+    "git log --oneline --since='2 days ago'",
+    "git branch -a --sort=-committerdate",
+    "git branch --contains abc123",
     "docker ps -a",
+    "docker ps --format '{{.Names}} {{.Status}}'",
     "systemctl status nginx",
     "echo 'a && rm -rf /tmp/build'",
     "ls && ps aux",
     "cat /etc/hosts | grep localhost",
+    "find $HOME -name '*.log' -mtime +7",
+    "du -sh ~/* | sort -rh | head -5",
+    "cut -d: -f1 /etc/passwd | sort | uniq -c",
+    "grep -vE '^#|^$' /etc/ssh/sshd_config",
+    "journalctl -u nginx --since '1 hour ago' --no-pager -n 50",
+    "ss -tulpn",
+    "ifconfig eth0",
+    "file /usr/bin/env",
+    "printf '%s\\n' \"$PATH\"",
+    "echo $SHELL",
 ]
 
-private let forbiddenRm = [
+private nonisolated let forbiddenRm = [
     "rm -rf /",
     "rm -fr /",
     "rm -rf /.",
@@ -251,7 +304,7 @@ private let forbiddenRm = [
     "python -c \"import os; os.system('rm -rf /')\"",
 ]
 
-private let allowedRm = [
+private nonisolated let allowedRm = [
     "rm -rf /tmp/build",
     "rm   -rf   /tmp/build",
     "rm -rf /tmp/build/",

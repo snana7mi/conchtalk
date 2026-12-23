@@ -5,13 +5,14 @@ import Foundation
 /// 只读取 `/tmp/conchtalk-bg/` 下由 execute_ssh_command 后台模式创建的日志。
 /// 不另起 iOS 后台任务；agent 任务仍在跑时，现有 Live Activity 会显示这次调用的说明。
 nonisolated struct PollBackgroundCommandTool: ToolProtocol, @unchecked Sendable {
-    let name = "poll_background_command"
+    static let toolName = "poll_background_command"
+
+    let name = PollBackgroundCommandTool.toolName
     let description = """
         Poll a command started with execute_ssh_command background=true. \
         Pass the log_path (and pid when you have it) from that result. \
-        Returns whether the pid is still running and the tail of the log. \
-        This does not start a new iOS background task. While the agent task is still in flight, \
-        the existing Live Activity shows this step from the explanation.
+        Returns whether it is still running, its exit code once it has finished, and the tail of the log. \
+        Set wait_seconds to wait for it to finish instead of polling in quick succession or running sleep.
         """
 
     let parametersSchema: [String: Any] = [
@@ -25,6 +26,10 @@ nonisolated struct PollBackgroundCommandTool: ToolProtocol, @unchecked Sendable 
                 "type": "string",
                 "description": "Optional numeric pid returned when the background command started.",
             ] as [String: String],
+            "wait_seconds": [
+                "type": "integer",
+                "description": "Wait up to this many seconds, from 0 to 120, for the command to finish; returns as soon as it does. Defaults to 0.",
+            ] as [String: Any],
             "tail_lines": [
                 "type": "integer",
                 "description": "How many log lines to return, from 1 to 200. Defaults to 80.",
@@ -44,6 +49,18 @@ nonisolated struct PollBackgroundCommandTool: ToolProtocol, @unchecked Sendable 
         return .safe
     }
 
+    func executionTimeLimit(arguments: [String: Any]) -> TimeInterval {
+        commandTimeout(arguments) + SSHSessionManager.reconnectAllowance
+    }
+
+    private func commandTimeout(_ arguments: [String: Any]) -> TimeInterval {
+        TimeInterval(waitSeconds(arguments) + 30)
+    }
+
+    private func waitSeconds(_ arguments: [String: Any]) -> Int {
+        min(BackgroundCommandLauncher.maxWaitSeconds, max(0, ToolArguments.int(arguments["wait_seconds"]) ?? 0))
+    }
+
     /// 读取日志尾部并报告进程状态。
     func execute(arguments: [String: Any], sshClient: SSHClientProtocol) async throws -> ToolExecutionResult {
         guard let rawPath = arguments["log_path"] as? String else {
@@ -53,7 +70,9 @@ nonisolated struct PollBackgroundCommandTool: ToolProtocol, @unchecked Sendable 
         guard BackgroundCommandLauncher.isManagedLogPath(logPath) else {
             throw ToolError.invalidArguments("log_path must be a file under \(BackgroundCommandLauncher.directory)/")
         }
-        let pid = (arguments["pid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 模型有时把 pid 写成数字
+        let pid = ToolArguments.int(arguments["pid"]).map(String.init)
+            ?? (arguments["pid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let pid, !pid.isEmpty, pid.range(of: #"^\d+$"#, options: .regularExpression) == nil {
             throw ToolError.invalidArguments("pid must be numeric")
         }
@@ -63,9 +82,10 @@ nonisolated struct PollBackgroundCommandTool: ToolProtocol, @unchecked Sendable 
         let command = BackgroundCommandLauncher.pollScript(
             logPath: logPath,
             pid: (pid?.isEmpty == false) ? pid : nil,
-            tailLines: lines
+            tailLines: lines,
+            waitSeconds: waitSeconds(arguments)
         )
-        let output = try await sshClient.execute(command: command, timeout: 30, reclaimOnTimeout: true)
+        let output = try await sshClient.execute(command: command, timeout: commandTimeout(arguments), reclaimOnTimeout: true)
         return ToolExecutionResult(output: output)
     }
 }

@@ -56,8 +56,13 @@ final class SSHSessionManager {
     private let reconnectPolicy = SSHReconnectPolicy()
     /// 每服务器重连进度（attempt, maxAttempts），供 UI 观察。
     private(set) var reconnectProgress: [UUID: (attempt: Int, maxAttempts: Int)] = [:]
-    /// 每服务器是否正在执行退避重连循环（防止并发触发）。
-    private var isReconnecting: [UUID: Bool] = [:]
+    /// 每服务器正在进行的自动重连，同一时间只有一个。
+    private var reconnectTasks: [UUID: Task<Bool, Never>] = [:]
+
+    /// 断线后等待自动重连最多多久（秒）。
+    nonisolated private static let reconnectWait: TimeInterval = 30
+    /// 工具的时限要在命令自己的时限之外留出这么多：打开通道没有回应（15 秒）、等重连、再打开一次通道、收尾。
+    nonisolated static let reconnectAllowance: TimeInterval = 15 + reconnectWait + 15 + 15
 
     /// SSH exec channel 的 shell 初始化前缀。
     /// non-login non-interactive shell 不会自动加载用户配置，导致 nvm、~/.local/bin 等
@@ -83,8 +88,14 @@ final class SSHSessionManager {
     ///   - server: 目标服务器配置。
     ///   - password: 密码认证凭据（密码登录时使用）。
     ///   - keychainService: 用于读取私钥与口令的安全存储服务。
+    ///   - canConfirmHostKey: 能否弹出主机密钥确认。后台任务传 `false`，遇到未信任的密钥直接失败。
     /// - Throws: 凭据缺失、凭据读取失败或底层连接失败时抛出。
-    func ensureConnected(to server: Server, password: String?, keychainService: KeychainServiceProtocol) async throws {
+    func ensureConnected(
+        to server: Server,
+        password: String?,
+        keychainService: KeychainServiceProtocol,
+        canConfirmHostKey: Bool = true
+    ) async throws {
         // 快速路径
         if let client = clients[server.id], await client.isConnected {
             activeConnectionIDs.insert(server.id)
@@ -106,7 +117,12 @@ final class SSHSessionManager {
             await performDisconnect(from: server.id)
         }
 
-        try await connect(to: server, password: password, keychainService: keychainService)
+        try await connect(
+            to: server,
+            password: password,
+            keychainService: keychainService,
+            canConfirmHostKey: canConfirmHostKey
+        )
     }
 
     /// 为指定服务器建立 SSH 连接并登记运行时状态。
@@ -114,8 +130,14 @@ final class SSHSessionManager {
     ///   - server: 目标服务器配置。
     ///   - password: 密码认证凭据（密码登录时使用）。
     ///   - keychainService: 用于读取私钥与口令的安全存储服务。
+    ///   - canConfirmHostKey: 能否弹出主机密钥确认，见 `ensureConnected`。
     /// - Throws: 凭据缺失、凭据读取失败或底层连接失败时抛出。
-    func connect(to server: Server, password: String?, keychainService: KeychainServiceProtocol) async throws {
+    func connect(
+        to server: Server,
+        password: String?,
+        keychainService: KeychainServiceProtocol,
+        canConfirmHostKey: Bool = true
+    ) async throws {
         var sshKeyData: Data? = nil
         var keyPassphrase: String? = nil
 
@@ -127,11 +149,14 @@ final class SSHSessionManager {
             keyPassphrase = try keychainService.getKeyPassphrase(forKeyID: keyID)
         }
 
-        let client = NIOSSHClient(knownHostsStore: knownHostsStore, hostKeyPrompter: hostKeyPrompter)
+        let client = NIOSSHClient(
+            knownHostsStore: knownHostsStore,
+            hostKeyPrompter: canConfirmHostKey ? hostKeyPrompter : nil
+        )
         await client.setServerID(server.id)
         await client.setOnDisconnected { [weak self] serverID in
             Task { @MainActor [weak self] in
-                self?.handleKeepAliveDisconnection(serverID: serverID)
+                self?.handleUnexpectedDisconnection(serverID: serverID)
             }
         }
         try await client.connect(to: server, password: password, sshKeyData: sshKeyData, keyPassphrase: keyPassphrase)
@@ -178,7 +203,9 @@ final class SSHSessionManager {
     }
 
     /// 公开 API：加锁后断连。锁获取失败 → 直接返回，不做无锁清理。
+    /// 主动断开后不再自动重连，正在进行的退避重连也一并停止。
     func disconnect(from serverID: UUID) async {
+        clearReconnectState(for: serverID)
         let lock = lockForServer(serverID)
         do {
             try await lock.lock()
@@ -218,6 +245,26 @@ final class SSHSessionManager {
     /// 获取指定服务器对应的客户端实例。
     func getClient(for serverID: UUID) -> NIOSSHClient? {
         return clients[serverID]
+    }
+
+    /// 取当前可用的连接。刚断开或正在自动重连时先等它恢复。
+    /// - Throws: 没有连接、重连失败或等待超时时抛出 `SSHError.notConnected`。
+    func liveClient(for serverID: UUID, waitingUpTo limit: Duration = .seconds(reconnectWait)) async throws -> NIOSSHClient {
+        let start = ContinuousClock.now
+        while true {
+            if let client = clients[serverID], await client.isConnected { return client }
+            // 断线通知是异步的，重连可能还没登记，先等一小会儿再下结论
+            let waited = start.duration(to: .now)
+            guard waited < (reconnectTasks[serverID] != nil ? limit : .seconds(1)) else {
+                throw SSHError.notConnected
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+    }
+
+    /// 是否有连接，或正在自动重连。
+    func hasClientOrIsReconnecting(for serverID: UUID) -> Bool {
+        clients[serverID] != nil || reconnectTasks[serverID] != nil
     }
 
     /// 检查指定服务器是否有活跃的 SSH 连接。
@@ -423,17 +470,21 @@ final class SSHSessionManager {
         await detectAgentsInBackground(for: serverID, client: client)
     }
 
-    // MARK: - Keepalive 断线处理
+    // MARK: - 意外断线处理
 
-    /// Keepalive 检测到断线时立即更新 UI 状态（移除绿色光晕），不做清理或重连。
+    /// 连接意外断开时立即更新 UI 状态（移除绿色光晕），并在后台退避重连。
     /// 清理由后续的 health check（ChatView 内）或 findDisconnectedServers（前台恢复）负责。
-    private func handleKeepAliveDisconnection(serverID: UUID) {
+    private func handleUnexpectedDisconnection(serverID: UUID) {
         activeConnectionIDs.remove(serverID)
 
-        // 触发退避重连（后台 Task）
+        // 密码登录的服务器必须带上密码，否则每次重连都会认证失败
         if let params = lastConnectionParams[serverID] {
             Task { [weak self] in
-                await self?.reconnectWithBackoff(server: params.server, keychainService: params.keychainService)
+                await self?.reconnectWithBackoff(
+                    server: params.server,
+                    password: params.password,
+                    keychainService: params.keychainService
+                )
             }
         }
     }
@@ -450,124 +501,82 @@ final class SSHSessionManager {
             return
         }
 
-        // 尝试从缓存或传入参数中获取重连所需信息
-        let params: LastConnectionParams?
-        if let keychainService {
-            params = LastConnectionParams(server: server, password: password, keychainService: keychainService)
-        } else {
-            params = lastConnectionParams[serverID]
-        }
+        guard let params = reconnectParams(server: server, password: password, keychainService: keychainService) else { return }
+        // 失败后保持断开即可
+        try? await reconnectOnce(with: params)
+    }
 
-        guard let reconnectParams = params else {
-            return
-        }
-
-        // 获取 per-server 锁，与 ensureConnected / disconnect 互斥
-        let lock = lockForServer(serverID)
-        do {
-            try await lock.lock()
-        } catch {
-            // poisoned/cancelled → 不执行无锁操作
-            return
-        }
-        defer { lock.unlock() }
-
-        // double-check：拿到锁后连接可能已被其他路径恢复
-        if let client = clients[serverID], await client.isConnected {
-            activeConnectionIDs.insert(serverID)
-            return
-        }
-
-        // 通过 performDisconnect 完整清理旧连接（含 shell channel、PTY、activeConnectionIDs 等）
-        await performDisconnect(from: serverID)
-
-        do {
-            try await connect(
-                to: reconnectParams.server,
-                password: reconnectParams.password,
-                keychainService: reconnectParams.keychainService
-            )
-        } catch {
-            // performDisconnect 已清理旧状态；失败后保持断开即可
-        }
+    /// 重连用的参数：优先用传入的，没有传凭据服务时用上一次连接的。
+    private func reconnectParams(server: Server, password: String?, keychainService: KeychainServiceProtocol?) -> LastConnectionParams? {
+        keychainService.map { LastConnectionParams(server: server, password: password, keychainService: $0) }
+            ?? lastConnectionParams[server.id]
     }
 
     // MARK: - 退避重连
 
-    /// 带指数退避的自动重连。每次重试独立获取/释放锁，sleep 期间不持锁。
+    /// 带指数退避的自动重连。已经有一个在进行时，等它的结果。
     /// - Returns: 是否成功重连。
     @discardableResult
     func reconnectWithBackoff(server: Server, password: String? = nil, keychainService: KeychainServiceProtocol? = nil) async -> Bool {
         let serverID = server.id
+        if let running = reconnectTasks[serverID] { return await running.value }
 
-        // 防止并发重连循环
-        guard isReconnecting[serverID] != true else { return false }
-        isReconnecting[serverID] = true
-        defer {
-            isReconnecting[serverID] = nil
-            reconnectProgress[serverID] = nil
-        }
+        guard let params = reconnectParams(server: server, password: password, keychainService: keychainService) else { return false }
 
-        let params: LastConnectionParams?
-        if let keychainService {
-            params = LastConnectionParams(server: server, password: password, keychainService: keychainService)
-        } else {
-            params = lastConnectionParams[serverID]
-        }
-        guard let reconnectParams = params else { return false }
+        let task = Task { await runReconnectAttempts(with: params) }
+        reconnectTasks[serverID] = task
+        let succeeded = await task.value
+        // 等待期间可能已经被停止，又开始了新的一次，那就不能动它的状态
+        if reconnectTasks[serverID] == task { clearReconnectState(for: serverID) }
+        return succeeded
+    }
 
+    /// 逐次尝试，任务被取消时停下。每次尝试单独获取锁，等待期间不持有。
+    private func runReconnectAttempts(with params: LastConnectionParams) async -> Bool {
+        let serverID = params.server.id
         for attempt in 0..<reconnectPolicy.maxAttempts {
-            guard !Task.isCancelled else { break }
-            // 外部调用 clearReconnectState 时 isReconnecting 被置 nil，表示应中止退避循环
-            guard isReconnecting[serverID] == true else { break }
-
+            guard !Task.isCancelled else { return false }
             reconnectProgress[serverID] = (attempt: attempt + 1, maxAttempts: reconnectPolicy.maxAttempts)
-
-            // 每次重试独立获取锁
-            let lock = lockForServer(serverID)
             do {
-                try await lock.lock()
-            } catch {
-                break
-            }
-
-            // double-check
-            if let client = clients[serverID], await client.isConnected {
-                lock.unlock()
-                activeConnectionIDs.insert(serverID)
+                try await reconnectOnce(with: params)
                 return true
-            }
-
-            await performDisconnect(from: serverID)
-
-            var success = false
-            do {
-                try await connect(
-                    to: reconnectParams.server,
-                    password: reconnectParams.password,
-                    keychainService: reconnectParams.keychainService
-                )
-                success = true
+            } catch let error as SSHError where error.unconfirmedHostKey != nil {
+                // 主机密钥变了，再试也一样，要等用户自己连接时确认
+                return false
             } catch {
-                // 本次尝试失败
-            }
-
-            lock.unlock()
-
-            if success { return true }
-
-            // sleep 在锁外
-            guard !Task.isCancelled, isReconnecting[serverID] == true else { break }
-            if attempt < reconnectPolicy.maxAttempts - 1 {
+                guard attempt < reconnectPolicy.maxAttempts - 1 else { break }
                 try? await Task.sleep(for: .seconds(reconnectPolicy.delay(forAttempt: attempt)))
             }
         }
         return false
     }
 
-    /// 清除指定服务器的重连状态（用于手动断开或删除服务器）。
+    /// 重新连接一次。连接已经恢复时什么都不做。
+    private func reconnectOnce(with params: LastConnectionParams) async throws {
+        let serverID = params.server.id
+        let lock = lockForServer(serverID)
+        try await lock.lock()
+        defer { lock.unlock() }
+        try Task.checkCancellation()
+
+        // 拿到锁之后，连接可能已经被其他路径恢复
+        if let client = clients[serverID], await client.isConnected {
+            activeConnectionIDs.insert(serverID)
+            return
+        }
+        await performDisconnect(from: serverID)
+        // 自动重连时用户不一定在看，确认窗口也可能弹不出来；一直等的话，这台服务器的其他操作都会卡住
+        try await connect(
+            to: params.server,
+            password: params.password,
+            keychainService: params.keychainService,
+            canConfirmHostKey: false
+        )
+    }
+
+    /// 停止指定服务器正在进行的自动重连（用于手动断开或删除服务器）。
     func clearReconnectState(for serverID: UUID) {
-        isReconnecting[serverID] = nil
+        reconnectTasks.removeValue(forKey: serverID)?.cancel()
         reconnectProgress[serverID] = nil
     }
 

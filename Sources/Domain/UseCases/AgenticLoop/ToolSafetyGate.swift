@@ -6,9 +6,11 @@ nonisolated enum ToolGateResult: Sendable {
     /// 工具已成功执行，附带结果和是否为写操作标记。
     case executed(ToolExecutionResult, hadWrite: Bool)
     /// 工具执行过程中抛出异常。
-    case executionError(String)
+    case executionError(String, ToolOutcome)
     /// 用户拒绝了需要确认的操作。
     case denied
+    /// 需要确认，但一直没有人回应。
+    case unanswered
     /// 操作被安全策略禁止。
     case forbidden
 }
@@ -29,6 +31,7 @@ nonisolated enum ToolSafetyGate {
     ///   - policyStore: 授权策略协作者（自动放行查询 / 建议规则 / 持久化 / 会话信任）。
     ///   - previewBuilder: 写操作预览协作者（确认前构建 Diff/影响预览）。
     ///   - onConfirmation: 需要用户确认时的回调（携带预览 + 建议规则的请求）。
+    ///   - onStart: 已经放行，马上开始执行。
     ///   - onOutput: 工具实时输出回调（累积文本）。
     ///   - onAgentEvents: ACP 编码代理流式事件批量回调。
     /// - Returns: 安全门评估结果。
@@ -42,6 +45,7 @@ nonisolated enum ToolSafetyGate {
         policyStore: ApprovalPolicyProviding = NoOpApprovalPolicy(),
         previewBuilder: ApprovalPreviewProviding = ApprovalPreviewBuilder(),
         onConfirmation: @Sendable (ConfirmationRequest) async -> CommandApproval,
+        onStart: @MainActor @Sendable () -> Void = {},
         onOutput: @MainActor @escaping @Sendable (String) -> Void,
         onAgentEvents: @MainActor @escaping @Sendable ([AgentStreamEvent]) -> Void
     ) async -> ToolGateResult {
@@ -66,18 +70,11 @@ nonisolated enum ToolSafetyGate {
 
         switch effectiveSafety {
         case .safe:
-            await onOutput("")  // 重置实时输出
-            do {
-                let result = try await StreamingToolExecutor.execute(
-                    tool: tool, arguments: arguments, sshClient: sshClient,
-                    onOutput: onOutput, onAgentEvents: onAgentEvents
-                )
-                return .executed(result, hadWrite: hadWrite)
-            } catch {
-                let errorOutput = "ERROR: \(error.localizedDescription)"
-                await onOutput(errorOutput)
-                return .executionError(errorOutput)
-            }
+            await onStart()
+            return await run(
+                tool: tool, arguments: arguments, sshClient: sshClient, hadWrite: hadWrite,
+                onOutput: onOutput, onAgentEvents: onAgentEvents
+            )
 
         case .needsConfirmation:
             var approved = false
@@ -98,6 +95,8 @@ nonisolated enum ToolSafetyGate {
                 switch await onConfirmation(request) {
                 case .denied:
                     return .denied
+                case .expired:
+                    return .unanswered
                 case .approvedOnce:
                     break
                 case .approvedForSession:
@@ -108,21 +107,59 @@ nonisolated enum ToolSafetyGate {
                     await policyStore.save(rule)
                 }
             }
-            await onOutput("")  // 重置实时输出
-            do {
-                let result = try await StreamingToolExecutor.execute(
-                    tool: tool, arguments: arguments, sshClient: sshClient,
-                    onOutput: onOutput, onAgentEvents: onAgentEvents
-                )
-                return .executed(result, hadWrite: hadWrite)
-            } catch {
-                let errorOutput = "ERROR: \(error.localizedDescription)"
-                await onOutput(errorOutput)
-                return .executionError(errorOutput)
-            }
+            await onStart()
+            return await run(
+                tool: tool, arguments: arguments, sshClient: sshClient, hadWrite: hadWrite,
+                onOutput: onOutput, onAgentEvents: onAgentEvents
+            )
 
         case .forbidden:
             return .forbidden
+        }
+    }
+
+    /// 执行已经放行的工具，把异常转成模型看得懂的错误文本。
+    private static func run(
+        tool: ToolProtocol,
+        arguments: [String: Any],
+        sshClient: SSHClientProtocol,
+        hadWrite: Bool,
+        onOutput: @MainActor @escaping @Sendable (String) -> Void,
+        onAgentEvents: @MainActor @escaping @Sendable ([AgentStreamEvent]) -> Void
+    ) async -> ToolGateResult {
+        let start = ContinuousClock.now
+        do {
+            let result = try await StreamingToolExecutor.execute(
+                tool: tool, arguments: arguments, sshClient: sshClient,
+                onOutput: onOutput, onAgentEvents: onAgentEvents
+            )
+            return .executed(result, hadWrite: hadWrite)
+        } catch {
+            let status: ToolOutcome.Status = switch error {
+            case is CancellationError: .cancelled
+            case SSHError.timeout: .timedOut
+            default: .failed
+            }
+            return .executionError(
+                "ERROR: " + modelDescription(of: error),
+                ToolOutcome(status: status, duration: start.duration(to: .now).seconds)
+            )
+        }
+    }
+
+    /// 给模型看的错误说明。`SSHError` 的文案是给用户看的，会跟着界面语言变，也没有说清命令到底有没有发出去。
+    private static func modelDescription(of error: any Error) -> String {
+        switch error {
+        case SSHError.notConnected:
+            "Not connected to the server, so nothing was run."
+        case SSHError.connectionFailed(let reason):
+            "Could not connect to the server, so nothing was run: \(reason)"
+        case SSHError.commandFailed(let reason):
+            reason
+        case SSHError.timeout:
+            "No result within the time limit. It may have partly run, so check the current state before running it again."
+        default:
+            error.localizedDescription
         }
     }
 

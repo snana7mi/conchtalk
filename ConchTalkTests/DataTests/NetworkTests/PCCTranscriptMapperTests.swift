@@ -44,16 +44,15 @@ struct PCCTranscriptMapperTests {
         guard case .response = entries[3] else { Issue.record("expected response"); return }
     }
 
-    @Test("模型工具调用转换为应用 ToolCall，保留参数与说明")
+    @Test("模型工具调用转换为应用 ToolCall，保留参数与说明，ID 改用各家都接受的写法")
     func convertsToolCalls() throws {
         guard #available(iOS 27.0, macOS 27.0, *) else { return }
         let arguments = try GeneratedContent(json: #"{"command":"uptime","explanation":"Check load"}"#)
-        let calls = PCCTranscriptMapper.toolCalls(
-            from: [Transcript.ToolCall(id: "c1", toolName: "execute_ssh_command", arguments: arguments)],
-            responseID: "r1"
-        )
+        let original = Transcript.ToolCall(id: UUID().uuidString, toolName: "execute_ssh_command", arguments: arguments)
+        let calls = PCCTranscriptMapper.toolCalls(from: [original, original], responseID: "r1")
+        #expect(Set(calls.map(\.id)).count == 2)
+        #expect(calls.allSatisfy { $0.id.wholeMatch(of: /[A-Za-z0-9]{9}/) != nil })
         let call = try #require(calls.first)
-        #expect(call.id == "c1")
         #expect(call.explanation == "Check load")
         #expect(call.responseID == "r1")
         #expect(try call.decodedArguments()["command"] as? String == "uptime")
@@ -83,6 +82,33 @@ struct PCCTranscriptMapperTests {
         let proxies = PCCToolProxy.proxies(fromOpenAIDefinitions: definitions)
         #expect(proxies.map(\.name) == ["execute_ssh_command"])
         #expect(PCCSchemaConverter.primaryType(of: ["type": ["null", "number"]]) == "number")
+    }
+
+    @Test("应用的每个工具都能声明给 PCC")
+    @MainActor
+    func declaresEveryTool() throws {
+        guard #available(iOS 27.0, macOS 27.0, *) else { return }
+        let memoryService = MemoryService(store: try ChatViewModelTestSupport.makeInMemoryStore(), aiService: MockAIService())
+        let tools = ToolRegistryFactory.makeBaseTools(
+            skillRegistry: SkillRegistry(preloaded: []),
+            keychainService: MockKeychainService()
+        ) + [MemoryWriteTool(serverID: UUID(), memoryService: memoryService)]
+        let definitions: [[String: Any]] = tools.map { tool in
+            let function: [String: Any] = ["name": tool.name, "description": tool.description, "parameters": tool.parametersSchema]
+            return ["type": "function", "function": function]
+        }
+        #expect(PCCToolProxy.proxies(fromOpenAIDefinitions: definitions).map(\.name) == tools.map(\.name))
+    }
+
+    @Test("上下文超限交给上层压缩后重试；PCC 自身的故障交给路由；其他错误原样交出")
+    func reportsErrors() {
+        guard #available(iOS 27.0, macOS 27.0, *) else { return }
+        let overflow = LanguageModelError.contextSizeExceeded(.init(contextSize: 32_768, tokenCount: 40_000, debugDescription: "too long"))
+        #expect((PCCAIService.reported(overflow) as? AIServiceError)?.isContextOverflow == true)
+        let network = PrivateCloudComputeLanguageModel.Error.networkFailure(.init(debugDescription: "net"))
+        #expect((PCCAIService.reported(network) as? PCCServiceError)?.failure == .networkFailure)
+        let refusal = LanguageModelError.refusal(.init(explanation: "no", debugDescription: "no"))
+        #expect(PCCAIService.reported(refusal) is LanguageModelError)
     }
 
     @Test("PCC 错误映射与推理级别映射")

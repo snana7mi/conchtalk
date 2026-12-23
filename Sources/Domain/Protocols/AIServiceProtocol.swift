@@ -1,13 +1,5 @@
-/// 文件说明：AIServiceProtocol，定义 AI 对话服务接口与响应模型。
+/// 文件说明：AIServiceProtocol，定义 AI 对话服务接口。
 import Foundation
-
-/// AIResponse：表示一次 AI 调用的标准化结果。
-enum AIResponse: Sendable {
-    /// 最终文本回复，可附带推理链内容。
-    case text(String, reasoning: String?)
-    /// 模型请求调用工具，可附带推理链内容。
-    case toolCall(ToolCall, reasoning: String?)
-}
 
 /// AIServiceProtocol：
 /// 约束 AI 服务层能力，覆盖流式增量输出与上下文占用估算。
@@ -35,25 +27,12 @@ nonisolated protocol AIServiceProtocol: Sendable {
     /// - Returns: `StreamingDelta` 流。
     func sendToolResultStreaming(_ result: String, forToolCall: ToolCall, conversationHistory: [Message], serverContext: String, serverID: UUID?, permissionLevel: PermissionLevel, serverName: String, serverCapabilities: ServerCapabilities) -> AsyncStream<StreamingDelta>
 
-    /// 从最近消息中提取三层记忆摘要（会话/服务器/全局）。
-    /// - Parameters:
-    ///   - recentMessages: 最近的对话消息。
-    ///   - existingConversationMemory: 现有会话记忆（可能为空）。
-    ///   - existingServerMemory: 现有服务器记忆（可能为空）。
-    ///   - existingGlobalMemory: 现有全局记忆（可能为空）。
-    /// - Returns: 三层记忆摘要结果。
-    func generateMemorySummary(
-        recentMessages: [Message],
-        existingConversationMemory: String?,
-        existingServerMemory: String?,
-        existingGlobalMemory: String?
-    ) async throws -> MemorySummaryResult
-
     /// 发送简单的非流式 AI 请求，返回文本回复。
-    /// - Parameter prompt: 输入提示词。
-    /// - Returns: AI 回复文本。
+    /// - Parameters:
+    ///   - prompt: 输入提示词。
+    ///   - maxTokens: 回复最多用多少 token。
     /// - Throws: 网络或解析异常。
-    func sendSimpleMessage(_ prompt: String) async throws -> String
+    func sendSimpleMessage(_ prompt: String, maxTokens: Int) async throws -> String
 
     /// 估算一次对话请求中系统提示词与工具 schema 的固定 token 开销。
     /// 上下文压缩用它计算真实可用历史预算。

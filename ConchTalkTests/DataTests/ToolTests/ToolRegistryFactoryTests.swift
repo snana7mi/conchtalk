@@ -5,41 +5,16 @@ import Foundation
 
 @Suite("ToolRegistryFactory")
 struct ToolRegistryFactoryTests {
-    private actor MemoryToolServiceStub: MemoryReader, MemoryWriter, MemoryEntryStore {
-        func fetchMemory(forServer serverID: UUID) async throws -> String? { nil }
-        func upsertMemory(_ memory: Memory) async throws {}
-        func deleteMemory(forServer serverID: UUID) async throws {}
-        func addMemoryEntry(_ entry: MemoryEntry) async throws {}
-        func fetchMemoryEntries(forServer serverID: UUID) async throws -> [MemoryEntry] { [] }
-        func deleteMemoryEntries(_ entryIDs: [UUID]) async throws {}
-        func memoryEntryCount(forServer serverID: UUID) async throws -> Int { 0 }
-    }
+    @Test("记忆工具只在有服务器的任务里提供")
+    @MainActor
+    func taskRegistryAddsMemoryTool() throws {
+        let baseTools: [any ToolProtocol] = [ReadFileTool(), WriteFileTool()]
+        let memoryService = MemoryService(store: try ChatViewModelTestSupport.makeInMemoryStore(), aiService: MockAIService())
 
-    @Test("task registry appends memory tools only when task context exists")
-    func taskRegistryAddsMemoryToolsOnlyForServerScopedTask() {
-        let baseTools: [any ToolProtocol] = [
-            ReadFileTool(),
-            WriteFileTool(),
-        ]
-        let memoryService = MemoryToolServiceStub()
-
-        let withoutMemory = ToolRegistryFactory.makeTaskRegistry(
-            baseTools: baseTools,
-            serverID: UUID(),
-            memoryService: nil
-        )
-        #expect(withoutMemory.tools.count == 2)
-        #expect(withoutMemory.tool(named: "memory_read") == nil)
-        #expect(withoutMemory.tool(named: "memory_write") == nil)
-
-        let withMemory = ToolRegistryFactory.makeTaskRegistry(
-            baseTools: baseTools,
-            serverID: UUID(),
-            memoryService: memoryService
-        )
-        #expect(withMemory.tools.count == 4)
-        #expect(withMemory.tool(named: "memory_read") != nil)
-        #expect(withMemory.tool(named: "memory_write") != nil)
+        let withoutMemory = ToolRegistryFactory.makeTaskRegistry(baseTools: baseTools, serverID: UUID(), memoryService: nil)
+        #expect(withoutMemory.tools.map(\.name) == ["read_file", "write_file"])
+        let withMemory = ToolRegistryFactory.makeTaskRegistry(baseTools: baseTools, serverID: UUID(), memoryService: memoryService)
+        #expect(withMemory.tools.map(\.name) == ["read_file", "write_file", "memory_write"])
     }
 
     @Test("base tools 注册用户自有 Brave web_search")

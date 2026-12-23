@@ -6,6 +6,12 @@ nonisolated enum DiffLine: Sendable, Equatable {
     case context(String)
     case added(String)
     case removed(String)
+
+    var text: String {
+        switch self {
+        case .context(let text), .added(let text), .removed(let text): text
+        }
+    }
 }
 
 /// LineDiff：经典 LCS 动态规划行级 Diff，纯、有界、无副作用。
@@ -40,5 +46,19 @@ nonisolated enum LineDiff {
         while i < n { result.append(.removed(old[i])); i += 1 }
         while j < m { result.append(.added(new[j])); j += 1 }
         return result
+    }
+
+    /// 去掉所有行共同的缩进，窄屏上先看到内容。
+    static func outdented(_ lines: [DiffLine]) -> [DiffLine] {
+        let indents = lines.map(\.text).filter { !$0.allSatisfy(\.isWhitespace) }.map { $0.prefix(while: \.isWhitespace).count }
+        guard let common = indents.min(), common > 0 else { return lines }
+        return lines.map { line in
+            let text = String(line.text.dropFirst(min(common, line.text.prefix(while: \.isWhitespace).count)))
+            return switch line {
+            case .context: .context(text)
+            case .added: .added(text)
+            case .removed: .removed(text)
+            }
+        }
     }
 }

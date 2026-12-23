@@ -104,12 +104,13 @@ struct ConchTalkApp: App {
                             viewModel: container.makeServerListViewModel(),
                             sshManager: container.sshManager,
                             keychainService: container.keychainService,
+                            memoryService: container.memoryService,
                             onSelectServer: { server in
                                 connectAndNavigate(to: server)
                             },
                             onDisconnect: { serverID in
                                 Task {
-                                    await container.taskExecutionCoordinator.cancelTasks(forServer: serverID)
+                                    await container.taskExecutionCoordinator.stopAll(forServer: serverID)
                                     await container.sshManager.disconnect(from: serverID)
                                     container.removeChatViewModel(for: serverID)
                                 }
@@ -329,13 +330,13 @@ struct ConchTalkApp: App {
         .sheet(item: Binding(
             get: { hostKeyPrompt },
             set: { newValue in
-                if newValue == nil {
-                    container.hostKeyPromptCenter.answer(.reject)
+                if newValue == nil, let hostKeyPrompt {
+                    container.hostKeyPromptCenter.answer(.reject, for: hostKeyPrompt.id)
                 }
             }
         )) { prompt in
             HostKeyConfirmationSheet(prompt: prompt) { decision in
-                container.hostKeyPromptCenter.answer(decision)
+                container.hostKeyPromptCenter.answer(decision, for: prompt.id)
             }
         }
         .modelContainer(container.modelContainer)
@@ -391,9 +392,8 @@ struct ConchTalkApp: App {
             sshManager: container.sshManager,
             keychain: container.keychainService,
             coordinator: container.taskExecutionCoordinator,
-            messages: ChatMessageRepository(store: container.store),
             onUserMessage: { server, message in
-                container.cachedChatViewModel(for: server.id)?.messages.append(message)
+                container.cachedChatViewModel(for: server.id)?.showGroupPrompt(message)
             }
         )
         return await ServerBatchRunner().run(
@@ -558,7 +558,7 @@ struct ConchTalkApp: App {
 
         for serverID in serverIDs {
             // 1. 取消该服务器上的所有 AI 任务
-            let activeServerIDs = await container.taskExecutionCoordinator.cancelTasks(forServer: serverID)
+            let activeServerIDs = await container.taskExecutionCoordinator.stopAll(forServer: serverID)
 
             // 2. 仅向有活跃任务的服务器插入断连消息。
             //    必须每台新建独立 Message（独立 UUID）：addMessage 按全局 ID 幂等去重，

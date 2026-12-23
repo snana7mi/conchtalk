@@ -4,228 +4,112 @@ import Testing
 
 @Suite("AIResponseConsumer")
 struct AIResponseConsumerTests {
+    private func consume(
+        _ deltas: [StreamingDelta],
+        onReasoning: @MainActor @Sendable (String) -> Void = { _ in },
+        onContent: @MainActor @Sendable (String) -> Void = { _ in },
+        onRetrying: @MainActor @Sendable (Bool) -> Void = { _ in }
+    ) async throws -> AIReply {
+        let (stream, continuation) = AsyncStream<StreamingDelta>.makeStream()
+        deltas.forEach { continuation.yield($0) }
+        continuation.finish()
+        return try await AIResponseConsumer.consume(
+            stream: stream, onReasoning: onReasoning, onContent: onContent, onRetrying: onRetrying
+        )
+    }
 
     @Test("消费纯文本响应")
     func consumeTextResponse() async throws {
-        let stream = AsyncStream<StreamingDelta> { continuation in
-            continuation.yield(.content("Hello"))
-            continuation.yield(.content(" world"))
-            continuation.yield(.done)
-            continuation.finish()
-        }
-
         var lastContent = ""
-        let result = try await AIResponseConsumer.consume(
-            stream: stream,
-            onReasoning: { _ in },
-            onContent: { lastContent = $0 },
-            onContextCompressing: { _ in },
-            suppressCallbacks: false
-        )
-
-        if case .text(let text, _) = result.response {
-            #expect(text == "Hello world")
-        } else {
-            Issue.record("Expected text response")
-        }
-        #expect(result.pendingToolCalls.isEmpty)
+        let reply = try await consume([.content("Hello"), .content(" world"), .done], onContent: { lastContent = $0 })
+        #expect(reply.text == "Hello world")
+        #expect(reply.reasoning == nil)
+        #expect(reply.toolCalls.isEmpty)
         #expect(lastContent == "Hello world")
     }
 
     @Test("消费 reasoning + content 响应")
     func consumeReasoningAndContent() async throws {
-        let stream = AsyncStream<StreamingDelta> { continuation in
-            continuation.yield(.reasoning("thinking..."))
-            continuation.yield(.content("answer"))
-            continuation.yield(.done)
-            continuation.finish()
-        }
-
-        let result = try await AIResponseConsumer.consume(
-            stream: stream,
-            onReasoning: { _ in },
-            onContent: { _ in },
-            onContextCompressing: { _ in },
-            suppressCallbacks: false
-        )
-
-        if case .text(let text, let reasoning) = result.response {
-            #expect(text == "answer")
-            #expect(reasoning == "thinking...")
-        } else {
-            Issue.record("Expected text response with reasoning")
-        }
+        let reply = try await consume([.reasoning("thinking..."), .content("answer"), .done])
+        #expect(reply.text == "answer")
+        #expect(reply.reasoning == "thinking...")
     }
 
-    @Test("消费 tool call 响应")
-    func consumeToolCall() async throws {
-        let toolCall = TestFixtures.makeToolCall(toolName: "execute_ssh_command")
-        let stream = AsyncStream<StreamingDelta> { continuation in
-            continuation.yield(.reasoning("thinking"))
-            continuation.yield(.toolCall(toolCall))
-            continuation.yield(.done)
-            continuation.finish()
-        }
-
-        let result = try await AIResponseConsumer.consume(
-            stream: stream,
-            onReasoning: { _ in },
-            onContent: { _ in },
-            onContextCompressing: { _ in },
-            suppressCallbacks: false
-        )
-
-        if case .toolCall(let tc, let reasoning) = result.response {
-            #expect(tc.toolName == "execute_ssh_command")
-            #expect(reasoning == "thinking")
-        } else {
-            Issue.record("Expected toolCall")
-        }
-        #expect(result.pendingToolCalls.isEmpty)
+    @Test("先说话再调用工具：正文和全部调用都保留，顺序不变")
+    func textAndToolCalls() async throws {
+        let reply = try await consume([
+            .reasoning("thinking"),
+            .content("Checking."),
+            .toolCall(TestFixtures.makeToolCall(id: "call_1", toolName: "ls")),
+            .toolCall(TestFixtures.makeToolCall(id: "call_2", toolName: "cat")),
+            .done,
+        ])
+        #expect(reply.text == "Checking.")
+        #expect(reply.reasoning == "thinking")
+        #expect(reply.toolCalls.map(\.toolName) == ["ls", "cat"])
     }
 
-    @Test("多个 tool call 排队")
-    func multipleToolCalls() async throws {
-        let tc1 = TestFixtures.makeToolCall(id: "call_1", toolName: "ls")
-        let tc2 = TestFixtures.makeToolCall(id: "call_2", toolName: "cat")
-        let stream = AsyncStream<StreamingDelta> { continuation in
-            continuation.yield(.toolCall(tc1))
-            continuation.yield(.toolCall(tc2))
-            continuation.yield(.done)
-            continuation.finish()
-        }
+    @Test("同一次回复的调用共享 responseID，不同回复不同；服务商给出的保留")
+    func responseIDs() async throws {
+        let first = try await consume([.toolCall(TestFixtures.makeToolCall(id: "1")), .toolCall(TestFixtures.makeToolCall(id: "2")), .done])
+        let second = try await consume([.toolCall(TestFixtures.makeToolCall(id: "3")), .done])
+        let ids = first.toolCalls.map(\.responseID)
+        #expect(ids[0] != nil && ids[0] == ids[1])
+        #expect(second.toolCalls[0].responseID != ids[0])
 
-        let result = try await AIResponseConsumer.consume(
-            stream: stream,
-            onReasoning: { _ in },
-            onContent: { _ in },
-            onContextCompressing: { _ in },
-            suppressCallbacks: false
-        )
-
-        if case .toolCall(let tc, _) = result.response {
-            #expect(tc.toolName == "ls")
-        } else {
-            Issue.record("Expected first toolCall")
-        }
-        #expect(result.pendingToolCalls.count == 1)
-        #expect(result.pendingToolCalls[0].toolName == "cat")
+        var call = TestFixtures.makeToolCall()
+        call.responseID = "msg_1"
+        #expect(try await consume([.toolCall(call), .done]).toolCalls[0].responseID == "msg_1")
     }
 
-    @Test("suppressCallbacks 不调回调")
-    func suppressCallbacks() async throws {
-        let stream = AsyncStream<StreamingDelta> { continuation in
-            continuation.yield(.reasoning("think"))
-            continuation.yield(.content("hello"))
-            continuation.yield(.contextCompressing)
-            continuation.yield(.done)
-            continuation.finish()
-        }
-
-        var called = false
-        _ = try await AIResponseConsumer.consume(
-            stream: stream,
-            onReasoning: { _ in called = true },
-            onContent: { _ in called = true },
-            onContextCompressing: { _ in },
-            suppressCallbacks: true
-        )
-
-        #expect(!called)
+    @Test("只有空白的正文不算说了话")
+    func blankTextWithToolCall() async throws {
+        let reply = try await consume([.content("\n\n"), .toolCall(TestFixtures.makeToolCall()), .done])
+        #expect(reply.text.isEmpty)
+        #expect(reply.toolCalls.count == 1)
     }
 
     @Test("流中错误抛出")
     func streamError() async {
-        let stream = AsyncStream<StreamingDelta> { continuation in
-            continuation.yield(.error(AIServiceError.invalidResponse))
-            continuation.finish()
-        }
-
-        do {
-            _ = try await AIResponseConsumer.consume(
-                stream: stream,
-                onReasoning: { _ in },
-                onContent: { _ in },
-                onContextCompressing: { _ in },
-                suppressCallbacks: false
-            )
-            Issue.record("Should throw")
-        } catch {
-            // Expected
+        await #expect(throws: AIServiceError.self) {
+            try await consume([.content("part"), .error(AIServiceError.invalidResponse)])
         }
     }
 
     @Test("空 content 有 reasoning 时使用占位文案")
     func emptyContentWithReasoning() async throws {
-        let stream = AsyncStream<StreamingDelta> { continuation in
-            continuation.yield(.reasoning("deep thinking"))
-            continuation.yield(.done)
-            continuation.finish()
-        }
-
-        let result = try await AIResponseConsumer.consume(
-            stream: stream,
-            onReasoning: { _ in },
-            onContent: { _ in },
-            onContextCompressing: { _ in },
-            suppressCallbacks: false
-        )
-
-        if case .text(let text, let reasoning) = result.response {
-            #expect(text.contains("all available tokens for reasoning"))
-            #expect(reasoning == "deep thinking")
-        } else {
-            Issue.record("Expected text response with placeholder")
-        }
+        let reply = try await consume([.reasoning("deep thinking"), .done])
+        #expect(reply.text == AIResponseConsumer.emptyReplyText(hadReasoning: true))
+        #expect(reply.reasoning == "deep thinking")
     }
 
     @Test("空 content 无 reasoning 时使用兜底文案")
     func emptyContentNoReasoning() async throws {
-        let stream = AsyncStream<StreamingDelta> { continuation in
-            continuation.yield(.done)
-            continuation.finish()
-        }
-
-        let result = try await AIResponseConsumer.consume(
-            stream: stream,
-            onReasoning: { _ in },
-            onContent: { _ in },
-            onContextCompressing: { _ in },
-            suppressCallbacks: false
-        )
-
-        if case .text(let text, let reasoning) = result.response {
-            #expect(text.contains("no visible reply"))
-            #expect(reasoning == nil)
-        } else {
-            Issue.record("Expected text response with fallback")
-        }
+        let reply = try await consume([.done])
+        #expect(reply.text == AIResponseConsumer.emptyReplyText(hadReasoning: false))
+        #expect(reply.reasoning == nil)
     }
 
-    @Test("contextCompressing 事件正确回调")
-    func contextCompressingCallbacks() async throws {
-        let stream = AsyncStream<StreamingDelta> { continuation in
-            continuation.yield(.contextCompressing)
-            continuation.yield(.content("compressed reply"))
-            continuation.yield(.done)
-            continuation.finish()
-        }
-
-        var compressingStates: [Bool] = []
-        let result = try await AIResponseConsumer.consume(
-            stream: stream,
-            onReasoning: { _ in },
-            onContent: { _ in },
-            onContextCompressing: { flag in compressingStates.append(flag) },
-            suppressCallbacks: false
+    @Test("重试后之前收到的部分作废，界面上也清空")
+    func retryDiscardsPartialReply() async throws {
+        var shown: [String] = []
+        var states: [Bool] = []
+        let reply = try await consume(
+            [.reasoning("old"), .content("old"), .toolCall(TestFixtures.makeToolCall()), .retrying, .content("new"), .done],
+            onContent: { shown.append($0) },
+            onRetrying: { states.append($0) }
         )
+        #expect(reply.text == "new")
+        #expect(reply.reasoning == nil)
+        #expect(reply.toolCalls.isEmpty)
+        #expect(shown == ["old", "", "new"])
+        #expect(states == [true, false])
+    }
 
-        // 应先收到 true（开始压缩），再收到 false（content 到达时结束压缩）
-        #expect(compressingStates == [true, false])
-        if case .text(let text, _) = result.response {
-            #expect(text == "compressed reply")
-        } else {
-            Issue.record("Expected text response")
-        }
+    @Test("重试后还是什么都没有时，不会一直显示正在重试")
+    func retryWithoutOutput() async throws {
+        var states: [Bool] = []
+        _ = try await consume([.retrying, .done], onRetrying: { states.append($0) })
+        #expect(states == [true, false])
     }
 }

@@ -45,16 +45,15 @@ nonisolated enum CommandHardening {
         "sh", "bash", "dash", "zsh", "ksh", "ash",
     ]
 
-    private static let flagAwareCommands: Set<String> = ["hostname", "date", "find", "ip"]
+    /// 加上某些参数就会写文件、改状态或启动别的程序的命令，要逐个检查参数。
+    private static let flagAwareCommands: Set<String> = [
+        "env", "hostname", "date", "find", "ip", "git",
+        "file", "ifconfig", "journalctl", "printf", "sort", "ss", "uniq",
+    ]
 
-    private static let simpleReadOnlyCommands: Set<String> = {
-        var names: Set<String> = []
-        for entry in safeCommands where !entry.contains(" ") {
-            if entry == "env" || flagAwareCommands.contains(entry) { continue }
-            names.insert(entry)
-        }
-        return names
-    }()
+    /// 无论带什么参数都只读的命令。
+    private static let simpleReadOnlyCommands = Set(safeCommands.filter { !$0.contains(" ") })
+        .subtracting(flagAwareCommands)
 
     /// 递归删除这些顶层目录（或其 `/*`）视为清空系统，直接禁止。
     /// 其子路径（如 `/tmp/build`、`/usr/bin`）不在此列，只要求确认。
@@ -67,6 +66,20 @@ nonisolated enum CommandHardening {
     private static let findMutatingOptions: Set<String> = [
         "-delete", "-exec", "-execdir", "-ok", "-okdir",
         "-fprint", "-fprint0", "-fprintf", "-fls",
+    ]
+
+    private static let journalctlMutatingOptions = [
+        "--rotate", "--flush", "--sync", "--vacuum-size", "--vacuum-time", "--vacuum-files", "--cursor-file",
+        "--relinquish-var", "--smart-relinquish-var", "--setup-keys", "--update-catalog",
+    ]
+
+    /// `git branch` 只列出分支的选项。带上 `gitBranchFilters` 之一时，其余参数是筛选条件，不是新分支名。
+    private static let gitBranchListOptions: Set<String> = [
+        "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "--show-current",
+        "--sort", "--format", "--color", "--no-color", "--column", "--no-column", "--abbrev", "--no-abbrev",
+    ]
+    private static let gitBranchFilters: Set<String> = [
+        "-l", "--list", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
     ]
 
     private static let hostnameReadOnlyFlags: Set<String> = [
@@ -139,8 +152,9 @@ nonisolated enum CommandHardening {
         if trimmed.contains("$(") || trimmed.contains("`") || trimmed.contains("<(") || trimmed.contains(">(") {
             return false
         }
-        let segments = shellSegments(trimmed)
-        guard !segments.isEmpty else { return false }
+        var isReliable = true
+        let segments = shellSegments(trimmed, isReliable: &isReliable)
+        guard isReliable, !segments.isEmpty else { return false }
         return segments.allSatisfy(segmentIsAutoSafe)
     }
 
@@ -235,14 +249,23 @@ nonisolated enum CommandHardening {
         guard let name = tokens.first, !name.isEmpty, !name.contains("/"), !name.contains("=") else {
             return false
         }
-        if name == "env" {
-            return envPrintsOnly(tokens)
-        }
         if blockingWrappers.contains(name) {
             return false
         }
+        if simpleReadOnlyCommands.contains(name) {
+            return true
+        }
         let args = Array(tokens.dropFirst())
+        if name == "printf" {
+            // 写在最前面的 `-v` 会给变量赋值，后面的命令再用到它就看不出实际参数了
+            return args.first.map { !$0.hasPrefix("-") && !dependsOnExpansion($0) } ?? false
+        }
+        if flagAwareCommands.contains(name), args.contains(where: dependsOnExpansion) {
+            return false
+        }
         switch name {
+        case "env":
+            return envPrintsOnly(tokens)
         case "hostname":
             return hostnameIsReadOnly(args)
         case "date":
@@ -257,8 +280,41 @@ nonisolated enum CommandHardening {
             return dockerIsReadOnly(args)
         case "systemctl":
             return systemctlIsReadOnly(args)
+        case "file":
+            return !hasOption(["-C", "--compile"], in: args)
+        case "ifconfig":
+            return args.count <= 1
+        case "journalctl":
+            return !hasOption(journalctlMutatingOptions, in: args)
+        case "sort":
+            return !hasOption(["-o", "--output", "--compress-program"], in: args)
+        case "ss":
+            return !hasOption(["-K", "--kill", "-D", "--diag"], in: args)
+        case "uniq":
+            // 第二个文件名是输出文件；`-` 是标准输入，也算一个
+            return !args.contains("--") && args.filter { !$0.hasPrefix("-") || $0 == "-" }.count <= 1
         default:
-            return simpleReadOnlyCommands.contains(name)
+            return false
+        }
+    }
+
+    /// 参数里有变量或花括号时，展开后可能多出选项（`find . {-delete,}`、`find .$IFS-delete`）。
+    /// `$HOME` 和 `$PWD` 总有值，而且只读命令改不了它们，所以不受影响。
+    private static func dependsOnExpansion(_ arg: String) -> Bool {
+        let known = #/\$(HOME|PWD)\b|\$\{(HOME|PWD)\}/#
+        return arg.replacing(known, with: "").contains { $0 == "$" || $0 == "{" }
+    }
+
+    /// 是否用到了 `options` 中的任何一个。长选项可以缩写（`--out` 就是 `--output`），
+    /// 短选项可以连写（`-ro` 里有 `-o`）。
+    private static func hasOption(_ options: [String], in args: [String]) -> Bool {
+        args.contains { arg in
+            options.contains { option in
+                if option.hasPrefix("--") {
+                    return arg.count > 2 && arg.hasPrefix("--") && option.hasPrefix(arg.prefix { $0 != "=" })
+                }
+                return arg.hasPrefix("-") && !arg.hasPrefix("--") && arg.contains(option.suffix(1))
+            }
         }
     }
 
@@ -382,7 +438,8 @@ nonisolated enum CommandHardening {
         var index = 0
         while index < args.count {
             let arg = args[index]
-            if arg == "-b" || arg == "-batch" || arg == "--batch" || arg == "-force" {
+            // iproute2 接受选项的任意缩写，`-ba` 也是 `-batch`
+            if "-batch".hasPrefix(arg) || arg == "--batch" || arg == "-force" {
                 return false
             }
             if arg == "-n" || arg == "-netns" || arg == "--netns"
@@ -411,21 +468,20 @@ nonisolated enum CommandHardening {
         guard let subcommand = args.first else { return false }
         let rest = args.dropFirst()
         switch subcommand {
-        case "status", "log":
+        case "status":
             return true
-        case "diff":
-            return !rest.contains { $0 == "--output" || $0.hasPrefix("--output=") }
+        case "log", "diff":
+            return !hasOption(["--output"], in: Array(rest))
         case "branch":
-            return !rest.contains(where: isGitBranchDeleteFlag)
+            let names = rest.map { String($0.prefix { $0 != "=" }) }
+            let isFiltering = names.contains(where: gitBranchFilters.contains)
+            return names.allSatisfy { name in
+                gitBranchListOptions.contains(name) || gitBranchFilters.contains(name)
+                    || (isFiltering && !name.hasPrefix("-"))
+            }
         default:
             return false
         }
-    }
-
-    private static func isGitBranchDeleteFlag(_ arg: String) -> Bool {
-        if arg == "-d" || arg == "-D" || arg == "--delete" { return true }
-        guard arg.hasPrefix("-"), !arg.hasPrefix("--") else { return false }
-        return arg.dropFirst().contains { $0 == "d" || $0 == "D" }
     }
 
     private static func dockerIsReadOnly(_ args: [String]) -> Bool {
@@ -597,8 +653,15 @@ nonisolated enum CommandHardening {
 
     // MARK: - 引号感知分段
 
-    /// 按 `;`、`|`、`&`、换行切开命令，但保留引号内的内容。`2>&1` 里的 `&` 不切开。
     private static func shellSegments(_ command: String) -> [[String]] {
+        var isReliable = true
+        return shellSegments(command, isReliable: &isReliable)
+    }
+
+    /// 按 `;`、`|`、`&`、换行切开命令，但保留引号内的内容。`2>&1` 里的 `&` 不切开。
+    /// - Parameter isReliable: 遇到 `$'…'` 或注释时变为 false。这两处的引号规则不同，
+    ///   后面的命令可能被误认为是引号里的文字。
+    private static func shellSegments(_ command: String, isReliable: inout Bool) -> [[String]] {
         var segments: [[String]] = []
         var current: [String] = []
         var token = ""
@@ -676,7 +739,9 @@ nonisolated enum CommandHardening {
                 index += 1
                 continue
             }
+            if character == "#", !hasToken { isReliable = false }
             if character == "'" || character == "\"" {
+                if character == "'", token.last == "$" { isReliable = false }
                 quote = character
                 hasToken = true
                 index += 1

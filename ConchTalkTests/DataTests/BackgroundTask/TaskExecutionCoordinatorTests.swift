@@ -38,13 +38,11 @@ struct TaskExecutionCoordinatorTests {
         sshManager.store = store
 
         let toolRegistry = MockToolRegistry()
-        let memoryService = MockMemoryService()
         let notificationService = NotificationService()
 
         let contextFactory = TaskExecutionContextFactory(
             sshManager: sshManager,
             toolRegistry: toolRegistry,
-            memoryContextProvider: memoryService,
             memoryService: nil,
             store: store
         )
@@ -119,8 +117,7 @@ struct TaskExecutionCoordinatorTests {
         coordinator.enqueueTask(
             serverID: server.id,
             text: "say hello",
-            server: server,
-            messages: []
+            server: server
         )
 
         // 应立即有活跃任务
@@ -159,8 +156,8 @@ struct TaskExecutionCoordinatorTests {
         coordinator.setObserver(for: serverB.id, emitCurrent: false) { _ in }
 
         // 同时入队两个服务器的任务
-        coordinator.enqueueTask(serverID: serverA.id, text: "task A", server: serverA, messages: [])
-        coordinator.enqueueTask(serverID: serverB.id, text: "task B", server: serverB, messages: [])
+        coordinator.enqueueTask(serverID: serverA.id, text: "task A", server: serverA)
+        coordinator.enqueueTask(serverID: serverB.id, text: "task B", server: serverB)
 
         // 两个服务器都应有活跃任务
         #expect(coordinator.hasActiveTask(for: serverA.id))
@@ -201,8 +198,7 @@ struct TaskExecutionCoordinatorTests {
         coordinator.enqueueTask(
             serverID: server.id,
             text: "echo hi",
-            server: server,
-            messages: []
+            server: server
         )
 
         // 等待任务完成
@@ -237,8 +233,7 @@ struct TaskExecutionCoordinatorTests {
         coordinator.enqueueTask(
             serverID: server.id,
             text: "say something",
-            server: server,
-            messages: []
+            server: server
         )
 
         // 等待任务完成（CancellationError 触发后任务结束）
@@ -274,6 +269,26 @@ struct TaskExecutionCoordinatorTests {
         #expect(history.map(\.id) == [pastUser.id, pastAssistant.id])
     }
 
+    @Test("排队期间上一个任务做完的步骤和回答算在历史里，之后才发的消息不算")
+    func conversationHistory_includesWorkDoneWhileQueued() {
+        let first = Message(role: .user, content: "first")
+        let queued = Message(role: .user, content: "queued")
+        let step = Message(role: .command, content: "", toolCall: TestFixtures.makeToolCall(), toolOutput: "42")
+        let later = Message(role: .user, content: "later")
+        let answer = Message(role: .assistant, content: "It is 42.")
+
+        let history = TaskExecutionCoordinator.conversationHistory(before: queued.id, in: [first, queued, step, later, answer])
+
+        #expect(history.map(\.id) == [first.id, step.id, answer.id])
+    }
+
+    @Test("交接说明不算最后说的话")
+    func closingText_skipsHandoffNote() {
+        let answer = Message(role: .assistant, content: "Done.")
+        let note = Message(role: .system, content: Message.handoffNoteHeading, systemMessageType: .aiContext)
+        #expect(TaskExecutionCoordinator.closingText(of: [answer, note]) == "Done.")
+    }
+
     @Test("找不到当前任务消息时不使用边界不明的历史")
     func conversationHistory_missingTaskMessageFailsClosed() {
         let messages = [
@@ -304,8 +319,8 @@ struct TaskExecutionCoordinatorTests {
         coordinator.setObserver(for: server.id, emitCurrent: false) { _ in }
 
         // 入队两条任务
-        coordinator.enqueueTask(serverID: server.id, text: "first", server: server, messages: [])
-        coordinator.enqueueTask(serverID: server.id, text: "second", server: server, messages: [])
+        coordinator.enqueueTask(serverID: server.id, text: "first", server: server)
+        coordinator.enqueueTask(serverID: server.id, text: "second", server: server)
 
         // 队列应有 1 条待执行（第一条已启动）
         #expect(coordinator.taskQueue.count(for: server.id) == 1)
@@ -317,6 +332,31 @@ struct TaskExecutionCoordinatorTests {
 
         // 两次都应该调用了 AI
         #expect(aiService.callCount("sendMessageStreaming") == 2)
+    }
+
+    @Test("排队的消息移到上一个任务写下的内容后面，之后的对话按执行的先后看到")
+    func queuedMessagesMoveBehindFinishedWork() async throws {
+        let aiService = MockAIService()
+        aiService.streamingResponses = ["A", "B", "C"].map { [.content("answer \($0)"), .done] }
+        let (coordinator, sshManager, store) = try makeCoordinator(aiService: aiService)
+        let server = TestFixtures.makeServer(id: UUID())
+        sshManager.registerClientForTesting(serverID: server.id, client: NIOSSHClient())
+
+        // B 和 C 都在 A 执行途中发出，时间早于 A 的回答
+        let questions = ["A", "B", "C"].map { Message(role: .user, content: "question \($0)") }
+        try await store.addMessages(questions, toServer: server.id)
+        for question in questions {
+            coordinator.enqueueTask(
+                taskID: question.id, serverID: server.id, text: question.content, server: server
+            )
+        }
+        try await waitUntil(timeoutSeconds: 5) {
+            !coordinator.hasActiveTask(for: server.id) && coordinator.taskQueue.isEmpty(for: server.id)
+        }
+
+        let all = ["question A", "answer A", "question B", "answer B", "question C", "answer C"]
+        #expect(try await store.fetchMessages(forServer: server.id).map(\.content) == all)
+        #expect(aiService.callHistory.map { $0.history?.map(\.content) } == [[], Array(all[..<2]), Array(all[..<4])])
     }
 
     // MARK: - Observer Tests
@@ -355,14 +395,14 @@ struct TaskExecutionCoordinatorTests {
         coordinator.setObserver(for: server.id, emitCurrent: false) { _ in }
 
         // 首任务启动并挂起在代理连接等待
-        coordinator.enqueueTask(serverID: server.id, text: "first", server: server, messages: [])
+        coordinator.enqueueTask(serverID: server.id, text: "first", server: server)
         try await waitUntil {
             coordinator.stateStore.state(for: server.id)?.pendingAgentConnection == true
         }
 
         // 第二条显式传 taskID（模拟用户消息 ID）
         let messageID = UUID()
-        coordinator.enqueueTask(taskID: messageID, serverID: server.id, text: "second", server: server, messages: [])
+        coordinator.enqueueTask(taskID: messageID, serverID: server.id, text: "second", server: server)
 
         let queuedTasks = coordinator.taskQueue.tasks(for: server.id)
         #expect(queuedTasks.count == 1)
@@ -388,13 +428,13 @@ struct TaskExecutionCoordinatorTests {
         sshManager.registerClientForTesting(serverID: server.id, client: NIOSSHClient())
         coordinator.setObserver(for: server.id, emitCurrent: false) { _ in }
 
-        coordinator.enqueueTask(serverID: server.id, text: "first", server: server, messages: [])
+        coordinator.enqueueTask(serverID: server.id, text: "first", server: server)
         try await waitUntil {
             coordinator.stateStore.state(for: server.id)?.pendingAgentConnection == true
         }
 
         let messageID = UUID()
-        coordinator.enqueueTask(taskID: messageID, serverID: server.id, text: "second", server: server, messages: [])
+        coordinator.enqueueTask(taskID: messageID, serverID: server.id, text: "second", server: server)
         #expect(coordinator.taskQueue.count(for: server.id) == 1)
 
         // 用消息 ID 撤回排队任务（修复前 QueuedTask.id 是内部新 UUID，永不匹配）
@@ -412,6 +452,30 @@ struct TaskExecutionCoordinatorTests {
         #expect(aiService.callCount("sendMessageStreaming") == 1)
     }
 
+    @Test("断开服务器：排队的不再执行，等结果的批处理得到失败；自动重连时排队的接着执行", arguments: [true, false])
+    func stoppingClearsTheQueueOnlyOnDisconnect(isDisconnecting: Bool) async throws {
+        let aiService = MockAIService()
+        aiService.streamingResponses = [[.toolCall(makeSuggestAgentToolCall()), .done], [.content("answer"), .done]]
+        let (coordinator, sshManager, _) = try makeCoordinator(aiService: aiService)
+        let server = TestFixtures.makeServer(id: UUID())
+        sshManager.registerClientForTesting(serverID: server.id, client: NIOSSHClient())
+
+        // 第一个任务停在等待选择代理，分组任务排在它后面
+        coordinator.enqueueTask(serverID: server.id, text: "first", server: server)
+        try await waitUntil { coordinator.stateStore.state(for: server.id)?.pendingAgentConnection == true }
+        let groupPrompt = Task { await coordinator.runPrompt(server: server, prompt: "check disk") }
+        try await waitUntil { coordinator.taskQueue.count(for: server.id) == 1 }
+
+        if isDisconnecting {
+            await coordinator.stopAll(forServer: server.id)
+        } else {
+            await coordinator.cancelTasks(forServer: server.id)
+        }
+        #expect(await groupPrompt.value.succeeded == !isDisconnecting)
+        #expect(aiService.callHistory.map(\.message) == (isDisconnecting ? ["first"] : ["first", "check disk"]))
+        #expect(coordinator.taskQueue.isEmpty(for: server.id))
+    }
+
     @Test("startTask 将 currentTaskID 写入流式状态")
     func startTask_publishesCurrentTaskID_inStreamingState() async throws {
         let aiService = MockAIService()
@@ -426,7 +490,7 @@ struct TaskExecutionCoordinatorTests {
         coordinator.setObserver(for: server.id, emitCurrent: false) { _ in }
 
         let messageID = UUID()
-        coordinator.enqueueTask(taskID: messageID, serverID: server.id, text: "task", server: server, messages: [])
+        coordinator.enqueueTask(taskID: messageID, serverID: server.id, text: "task", server: server)
 
         // 任务启动并挂起在代理连接等待，此时状态仍在 stateStore 中可查
         try await waitUntil {
@@ -482,7 +546,7 @@ struct TaskExecutionCoordinatorTests {
         sshManager.registerClientForTesting(serverID: server.id, client: NIOSSHClient())
         coordinator.setObserver(for: server.id, emitCurrent: false) { _ in }
 
-        coordinator.enqueueTask(serverID: server.id, text: "connect agent", server: server, messages: [])
+        coordinator.enqueueTask(serverID: server.id, text: "connect agent", server: server)
 
         // 等待进入代理连接等待
         try await waitUntil {

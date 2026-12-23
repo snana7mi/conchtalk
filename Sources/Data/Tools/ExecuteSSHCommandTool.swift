@@ -7,15 +7,16 @@ import Foundation
 nonisolated struct ExecuteSSHCommandTool: ToolProtocol, @unchecked Sendable {
     let name = "execute_ssh_command"
     let description = """
-        Execute a shell command on the remote server. \
+        Execute a shell command on the remote server, with bash when it is installed and sh otherwise. \
+        The result gives the exit code, the duration, and stdout and stderr together, so do not add echo $?, 2>&1 or 2>/dev/null. A redirection always asks the user for approval. \
         For file operations, prefer specialized tools: \
         read_file for reading, write_file for writing, edit_file for editing, \
         grep/glob for searching. \
         Set is_destructive to true for write/modify/delete/restart operations, \
         false for read-only commands (ls, cat, ps, df, etc.). \
         Optional timeout is seconds, clamped to 1...600 (default 30). On timeout the remote process group is killed and the SSH connection stays up. \
-        Set background to true for a long-running command: it is started with nohup, output goes to a log file, and the call returns immediately. \
-        Then use poll_background_command to tail that log. While this agent task is still running, the existing Live Activity shows the current step.
+        Set background to true for a command that may take over a minute: it is detached from the session, output goes to a log file, and the call returns immediately. \
+        Then follow it with poll_background_command.
         """
 
     let parametersSchema: [String: Any] = [
@@ -41,7 +42,7 @@ nonisolated struct ExecuteSSHCommandTool: ToolProtocol, @unchecked Sendable {
             ] as [String: Any],
             "background": [
                 "type": "boolean",
-                "description": "If true, detach the command with nohup, write stdout and stderr to a log file, and return the pid and log path immediately. Use poll_background_command to tail the log.",
+                "description": "If true, detach the command, write stdout and stderr to a log file, and return the pid and log path immediately. Use poll_background_command to tail the log.",
             ] as [String: String],
         ] as [String: Any],
         "required": ["command", "explanation", "is_destructive"],
@@ -71,11 +72,22 @@ nonisolated struct ExecuteSSHCommandTool: ToolProtocol, @unchecked Sendable {
         return CommandHardening.classifyCommand(command, isDestructive: isDestructive)
     }
 
-    var supportsStreaming: Bool { false }
+    /// 命令自己有时限，从发出去之后才开始算，这里再留出重连的时间。
+    func executionTimeLimit(arguments: [String: Any]) -> TimeInterval {
+        commandTimeout(arguments) + SSHSessionManager.reconnectAllowance
+    }
 
-    /// 在远端执行命令并返回标准化输出。
-    /// 前台命令使用有上界的超时，超时只结束远端进程组。后台命令立刻返回日志路径。
     func execute(arguments: [String: Any], sshClient: SSHClientProtocol) async throws -> ToolExecutionResult {
+        try await execute(arguments: arguments, sshClient: sshClient, onOutput: { _ in })
+    }
+
+    /// 在远端执行命令并返回输出、退出码和耗时。
+    /// 前台命令使用有上界的超时，超时只结束该命令启动的进程。后台命令立刻返回日志路径。
+    func execute(
+        arguments: [String: Any],
+        sshClient: SSHClientProtocol,
+        onOutput: @escaping @Sendable (String) async -> Void
+    ) async throws -> ToolExecutionResult {
         guard let command = arguments["command"] as? String else {
             throw ToolError.missingParameter("command")
         }
@@ -93,14 +105,50 @@ nonisolated struct ExecuteSSHCommandTool: ToolProtocol, @unchecked Sendable {
                 pid_file: \(paths.pid)
                 \(output)
                 Use poll_background_command with log_path and pid to tail the log. \
-                The process is detached with nohup, so it keeps running after this call returns. \
-                While you poll, the in-flight agent task continues to show this step on the existing Live Activity.
+                The process is detached, so it keeps running after this call returns. \
+                Do not start a second copy of the same command while this one is running.
                 """)
         }
 
-        let requested = ToolArguments.timeInterval(arguments["timeout"]) ?? RemoteCommandSupervisor.defaultTimeout
-        let timeout = RemoteCommandSupervisor.clamp(requested)
-        let output = try await sshClient.execute(command: command, timeout: timeout, reclaimOnTimeout: true)
-        return ToolExecutionResult(output: output)
+        let result = try await sshClient.run(command: command, timeout: commandTimeout(arguments), onOutput: onOutput)
+        var output = result.output.resolvingCarriageReturns()
+        if let note = result.ending.note {
+            output += (output.isEmpty || output.hasSuffix("\n") ? "" : "\n") + "[\(note)]"
+        }
+        let outcome = ToolOutcome(result)
+        return ToolExecutionResult(output: output, isSuccess: !outcome.isFailure, outcome: outcome)
+    }
+
+    private func commandTimeout(_ arguments: [String: Any]) -> TimeInterval {
+        RemoteCommandSupervisor.clamp(
+            ToolArguments.timeInterval(arguments["timeout"]) ?? RemoteCommandSupervisor.defaultTimeout
+        )
+    }
+}
+
+private extension RemoteCommandResult.Ending {
+    /// 退出码和状态表达不了的情况，附在输出末尾告诉模型。
+    nonisolated var note: String? {
+        switch self {
+        case .killed(let signal): "terminated by signal \(signal)"
+        case .timedOut(stopped: false): "the server did not confirm that the command was stopped; it may still be running"
+        default: nil
+        }
+    }
+}
+
+private extension ToolOutcome {
+    nonisolated init(_ result: RemoteCommandResult) {
+        switch result.ending {
+        case .exited(let code):
+            self.init(status: (code ?? 0) == 0 ? .succeeded : .failed, exitCode: code)
+        case .killed:
+            self.init(status: .failed)
+        case .timedOut:
+            self.init(status: .timedOut)
+        case .connectionLost:
+            self.init(status: .connectionLost)
+        }
+        duration = result.duration
     }
 }

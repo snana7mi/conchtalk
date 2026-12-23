@@ -232,6 +232,11 @@ final class SSHClientSession: Sendable {
                 channel.pipeline.handler(type: NIOSSHHandler.self)
             }.map { sshHandler in
                 SSHClientSession(channel: channel, inboundChannelHandler: inboundChannelHandler, sshHandler: sshHandler)
+            }.flatMapError { error in
+                // ConchTalk patch: a failed handshake used to leave the TCP connection open
+                // until the server's login grace period ran out.
+                channel.close(promise: nil)
+                return channel.eventLoop.makeFailedFuture(error)
             }
         }.get()
     }

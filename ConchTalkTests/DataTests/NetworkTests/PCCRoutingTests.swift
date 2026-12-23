@@ -5,19 +5,24 @@ import Foundation
 
 // MARK: - 测试替身
 
-/// 可配置流式输出的最小 AI 服务替身（支持工具表收窄）。
+/// 可配置流式输出的最小 AI 服务替身，会记下收到的工具表。
 private final class StubAIService: ToolScopableAIService, @unchecked Sendable {
     let deltas: [StreamingDelta]
     var simpleResult: Result<String, Error>
     private(set) var streamCalls = 0
-    private(set) var simpleCalls = 0
+    /// 每次非流式请求的 `maxTokens`。
+    private(set) var simpleLimits: [Int] = []
+    private(set) var toolNames: [String] = []
 
     init(deltas: [StreamingDelta], simpleResult: Result<String, Error> = .success("ok")) {
         self.deltas = deltas
         self.simpleResult = simpleResult
     }
 
-    func withToolRegistry(_ toolRegistry: ToolRegistryProtocol, trustedInstructions: String?) -> StubAIService { self }
+    func withToolRegistry(_ toolRegistry: ToolRegistryProtocol, trustedInstructions: String?) -> StubAIService {
+        toolNames = toolRegistry.tools.map(\.name)
+        return self
+    }
 
     private func stream() -> AsyncStream<StreamingDelta> {
         streamCalls += 1
@@ -32,12 +37,8 @@ private final class StubAIService: ToolScopableAIService, @unchecked Sendable {
 
     func sendToolResultStreaming(_ result: String, forToolCall: ToolCall, conversationHistory: [Message], serverContext: String, serverID: UUID?, permissionLevel: PermissionLevel, serverName: String, serverCapabilities: ServerCapabilities) -> AsyncStream<StreamingDelta> { stream() }
 
-    func generateMemorySummary(recentMessages: [Message], existingConversationMemory: String?, existingServerMemory: String?, existingGlobalMemory: String?) async throws -> MemorySummaryResult {
-        MemorySummaryResult(conversationMemory: nil, serverMemory: nil, globalMemory: nil)
-    }
-
-    func sendSimpleMessage(_ prompt: String) async throws -> String {
-        simpleCalls += 1
+    func sendSimpleMessage(_ prompt: String, maxTokens: Int) async throws -> String {
+        simpleLimits.append(maxTokens)
         return try simpleResult.get()
     }
 
@@ -140,9 +141,11 @@ struct PCCFallbackPolicyTests {
         #expect(!PCCFallbackPolicy.shouldFallBack(after: error, hasEmittedOutput: false, customEndpointConfigured: false))
     }
 
-    @Test("非 PCC 错误（如内容拦截）不回退")
+    @Test("非 PCC 错误（如内容拦截、上下文超限）不回退")
     func otherErrorsDoNotFallBack() {
-        #expect(!PCCFallbackPolicy.shouldFallBack(after: AIServiceError.invalidResponse, hasEmittedOutput: false, customEndpointConfigured: true))
+        for error in [AIServiceError.invalidResponse, .apiError(statusCode: 413, message: "too long")] {
+            #expect(!PCCFallbackPolicy.shouldFallBack(after: error, hasEmittedOutput: false, customEndpointConfigured: true))
+        }
     }
 
     @Test("额度错误文案包含重置时间")
@@ -204,7 +207,26 @@ struct RoutingAIServiceTests {
         let custom = StubAIService(deltas: [], simpleResult: .success("custom"))
         let pcc = StubAIService(deltas: [], simpleResult: .failure(PCCServiceError(failure: .systemNotReady)))
         let service = RoutingAIService(custom: custom, pcc: pcc, isPCCSelected: { true }, isCustomEndpointConfigured: { true })
-        #expect(try await service.sendSimpleMessage("x") == "custom")
-        #expect(pcc.simpleCalls == 1)
+        #expect(try await service.sendSimpleMessage("x", maxTokens: 500) == "custom")
+        #expect(pcc.simpleLimits == [500])
+        #expect(custom.simpleLimits == [500])
+    }
+
+    @Test("任务的工具（含记忆工具）同时交给 PCC 和自有端点")
+    @MainActor
+    func passesTaskToolsToBothServices() throws {
+        let custom = StubAIService(deltas: [])
+        let pcc = StubAIService(deltas: [])
+        let service = RoutingAIService(custom: custom, pcc: pcc, isPCCSelected: { true }, isCustomEndpointConfigured: { true })
+        let store = try ChatViewModelTestSupport.makeInMemoryStore()
+        let factory = TaskExecutionContextFactory(
+            sshManager: SSHSessionManager(),
+            toolRegistry: ToolRegistry(tools: [ReadFileTool()]),
+            memoryService: MemoryService(store: store, aiService: service),
+            store: store
+        )
+        _ = factory.makeTaskTools(serverID: UUID(), aiService: service)
+        #expect(pcc.toolNames == ["read_file", "memory_write"])
+        #expect(custom.toolNames == ["read_file", "memory_write"])
     }
 }

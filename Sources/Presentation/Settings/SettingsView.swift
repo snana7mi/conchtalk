@@ -471,9 +471,10 @@ struct SettingsView: View {
 
     private var customEndpointFooter: some View {
         VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: apiFormat.guidance)
             Text(
-                String(
-                    localized: "Enter the API base URL (e.g. https://api.openai.com/v1). The path will be appended automatically.",
+                verbatim: String(
+                    localized: "Enter the API base URL (e.g. \(apiFormat.exampleBaseURL)). The path will be appended automatically.",
                     bundle: LanguageSettings.currentBundle
                 )
             )

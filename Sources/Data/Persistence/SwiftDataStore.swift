@@ -214,6 +214,44 @@ actor SwiftDataStore {
         }
     }
 
+    /// 把排队等候的消息移到聊天记录最后，彼此的先后不变。
+    /// 它们在上一个任务执行途中发出，执行却在那之后；不移动的话，它们会夹在上一个任务的步骤中间，
+    /// 并且落到后来写的交接说明之前，以后的对话就看不到了。
+    func moveMessagesToEnd(_ messageIDs: [UUID], forServer serverID: UUID) throws {
+        guard !messageIDs.isEmpty else { return }
+        let sid = serverID
+        var latest = FetchDescriptor<MessageModel>(
+            predicate: #Predicate { $0.serverID == sid && $0.isDeleted == false && !messageIDs.contains($0.id) },
+            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+        )
+        latest.fetchLimit = 1
+        // 手机的时间可能往回调过，所以不能只用现在的时间
+        let end = max(Date(), try modelContext.fetch(latest).first?.timestamp ?? .distantPast)
+        let moved = try modelContext.fetch(FetchDescriptor<MessageModel>(
+            predicate: #Predicate { messageIDs.contains($0.id) && $0.isDeleted == false }
+        ))
+        for message in moved {
+            guard let position = messageIDs.firstIndex(of: message.id) else { continue }
+            message.timestamp = end.addingTimeInterval(Double(position + 1) / 1_000)
+            message.modifiedAt = Date()
+        }
+        try modelContext.save()
+    }
+
+    /// 某个时间之前最近一次清理上下文的时间，也就是那段对话的开头。
+    func contextBreakDate(before date: Date, forServer serverID: UUID) throws -> Date? {
+        let sid = serverID
+        let contextBreak = Message.SystemMessageType.contextBreak.rawValue
+        var descriptor = FetchDescriptor<MessageModel>(
+            predicate: #Predicate {
+                $0.serverID == sid && $0.isDeleted == false && $0.systemMessageTypeRaw == contextBreak && $0.timestamp < date
+            },
+            sortBy: [SortDescriptor(\.timestamp, order: .reverse)]
+        )
+        descriptor.fetchLimit = 1
+        return try modelContext.fetch(descriptor).first?.timestamp
+    }
+
     /// 查询指定服务器的消息列表，按时间戳升序排列。
     /// - Parameters:
     ///   - serverID: 服务器标识。
@@ -459,54 +497,6 @@ actor SwiftDataStore {
         return result
     }
 
-    // MARK: - Memory Operations（以 serverID 为维度）
-
-    /// 查询指定服务器的记忆。
-    /// - Parameter serverID: 服务器标识。
-    /// - Returns: 记忆实体；未找到时返回 `nil`。
-    /// - Throws: SwiftData 查询失败时抛出。
-    func fetchMemory(forServer serverID: UUID) throws -> Memory? {
-        let sid = serverID
-        let predicate = #Predicate<MemoryModel> { $0.serverID == sid && $0.isDeleted == false }
-        let descriptor = FetchDescriptor(predicate: predicate)
-        return try modelContext.fetch(descriptor).first?.toDomain()
-    }
-
-    /// Upsert 记忆：按 serverID 查找，存在则更新，否则插入。
-    /// - Parameter memory: 记忆实体。
-    /// - Throws: SwiftData 查询/保存失败时抛出。
-    func upsertMemory(_ memory: Memory) async throws {
-        let sid = memory.serverID
-        // 查找所有记录（含软删除的），用于 upsert 语义
-        let predicate = #Predicate<MemoryModel> { $0.serverID == sid }
-        let descriptor = FetchDescriptor(predicate: predicate)
-        if let existing = try modelContext.fetch(descriptor).first {
-            existing.isDeleted = false  // 恢复可能被软删除的记录
-            existing.content = memory.content
-            existing.updatedAt = memory.updatedAt
-            existing.modifiedAt = Date()
-        } else {
-            let model = MemoryModel.fromDomain(memory)
-            model.modifiedAt = Date()
-            modelContext.insert(model)
-        }
-        try modelContext.save()
-    }
-
-    /// 删除指定服务器的记忆。目标不存在时静默成功（幂等）。
-    /// - Parameter serverID: 服务器标识。
-    /// - Throws: SwiftData 查询/保存失败时抛出。
-    func deleteMemory(forServer serverID: UUID) async throws {
-        let sid = serverID
-        let predicate = #Predicate<MemoryModel> { $0.serverID == sid && $0.isDeleted == false }
-        let descriptor = FetchDescriptor(predicate: predicate)
-        if let model = try modelContext.fetch(descriptor).first {
-            model.isDeleted = true
-            model.modifiedAt = Date()
-            try modelContext.save()
-        }
-    }
-
     // MARK: - MemoryEntry Operations
 
     /// 添加单条记忆条目。
@@ -518,8 +508,8 @@ actor SwiftDataStore {
         if let existing = try modelContext.fetch(FetchDescriptor(predicate: predicate)).first {
             guard existing.isDeleted else { return }
             existing.isDeleted = false
-            existing.content = entry.content; existing.tags = entry.tags
-            existing.entities = entry.entities; existing.source = entry.source
+            existing.content = entry.content
+            existing.source = entry.source.rawValue
             existing.modifiedAt = Date()
             try modelContext.save()
             return
@@ -530,7 +520,7 @@ actor SwiftDataStore {
         try modelContext.save()
     }
 
-    /// 查询指定服务器的所有记忆条目，按创建时间升序。
+    /// 查询指定服务器的所有记忆条目，从旧到新。同一段对话里记下的时间相同，先存的在前。
     /// - Parameter serverID: 服务器标识。
     /// - Returns: 记忆条目数组。
     /// - Throws: SwiftData 查询失败时抛出。
@@ -538,15 +528,17 @@ actor SwiftDataStore {
         let sid = serverID
         let descriptor = FetchDescriptor<MemoryEntryModel>(
             predicate: #Predicate { $0.serverID == sid && $0.isDeleted == false },
-            sortBy: [SortDescriptor(\.createdAt)]
+            sortBy: [SortDescriptor(\.createdAt), SortDescriptor(\.modifiedAt)]
         )
         return try modelContext.fetch(descriptor).map { $0.toDomain() }
     }
 
     /// 删除指定 ID 的记忆条目。
-    /// - Parameter entryIDs: 待删除的记忆条目 ID 数组。
+    /// - Parameters:
+    ///   - entryIDs: 待删除的记忆条目 ID 数组。
+    ///   - byUser: 用户不想要这条内容，而不是它被新的取代了。
     /// - Throws: SwiftData 查询/保存失败时抛出。
-    func deleteMemoryEntries(_ entryIDs: [UUID]) async throws {
+    func deleteMemoryEntries(_ entryIDs: [UUID], byUser: Bool = false) async throws {
         guard !entryIDs.isEmpty else { return }
         let descriptor = FetchDescriptor<MemoryEntryModel>(
             predicate: #Predicate { entryIDs.contains($0.id) && $0.isDeleted == false }
@@ -554,6 +546,7 @@ actor SwiftDataStore {
         let models = try modelContext.fetch(descriptor)
         for model in models {
             model.isDeleted = true
+            model.isUnwanted = byUser
             model.modifiedAt = Date()
         }
         if !models.isEmpty {
@@ -561,16 +554,14 @@ actor SwiftDataStore {
         }
     }
 
-    /// 返回指定服务器的记忆条目数量。
-    /// - Parameter serverID: 服务器标识。
-    /// - Returns: 条目总数。
-    /// - Throws: SwiftData 查询失败时抛出。
-    func memoryEntryCount(forServer serverID: UUID) throws -> Int {
+    /// 用户在某个时间之后删掉的记忆，先删掉的在前。
+    func fetchUnwantedMemoryEntries(forServer serverID: UUID, since date: Date) throws -> [MemoryEntry] {
         let sid = serverID
         let descriptor = FetchDescriptor<MemoryEntryModel>(
-            predicate: #Predicate { $0.serverID == sid && $0.isDeleted == false }
+            predicate: #Predicate { $0.serverID == sid && $0.isDeleted == true && $0.modifiedAt >= date },
+            sortBy: [SortDescriptor(\.modifiedAt)]
         )
-        return try modelContext.fetchCount(descriptor)
+        return try modelContext.fetch(descriptor).filter(\.isUnwanted).map { $0.toDomain() }
     }
 
     // MARK: - Approval Rules
@@ -780,11 +771,10 @@ actor SwiftDataStore {
     /// 软删除指定服务器的记忆。
     private func softDeleteMemory(forServer serverID: UUID) async throws {
         let sid = serverID
-        let predicate = #Predicate<MemoryModel> { $0.serverID == sid && $0.isDeleted == false }
-        let descriptor = FetchDescriptor(predicate: predicate)
-        if let model = try modelContext.fetch(descriptor).first {
-            model.isDeleted = true
-            model.modifiedAt = Date()
+        let entries = FetchDescriptor<MemoryEntryModel>(predicate: #Predicate { $0.serverID == sid && $0.isDeleted == false })
+        for entry in try modelContext.fetch(entries) {
+            entry.isDeleted = true
+            entry.modifiedAt = Date()
         }
     }
 
@@ -820,13 +810,16 @@ actor SwiftDataStore {
         let groupDesc = FetchDescriptor<ServerGroupModel>(predicate: #Predicate { $0.isDeleted == true && $0.modifiedAt < cutoff })
         for model in try modelContext.fetch(groupDesc) { modelContext.delete(model) }
 
-        // Memory
-        let memDesc = FetchDescriptor<MemoryModel>(predicate: #Predicate { $0.isDeleted == true && $0.modifiedAt < cutoff })
-        for model in try modelContext.fetch(memDesc) { modelContext.delete(model) }
+        // Memory（已经不用）
+        for model in try modelContext.fetch(FetchDescriptor<MemoryModel>()) { modelContext.delete(model) }
 
         // MemoryEntry
         let entryDesc = FetchDescriptor<MemoryEntryModel>(predicate: #Predicate { $0.isDeleted == true && $0.modifiedAt < cutoff })
         for model in try modelContext.fetch(entryDesc) { modelContext.delete(model) }
+        // 服务器删掉以后，它最后一段对话可能才整理完，又记下了事实
+        let servers = Set(try modelContext.fetch(FetchDescriptor<ServerModel>(predicate: #Predicate { $0.isDeleted == false })).map(\.id))
+        let activeEntries = FetchDescriptor<MemoryEntryModel>(predicate: #Predicate { $0.isDeleted == false })
+        for model in try modelContext.fetch(activeEntries) where !servers.contains(model.serverID) { modelContext.delete(model) }
 
         // SystemProfile
         let profDesc = FetchDescriptor<SystemProfileModel>(predicate: #Predicate { $0.isDeleted == true && $0.modifiedAt < cutoff })

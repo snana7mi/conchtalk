@@ -7,7 +7,10 @@ import Foundation
 nonisolated struct TaskStreamingState {
     var activeReasoningText: String = ""
     var activeContentText: String = ""
-    var liveToolOutput: String? = nil
+    /// 这一轮里还没有结果的工具调用。
+    var activeSteps: [ActiveToolStep] = []
+    /// 与 AI 服务的连接出了问题，正在重试。
+    var isRetrying: Bool = false
     var isStreaming: Bool = false
     var isReasoningActive: Bool = false
     var pendingToolCall: ToolCall? = nil
@@ -31,10 +34,6 @@ nonisolated struct TaskStreamingState {
     var preferredAgentType: String? = nil
     /// AI 从对话中提取的工作目录路径。
     var agentCwd: String? = nil
-    /// AI 通过 list_directory 获取的目录列表（供浏览器使用）。
-    var agentDirectories: [String]? = nil
-    /// 目录列表对应的 home 路径。
-    var agentHomePath: String? = nil
     /// 当前正在执行的任务 ID（== 触发它的用户消息 ID，由 enqueueTask 的 taskID 贯通保证）。
     /// 默认 nil，所有既有构造点向后兼容。
     var currentTaskID: UUID? = nil
@@ -71,10 +70,9 @@ final class TaskStreamingStateStore {
         streamingStates[serverID] = state
     }
 
-    /// 移除服务器状态及其 observer。
+    /// 移除服务器状态。observer 留着：聊天页面还开着时，下一个任务的进度也要送到。
     func removeState(for serverID: UUID) {
         streamingStates.removeValue(forKey: serverID)
-        stateObservers.removeValue(forKey: serverID)
     }
 
     // MARK: - Observer

@@ -25,6 +25,19 @@ nonisolated protocol SSHClientProtocol: Sendable {
     /// - Throws: 未连接、执行失败、超时或通道异常时抛出。
     func execute(command: String, timeout: TimeInterval, reclaimOnTimeout: Bool) async throws -> String
 
+    /// 执行命令，返回输出、结束方式和耗时。
+    /// 与 `execute` 不同：退出码非 0、超时和中途断线都是正常结果，已收到的输出会保留。
+    /// - Parameters:
+    ///   - command: 待执行命令。
+    ///   - timeout: 时限（秒），到时结束该命令启动的全部进程。
+    ///   - onOutput: 执行过程中回报最近一段输出，最多每 150 毫秒一次。
+    /// - Throws: 命令没能发出去，或任务被取消。取消时会一并结束服务器上的命令。
+    func run(
+        command: String,
+        timeout: TimeInterval,
+        onOutput: @escaping @Sendable (String) async -> Void
+    ) async throws -> RemoteCommandResult
+
     /// 以流式方式在远端执行 Shell 命令，逐块返回输出。
     /// - Parameter command: 待执行命令。
     /// - Returns: 异步抛出流，每个元素为一段输出文本。
@@ -86,7 +99,7 @@ nonisolated protocol SSHClientProtocol: Sendable {
 
 // MARK: - Default Implementations
 
-extension SSHClientProtocol {
+nonisolated extension SSHClientProtocol {
     /// 不回收远端进程的执行。内部短命令走这里。
     func execute(command: String, timeout: TimeInterval) async throws -> String {
         try await execute(command: command, timeout: timeout, reclaimOnTimeout: false)
@@ -95,6 +108,18 @@ extension SSHClientProtocol {
     /// 带默认超时的 `execute` 便捷调用（保持后向兼容）。
     func execute(command: String) async throws -> String {
         try await execute(command: command, timeout: 120, reclaimOnTimeout: false)
+    }
+
+    /// `run` 的默认实现：建立在 `execute` 之上，结束后一次性回报输出。
+    func run(
+        command: String,
+        timeout: TimeInterval,
+        onOutput: @escaping @Sendable (String) async -> Void
+    ) async throws -> RemoteCommandResult {
+        let start = ContinuousClock.now
+        let output = try await execute(command: command, timeout: timeout, reclaimOnTimeout: true)
+        await onOutput(output)
+        return RemoteCommandResult(output: output, ending: .exited(0), duration: start.duration(to: .now).seconds)
     }
 
     /// `executeStreaming` 的默认实现：回退到非流式 `execute`，一次性返回全部输出。

@@ -32,12 +32,10 @@ struct TaskExecutionCoordinatorCancelTests {
 
         let toolRegistry = MockToolRegistry()
         let notificationService = NotificationService()
-        let memoryService = MockMemoryService()
 
         let contextFactory = TaskExecutionContextFactory(
             sshManager: sshManager,
             toolRegistry: toolRegistry,
-            memoryContextProvider: memoryService,
             memoryService: nil,
             store: store
         )
@@ -100,8 +98,7 @@ struct TaskExecutionCoordinatorCancelTests {
         coordinator.enqueueTask(
             serverID: server.id,
             text: "connect coding agent",
-            server: server,
-            messages: []
+            server: server
         )
 
         try await waitUntil {
@@ -131,8 +128,7 @@ struct TaskExecutionCoordinatorCancelTests {
         coordinator.enqueueTask(
             serverID: server.id,
             text: "connect coding agent",
-            server: server,
-            messages: []
+            server: server
         )
 
         try await waitUntil {

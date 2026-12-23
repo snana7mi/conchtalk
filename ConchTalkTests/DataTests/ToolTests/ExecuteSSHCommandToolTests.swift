@@ -173,6 +173,8 @@ struct ExecuteSSHCommandToolTests {
                 sshClient: high
             )
             #expect(Double(high.callHistory.last?.arguments["timeout"] ?? "") == 600)
+            // 断线重连的时间不能算在命令头上
+            #expect(sut.executionTimeLimit(arguments: ["timeout": 5_000]) == 600 + SSHSessionManager.reconnectAllowance)
 
             let low = MockSSHClient()
             _ = try await sut.execute(
@@ -182,7 +184,7 @@ struct ExecuteSSHCommandToolTests {
             #expect(Double(low.callHistory.last?.arguments["timeout"] ?? "") == 1)
         }
 
-        @Test("background 用 nohup 启动并立刻返回日志路径")
+        @Test("background 脱离会话启动并立刻返回日志路径")
         func backgroundLaunch() async throws {
             let sut = ExecuteSSHCommandTool()
             let mockClient = MockSSHClient()
@@ -195,7 +197,6 @@ struct ExecuteSSHCommandToolTests {
 
             #expect(result.output.contains("log_path:"))
             #expect(result.output.contains("/tmp/conchtalk-bg/"))
-            #expect(mockClient.executedCommands.first?.contains("nohup") == true)
             #expect(mockClient.executedCommands.first?.contains("setsid") == true)
             #expect(mockClient.callHistory.last?.arguments["reclaimOnTimeout"] == "false")
         }

@@ -1,4 +1,4 @@
-/// 文件说明：MessageBuilderDecayTests，验证 Tool Output 自动衰减逻辑。
+/// 文件说明：MessageBuilderDecayTests，验证旧工具结果在新一轮开始时的衰减逻辑。
 import Foundation
 import Testing
 @testable import ConchTalk
@@ -6,162 +6,89 @@ import Testing
 @Suite("MessageBuilder Decay")
 struct MessageBuilderDecayTests {
 
-    // MARK: - Helpers
-
-    /// 创建 N 轮对话历史（user + assistant with tool call），target 消息位于最前面。
-    /// 轮次距离 = 后续的 user 消息数量。
-    /// - Parameters:
-    ///   - targetToolName: 目标 tool call 的名称
-    ///   - targetToolOutput: 目标 tool call 的输出
-    ///   - roundsAfter: 目标消息之后的对话轮数（决定轮次距离）
-    /// - Returns: 包含 target 和填充轮次的消息数组
-    private func makeHistory(
-        targetToolName: String = "execute_ssh_command",
-        targetToolOutput: String,
-        roundsAfter: Int
-    ) -> [Message] {
-        var messages: [Message] = []
-
-        // 目标 tool call 消息
-        let toolCall = TestFixtures.makeToolCall(toolName: targetToolName)
-        messages.append(TestFixtures.makeMessage(
-            role: .command,
-            content: "",
-            toolCall: toolCall,
-            toolOutput: targetToolOutput
-        ))
-
-        // 填充后续轮次（每轮 = user + assistant with tool call）
-        for _ in 0..<roundsAfter {
-            messages.append(TestFixtures.makeMessage(role: .user, content: "next"))
-            let filler = TestFixtures.makeToolCall(
-                id: UUID().uuidString,
-                toolName: "read_file"
-            )
-            messages.append(TestFixtures.makeMessage(
-                role: .command,
-                content: "",
-                toolCall: filler,
-                toolOutput: "ok"
-            ))
+    /// 一条工具结果，后面又过了 `turnsAfter` 轮对话。用户刚发的新消息不在历史里。
+    private func settledText(
+        toolName: String = "execute_ssh_command",
+        output: String,
+        outcome: ToolOutcome? = nil,
+        turnsAfter: Int
+    ) -> String? {
+        var call = TestFixtures.makeToolCall(toolName: toolName)
+        call.outcome = outcome
+        var history = [TestFixtures.makeMessage(role: .command, content: "", toolCall: call, toolOutput: output)]
+        for _ in 0..<turnsAfter {
+            history.append(TestFixtures.makeMessage(role: .user, content: "next"))
+            history.append(TestFixtures.makeMessage(role: .assistant, content: "ok"))
         }
-
-        return messages
+        let built = MessageBuilder.build(from: ToolResultContextPolicy.settled(history))
+        return built.first { $0["role"] as? String == "tool" }?["content"] as? String
     }
 
-    /// 创建包含 commandDenied 系统消息的历史，后面跟 N 轮对话。
-    private func makeCommandDeniedHistory(roundsAfter: Int) -> [Message] {
-        var messages: [Message] = []
+    @Test("成功的结果保留 5 轮，之后只留一行")
+    func succeededResults() {
+        let output = "total 42\ndrwxr-xr-x 2 root root 4096 Jan 1 00:00 ."
+        #expect(settledText(toolName: "glob", output: output, turnsAfter: 4) == output)
+        #expect(settledText(toolName: "glob", output: output, turnsAfter: 5) == "[Earlier glob call succeeded; output omitted.]")
+    }
 
-        messages.append(TestFixtures.makeMessage(
-            role: .system,
-            content: "Command denied",
-            systemMessageType: .commandDenied
-        ))
+    @Test("失败的结果保留 3 轮，之后留下退出码和第一行")
+    func failedResults() {
+        let output = "Error: connection refused\nRetry later"
+        #expect(settledText(output: output, turnsAfter: 2) == output)
+        #expect(settledText(output: output, turnsAfter: 3)
+            == "[Earlier execute_ssh_command call failed; output omitted.] Error: connection refused")
 
-        for _ in 0..<roundsAfter {
-            messages.append(TestFixtures.makeMessage(role: .user, content: "next"))
-            messages.append(TestFixtures.makeMessage(role: .assistant, content: "ok"))
+        let outcome = ToolOutcome(status: .failed, exitCode: 2, duration: 0.5)
+        #expect(settledText(output: "no such unit", outcome: outcome, turnsAfter: 3)
+            == "[Earlier execute_ssh_command call failed; output omitted.] exit code 2, 0.5 s: no such unit")
+    }
+
+    @Test("有退出码时按退出码判断成败，不看输出里的字样")
+    func outcomeDecidesFailure() {
+        let outcome = ToolOutcome(status: .succeeded, exitCode: 0, duration: 0.1)
+        #expect(settledText(output: "error: 0 found", outcome: outcome, turnsAfter: 4)?.contains("error: 0 found") == true)
+    }
+
+    @Test("同一轮里不会再变：已经定下的内容原样发送")
+    func settledOnce() {
+        let call = TestFixtures.makeToolCall()
+        let history = [
+            Message(role: .user, content: "go"),
+            Message(role: .command, content: "", toolCall: call, toolOutput: "result"),
+        ]
+        var settled = ToolResultContextPolicy.settled(history)
+        let before = MessageBuilder.build(from: settled)[2]["content"] as? String
+        for _ in 0..<10 { settled.append(Message(role: .command, content: "", toolCall: call, toolOutput: "more")) }
+        #expect(MessageBuilder.build(from: settled)[2]["content"] as? String == before)
+    }
+
+    @Test("旧版本里被拒绝的调用没有保存结果，隔多少轮都不能说成执行过", arguments: [1, 4, 6, 12])
+    func deniedCallFromEarlierVersion(turnsAfter: Int) {
+        var history = [
+            TestFixtures.makeMessage(role: .user, content: "Delete it"),
+            Message(role: .system, content: "已拒绝", toolCall: TestFixtures.makeToolCall(), systemMessageType: .commandDenied),
+        ]
+        for turn in 0..<turnsAfter {
+            history.append(TestFixtures.makeMessage(role: .assistant, content: "a\(turn)"))
+            if turn < turnsAfter - 1 { history.append(TestFixtures.makeMessage(role: .user, content: "q\(turn)")) }
         }
-
-        return messages
+        let text = ToolResultText.text(for: ToolResultContextPolicy.settled(history)[1])
+        #expect(text.contains("The user denied this call, so it was not run."))
+        #expect(!text.contains("succeeded"))
     }
 
-    /// 从 build 结果中找到指定 tool_call_id 的 tool response content。
-    private func toolResponseContent(in result: [[String: Any]], toolCallId: String) -> String? {
-        result.first {
-            ($0["role"] as? String) == "tool" && ($0["tool_call_id"] as? String) == toolCallId
-        }?["content"] as? String
-    }
-
-    // MARK: - 成功输出衰减
-
-    @Test("成功 tool output 在 5 轮内不衰减")
-    func successfulToolOutput_notDecayedWithin5Rounds() {
-        let history = makeHistory(
-            targetToolOutput: "total 42\ndrwxr-xr-x 2 root root 4096 Jan 1 00:00 .",
-            roundsAfter: 5
-        )
-        let result = MessageBuilder.build(from: history)
-
-        // 找到目标 tool response（第一个 tool role 消息）
-        let firstToolResponse = result.first { ($0["role"] as? String) == "tool" }
-        let content = firstToolResponse?["content"] as? String ?? ""
-
-        #expect(content.contains("total 42"))
-        #expect(!content.contains("output omitted"))
-    }
-
-    @Test("成功 tool output 超过 5 轮后衰减")
-    func successfulToolOutput_decayedAfter5Rounds() {
-        let history = makeHistory(
-            targetToolName: "glob",
-            targetToolOutput: "total 42\ndrwxr-xr-x 2 root root 4096 Jan 1 00:00 .",
-            roundsAfter: 6
-        )
-        let result = MessageBuilder.build(from: history)
-
-        let firstToolResponse = result.first { ($0["role"] as? String) == "tool" }
-        let content = firstToolResponse?["content"] as? String ?? ""
-
-        #expect(content == "[Tool: glob] executed successfully (output omitted)")
-    }
-
-    // MARK: - 失败输出衰减
-
-    @Test("失败 tool output 超过 3 轮后衰减")
-    func failedToolOutput_decayedAfter3Rounds() {
-        let history = makeHistory(
-            targetToolName: "execute_ssh_command",
-            targetToolOutput: "Error: connection refused\nRetry later",
-            roundsAfter: 4
-        )
-        let result = MessageBuilder.build(from: history)
-
-        let firstToolResponse = result.first { ($0["role"] as? String) == "tool" }
-        let content = firstToolResponse?["content"] as? String ?? ""
-
-        #expect(content == "[Tool: execute_ssh_command] failed: Error: connection refused")
-    }
-
-    @Test("失败 tool output 在 3 轮内不衰减")
-    func failedToolOutput_notDecayedAtThreshold() {
-        let history = makeHistory(
-            targetToolOutput: "Error: permission denied",
-            roundsAfter: 3
-        )
-        let result = MessageBuilder.build(from: history)
-
-        let firstToolResponse = result.first { ($0["role"] as? String) == "tool" }
-        let content = firstToolResponse?["content"] as? String ?? ""
-
-        #expect(content == "Error: permission denied")
-        #expect(!content.contains("failed:"))
-    }
-
-    // MARK: - commandDenied 衰减
-
-    @Test("commandDenied 超过 2 轮后移除")
-    func commandDenied_removedAfter2Rounds() {
-        let history = makeCommandDeniedHistory(roundsAfter: 3)
-        let result = MessageBuilder.build(from: history)
-
-        // commandDenied 应被移除，不应出现 "Command denied" 相关内容
-        let hasCommandDenied = result.contains {
-            ($0["content"] as? String)?.contains("denied") == true
+    @Test("旧版本的拒绝提示保留 2 轮，之后移除")
+    func deniedNotice() {
+        func isKept(turnsAfter: Int) -> Bool {
+            var history = [TestFixtures.makeMessage(role: .system, content: "Command denied", systemMessageType: .commandDenied)]
+            for _ in 0..<turnsAfter {
+                history.append(TestFixtures.makeMessage(role: .user, content: "next"))
+                history.append(TestFixtures.makeMessage(role: .assistant, content: "ok"))
+            }
+            return MessageBuilder.build(from: ToolResultContextPolicy.settled(history))
+                .contains { ($0["content"] as? String)?.contains("denied") == true }
         }
-        #expect(!hasCommandDenied)
-    }
-
-    @Test("commandDenied 在 2 轮内保留")
-    func commandDenied_keptWithin2Rounds() {
-        let history = makeCommandDeniedHistory(roundsAfter: 2)
-        let result = MessageBuilder.build(from: history)
-
-        // commandDenied 应保留
-        let hasCommandDenied = result.contains {
-            ($0["content"] as? String)?.contains("denied") == true
-        }
-        #expect(hasCommandDenied)
+        #expect(isKept(turnsAfter: 1))
+        #expect(!isKept(turnsAfter: 2))
     }
 }

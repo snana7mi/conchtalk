@@ -90,38 +90,6 @@ struct SSHKeyTests {
     }
 }
 
-// MARK: - Memory
-
-@Suite("Memory Entity")
-struct MemoryTests {
-
-    // MARK: - 基本属性
-
-    @Test("基本属性：id、serverID、content、updatedAt 正确存储")
-    func basicProperties() {
-        let id = UUID()
-        let serverID = UUID()
-        let updatedAt = Date()
-        let memory = Memory(
-            id: id,
-            serverID: serverID,
-            content: "server memory content",
-            updatedAt: updatedAt
-        )
-        #expect(memory.id == id)
-        #expect(memory.serverID == serverID)
-        #expect(memory.content == "server memory content")
-        #expect(memory.updatedAt == updatedAt)
-    }
-
-    @Test("默认 init 生成唯一 ID")
-    func defaultInitGeneratesUniqueID() {
-        let m1 = Memory(serverID: UUID(), content: "a")
-        let m2 = Memory(serverID: UUID(), content: "b")
-        #expect(m1.id != m2.id)
-    }
-}
-
 // MARK: - ToolError
 
 @Suite("ToolError Entity")

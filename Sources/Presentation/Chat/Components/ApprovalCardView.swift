@@ -51,8 +51,7 @@ struct ApprovalCardView: View {
         case .fileDiff(let lines, let summary):
             VStack(alignment: .leading, spacing: 2) {
                 Text(summary).font(.caption).foregroundStyle(.secondary)
-                ForEach(Array(lines.prefix(400).enumerated()), id: \.offset) { _, line in diffRow(line) }
-                if lines.count > 400 { Text("… (\(lines.count - 400) more)").font(.caption2).foregroundStyle(.tertiary) }
+                DiffLinesView(lines: lines)
             }
         case .newFile(let lc, let bc):
             Label(String(localized: "Creates new file (\(lc) lines, \(bc) bytes)", bundle: LanguageSettings.currentBundle), systemImage: "doc.badge.plus")
@@ -69,14 +68,6 @@ struct ApprovalCardView: View {
             Label(reason, systemImage: "eye.slash").font(.caption).foregroundStyle(.secondary)
         case .none:
             EmptyView()
-        }
-    }
-
-    private func diffRow(_ line: DiffLine) -> some View {
-        switch line {
-        case .context(let s): return Text(" \(s)").font(Theme.commandFont).foregroundStyle(.primary)
-        case .added(let s): return Text("+\(s)").font(Theme.commandFont).foregroundStyle(.green)
-        case .removed(let s): return Text("-\(s)").font(Theme.commandFont).foregroundStyle(.red)
         }
     }
 

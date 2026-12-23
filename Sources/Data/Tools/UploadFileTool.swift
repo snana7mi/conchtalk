@@ -3,7 +3,7 @@ import Foundation
 
 /// UploadFileTool：
 /// 接收 AI 指定的文件名和远端路径，从内部注入的 `_attachments` 中取出对应文件数据，
-/// 分块 SFTP 写入到远端，通过流式输出反馈上传进度。
+/// 分块 SFTP 写入到远端，并实时回报上传进度。
 nonisolated struct UploadFileTool: ToolProtocol, @unchecked Sendable {
     let name = "upload_file"
     let description = "Upload a file from the user's device to the remote server via SFTP. The file data is provided by the client from the user's selected attachments. Use this when the user attaches files and asks to upload them."
@@ -28,10 +28,22 @@ nonisolated struct UploadFileTool: ToolProtocol, @unchecked Sendable {
         .needsConfirmation
     }
 
-    var supportsStreaming: Bool { true }
+    /// 大文件加慢网络可能要传很久，按每秒至少 8 KB 估算。
+    func executionTimeLimit(arguments: [String: Any]) -> TimeInterval {
+        let attachments = arguments["_attachments"] as? [FileAttachment] ?? []
+        let size = attachments.first { $0.fileName == arguments["filename"] as? String }?.data.count ?? 0
+        return max(120, TimeInterval(size) / (8 * 1024))
+    }
 
     func execute(arguments: [String: Any], sshClient: SSHClientProtocol) async throws -> ToolExecutionResult {
-        // 非流式回退：直接整块写入
+        try await execute(arguments: arguments, sshClient: sshClient, onOutput: { _ in })
+    }
+
+    func execute(
+        arguments: [String: Any],
+        sshClient: SSHClientProtocol,
+        onOutput: @escaping @Sendable (String) async -> Void
+    ) async throws -> ToolExecutionResult {
         let (fileName, remotePath, attachments) = try extractParams(arguments)
         guard let attachment = attachments.first(where: { $0.fileName == fileName }) else {
             return ToolExecutionResult(
@@ -40,54 +52,26 @@ nonisolated struct UploadFileTool: ToolProtocol, @unchecked Sendable {
             )
         }
 
-        try await sshClient.sftpWriteFile(path: remotePath, data: attachment.data)
+        let startTime = Date()
+        await onOutput("Uploading \(fileName) (\(attachment.formattedSize))...")
+        try await sshClient.sftpWriteFileChunked(
+            path: remotePath,
+            data: attachment.data,
+            chunkSize: 256 * 1024
+        ) { bytesWritten, totalBytes in
+            let percent = Int(Double(bytesWritten) / Double(max(totalBytes, 1)) * 100)
+            await onOutput("Uploading \(fileName): \(percent)% (\(Self.speed(bytesWritten, since: startTime)))")
+        }
+
         let size = try await sshClient.sftpFileSize(path: remotePath)
-        return ToolExecutionResult(output: "Uploaded '\(fileName)' to \(remotePath) successfully (\(size) bytes)")
+        return ToolExecutionResult(
+            output: "Uploaded '\(fileName)' to \(remotePath) successfully (\(size) bytes, \(Self.speed(Int64(size), since: startTime)))"
+        )
     }
 
-    func executeStreaming(
-        arguments: [String: Any],
-        sshClient: SSHClientProtocol
-    ) async throws -> AsyncThrowingStream<String, Error>? {
-        let (fileName, remotePath, attachments) = try extractParams(arguments)
-        guard let attachment = attachments.first(where: { $0.fileName == fileName }) else {
-            return AsyncThrowingStream { continuation in
-                continuation.yield("Error: File '\(fileName)' not found in user's attachments. Available files: \(attachments.map(\.fileName).joined(separator: ", "))")
-                continuation.finish()
-            }
-        }
-
-        return AsyncThrowingStream { continuation in
-            Task {
-                do {
-                    let startTime = Date()
-                    continuation.yield("Uploading \(fileName) (\(attachment.formattedSize))...")
-
-                    try await sshClient.sftpWriteFileChunked(
-                        path: remotePath,
-                        data: attachment.data,
-                        chunkSize: 256 * 1024
-                    ) { bytesWritten, totalBytes in
-                        let percent = Int(Double(bytesWritten) / Double(totalBytes) * 100)
-                        let elapsed = Date().timeIntervalSince(startTime)
-                        let speed = elapsed > 0 ? Double(bytesWritten) / elapsed : 0
-                        let speedStr = ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file)
-                        continuation.yield("Uploading \(fileName): \(percent)% (\(speedStr)/s)")
-                    }
-
-                    let size = try await sshClient.sftpFileSize(path: remotePath)
-                    let elapsed = Date().timeIntervalSince(startTime)
-                    let speedStr = ByteCountFormatter.string(
-                        fromByteCount: Int64(Double(size) / max(elapsed, 0.001)),
-                        countStyle: .file
-                    )
-                    continuation.yield("Uploaded '\(fileName)' to \(remotePath) successfully (\(size) bytes, \(speedStr)/s)")
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-        }
+    private static func speed(_ bytes: Int64, since start: Date) -> String {
+        let perSecond = Double(bytes) / max(Date().timeIntervalSince(start), 0.001)
+        return ByteCountFormatter.string(fromByteCount: Int64(perSecond), countStyle: .file) + "/s"
     }
 
     /// 从 arguments 中提取参数和内部注入的附件数据。

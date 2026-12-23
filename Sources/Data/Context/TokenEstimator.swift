@@ -32,16 +32,17 @@ nonisolated struct TokenEstimator: Sendable {
     }
 
     /// 估算单条消息发送给 AI 时实际占用的 token。
-    /// 不仅算 content，还要算 toolOutput（命令原始 stdout，agentic loop 里通常是最大负载）
-    /// 与 reasoningContent（推理链）——这两块都会进入上下文，旧实现只算 content 会严重低估。
+    /// 工具调用按参数和发给模型的结果计算（`write_file` 的参数里是整个文件，不能漏掉），
+    /// 推理文本也计入：部分服务商要求原样带回。
     func estimateTokens(for message: Message) -> Int {
-        var total = estimateTokens(message.content)
-        if let output = message.toolOutput, !output.isEmpty {
-            total += estimateTokens(output)
+        var total: Int
+        if let call = message.toolCall {
+            total = estimateTokens(String(decoding: call.argumentsJSON, as: UTF8.self))
+                + estimateTokens(ToolResultText.text(for: message))
+        } else {
+            total = estimateTokens(message.content) + estimateTokens(message.toolOutput ?? "")
         }
-        if let reasoning = message.reasoningContent, !reasoning.isEmpty {
-            total += estimateTokens(reasoning)
-        }
+        total += estimateTokens(message.reasoningContent ?? "")
         return total
     }
 }

@@ -3,7 +3,7 @@ import Foundation
 
 /// AIProviderKind：用户选择的 AI 服务来源。
 nonisolated enum AIProviderKind: String, CaseIterable, Sendable {
-    /// 用户自有的 OpenAI 兼容 / Anthropic 端点。
+    /// 用户自己配置的端点（接口格式见 `APIFormat`）。
     case customEndpoint = "custom"
     /// Apple Foundation Models 运行于 Private Cloud Compute 的服务器模型（iOS 27+）。
     case applePrivateCloudCompute = "applePCC"

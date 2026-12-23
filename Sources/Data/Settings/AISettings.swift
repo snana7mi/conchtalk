@@ -5,13 +5,44 @@ import Foundation
 
 /// APIFormat：标识当前使用的 AI API 线上格式。
 enum APIFormat: String, CaseIterable, Sendable {
+    /// Chat Completions，大多数服务商都兼容。
     case openAI = "openai"
+    case openAIResponses = "openai-responses"
     case anthropic = "anthropic"
+    case gemini = "gemini"
 
     var displayName: String {
         switch self {
         case .openAI: return "OpenAI Compatible"
+        case .openAIResponses: return "OpenAI Responses"
         case .anthropic: return "Anthropic"
+        case .gemini: return "Google Gemini"
+        }
+    }
+}
+
+extension APIFormat {
+    /// 地址的示例（仅供 UI 使用）。
+    var exampleBaseURL: String {
+        switch self {
+        case .openAI: "https://openrouter.ai/api/v1"
+        case .openAIResponses: "https://api.openai.com/v1"
+        case .anthropic: "https://api.anthropic.com"
+        case .gemini: "https://generativelanguage.googleapis.com/v1beta"
+        }
+    }
+
+    /// 适合哪些服务（仅供 UI 使用）。
+    var guidance: String {
+        switch self {
+        case .openAI:
+            String(localized: "OpenAI Compatible: the Chat Completions API. Works with most providers, such as DeepSeek and OpenRouter, and with local servers.", bundle: LanguageSettings.currentBundle)
+        case .openAIResponses:
+            String(localized: "OpenAI Responses: OpenAI's newer API. Its latest models can only call tools here. Some other providers offer it too.", bundle: LanguageSettings.currentBundle)
+        case .anthropic:
+            String(localized: "Anthropic: the Messages API for Claude models.", bundle: LanguageSettings.currentBundle)
+        case .gemini:
+            String(localized: "Google Gemini: the generateContent API for Gemini models, on the Gemini API or Vertex AI.", bundle: LanguageSettings.currentBundle)
         }
     }
 }
@@ -21,7 +52,8 @@ enum APIFormat: String, CaseIterable, Sendable {
 /// AIThinkingLevel：用户选择的思考 / 推理力度。
 /// - `modelDefault`：不发送任何思考参数，完全沿用模型默认行为（Claude 5.x 默认即开启思考）。
 /// - 其余档位：Anthropic 映射为 adaptive + `output_config.effort` 或 manual `budget_tokens`；
-///   OpenAI 兼容格式映射为 `reasoning_effort`。
+///   OpenAI 的两种格式映射为推理力度（`reasoning_effort` / `reasoning.effort`）；
+///   Gemini 映射为 `thinkingLevel`，2.5 系列为 `thinkingBudget`。
 nonisolated enum AIThinkingLevel: String, CaseIterable, Sendable {
     case modelDefault = "default"
     case low

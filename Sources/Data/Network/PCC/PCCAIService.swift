@@ -74,6 +74,18 @@ nonisolated final class PCCAIService: AIServiceProtocol, ToolScopableAIService, 
         }
     }
 
+    /// 换成上层认识的错误：PCC 自身的故障由路由决定是否回退；上下文超限写成 `AIServiceError`，
+    /// 上层会压缩历史再试；其他错误原样交出。
+    /// 模拟器里的错误没有类型，超限和限流看起来一样，都会原样交出。
+    static func reported(_ error: Error) -> Error {
+        if let failure = failure(from: error) { return PCCServiceError(failure: failure) }
+        guard case .contextSizeExceeded = error as? LanguageModelError else { return error }
+        return AIServiceError.apiError(statusCode: 413, message: String(
+            localized: "This conversation is too long for Private Cloud Compute. Clear the context and try again.",
+            bundle: LanguageSettings.currentBundle
+        ))
+    }
+
     /// 用户思考力度 → PCC 推理级别；「模型默认」不指定。
     static func reasoningLevel(for level: AIThinkingLevel) -> ContextOptions.ReasoningLevel? {
         switch level {
@@ -226,11 +238,7 @@ nonisolated final class PCCAIService: AIServiceProtocol, ToolScopableAIService, 
         } catch is CancellationError {
             return
         } catch {
-            if let failure = Self.failure(from: error) {
-                continuation.yield(.error(PCCServiceError(failure: failure)))
-            } else {
-                continuation.yield(.error(error))
-            }
+            continuation.yield(.error(Self.reported(error)))
         }
     }
 
@@ -252,47 +260,15 @@ nonisolated final class PCCAIService: AIServiceProtocol, ToolScopableAIService, 
 
     // MARK: - Non-streaming
 
-    func sendSimpleMessage(_ prompt: String) async throws -> String {
-        try await respond(entries: [], prompt: prompt, instructions: nil)
-    }
-
-    func generateMemorySummary(recentMessages: [Message], existingConversationMemory: String?, existingServerMemory: String?, existingGlobalMemory: String?) async throws -> MemorySummaryResult {
-        let messages = AIAuxiliaryService.buildMemorySummaryMessages(
-            recentMessages: recentMessages,
-            existingConversationMemory: existingConversationMemory,
-            existingServerMemory: existingServerMemory,
-            existingGlobalMemory: existingGlobalMemory
-        )
-        let instructions = messages
-            .filter { ($0["role"] as? String) == "system" }
-            .compactMap { $0["content"] as? String }
-            .joined(separator: "\n\n")
-        let conversation = messages.filter { ($0["role"] as? String) != "system" }
-        let prompt = conversation.last?["content"] as? String ?? "Extract memories from this conversation."
-        let content = try await respond(
-            entries: PCCTranscriptMapper.historyEntries(from: Array(conversation.dropLast())),
-            prompt: prompt,
-            instructions: instructions
-        )
-        return AIAuxiliaryService.parseMemorySummary(from: content)
-    }
-
-    private func respond(entries: [Transcript.Entry], prompt: String, instructions: String?) async throws -> String {
+    /// 不使用 `maxTokens`：到了 `maximumResponseTokens` 时系统只截断、不报错，看不出回复是否完整。
+    /// 不设上限时，写满上下文窗口会报错，不会把半截的交接说明当成完整的。
+    func sendSimpleMessage(_ prompt: String, maxTokens: Int) async throws -> String {
         if let failure = unavailableFailure { throw PCCServiceError(failure: failure) }
-        var transcriptEntries: [Transcript.Entry] = []
-        if let instructions {
-            transcriptEntries.append(.instructions(Transcript.Instructions(
-                segments: [.text(Transcript.TextSegment(content: instructions))],
-                toolDefinitions: []
-            )))
-        }
-        transcriptEntries.append(contentsOf: entries)
-        let session = LanguageModelSession(model: model, transcript: Transcript(entries: transcriptEntries))
         do {
-            return try await session.respond(to: Prompt(prompt), options: GenerationOptions(temperature: 0.3)).content
+            return try await LanguageModelSession(model: model)
+                .respond(to: Prompt(prompt), options: GenerationOptions(temperature: 0.3)).content
         } catch {
-            if let failure = Self.failure(from: error) { throw PCCServiceError(failure: failure) }
-            throw error
+            throw Self.reported(error)
         }
     }
 }

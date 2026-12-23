@@ -19,15 +19,8 @@ final class DependencyContainer {
     let runbookLaunch: RunbookLaunchService
     let subagentRegistry: SubagentRegistry
     let notificationService: NotificationService
+    /// 每台服务器的长期记忆。
     let memoryService: MemoryService
-    // MARK: - 新架构组件（Context + Memory 服务链）
-
-    let tokenEstimator: TokenEstimator
-    let recallService: RecallService
-    let retainService: RetainService
-    let reflectService: ReflectService
-    let contextBuilder: ContextBuilder
-    let contextCompactor: ContextCompactor
     let audioPermissionManager: AudioPermissionManager
     let speechRecognitionService: SpeechRecognitionService
     let metricsPoller: ServerMetricsPoller
@@ -149,24 +142,9 @@ final class DependencyContainer {
         )
         self.notificationService = NotificationService()
 
-        // 2-phase init：先创建 MemoryService，再注入 RecallService 解决循环依赖
-        let tokenEst = TokenEstimator()
-        self.tokenEstimator = tokenEst
-        let memorySvc = MemoryService(store: store)
-        self.memoryService = memorySvc
-        let recallSvc = RecallService(entryStore: memorySvc, tokenEstimator: tokenEst)
-        self.recallService = recallSvc
-        // Task 在 init 里无法 async，通过 Task.detached 完成 2-phase 注入
-        Task { await memorySvc.setRecallService(recallSvc) }
         let aiSvc = aiService
-        let retainSvc = RetainService(aiService: aiSvc, memoryWriter: memorySvc, entryStore: memorySvc)
-        self.retainService = retainSvc
-        let reflectSvc = ReflectService(aiService: aiSvc, entryStore: memorySvc, memoryWriter: memorySvc, memoryReader: memorySvc)
-        self.reflectService = reflectSvc
-        let ctxBuilder = ContextBuilder(memoryContextProvider: memorySvc, tokenEstimator: tokenEst)
-        let ctxCompactor = ContextCompactor(aiService: aiSvc, retainService: retainSvc, reflectService: reflectSvc, tokenEstimator: tokenEst)
-        self.contextBuilder = ctxBuilder
-        self.contextCompactor = ctxCompactor
+        let memorySvc = MemoryService(store: store, aiService: aiSvc)
+        self.memoryService = memorySvc
 
         let audioPermMgr = AudioPermissionManager()
         self.audioPermissionManager = audioPermMgr
@@ -180,13 +158,12 @@ final class DependencyContainer {
 
         // 授权策略 + 预览：真实实现，供安全门按服务器查规则/记忆/预览写操作。
         let approvalPolicyStore = ApprovalPolicyStore(store: swiftDataStore)
-        let approvalPreviewBuilder = ApprovalPreviewBuilder()
+        let approvalPreviewBuilder = ApprovalPreviewBuilder(memoryService: memorySvc)
         self.approvalPolicyStore = approvalPolicyStore
 
         let contextFactory = TaskExecutionContextFactory(
             sshManager: sshMgr,
             toolRegistry: toolRegistry,
-            memoryContextProvider: memorySvc,
             memoryService: memorySvc,
             store: swiftDataStore,
             approvalPolicyStore: approvalPolicyStore,
@@ -202,8 +179,7 @@ final class DependencyContainer {
             messageRepository: messageRepository,
             contextFactory: contextFactory,
             aiService: aiSvc,
-            contextBuilder: ctxBuilder,
-            contextCompactor: ctxCompactor,
+            contextCompactor: ContextCompactor(aiService: aiSvc, memoryService: memorySvc),
             keepAlive: BackgroundKeepAlive(),
             notificationService: notifSvc,
             subagentRegistry: subagentRegistry,
@@ -270,8 +246,7 @@ final class DependencyContainer {
             toolRegistry: toolRegistry,
             keychainService: keychainService,
             taskCoordinator: taskExecutionCoordinator,
-            memoryReader: memoryService,
-            retainService: retainService,
+            memoryService: memoryService,
             speechCoordinator: SpeechInputCoordinator(speechRecognitionService: speechRecognitionService),
             approvalPolicyStore: approvalPolicyStore
         )

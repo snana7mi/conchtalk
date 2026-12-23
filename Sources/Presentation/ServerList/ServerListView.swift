@@ -5,9 +5,12 @@ import SwiftUI
 struct ServerListView: View {
     @State var viewModel: ServerListViewModel
     @State private var editingServer: Server?
+    /// 正在查看哪台服务器的记忆。
+    @State private var memoryServer: Server?
     @State private var sshKeys: [SSHKey] = []
     let sshManager: SSHSessionManager
     let keychainService: any KeychainServiceProtocol
+    let memoryService: MemoryService
     let onSelectServer: (Server) -> Void
     var onDisconnect: ((UUID) -> Void)?
     var runbookCatalog: RunbookCatalog?
@@ -29,6 +32,7 @@ struct ServerListView: View {
                     } label: {
                         ServerRowView(server: server)
                     }
+                    .contextMenu { memoryButton(for: server) }
                 }
             } else if viewModel.servers.isEmpty && !viewModel.isLoading {
                 ContentUnavailableView {
@@ -61,6 +65,7 @@ struct ServerListView: View {
                                 ServerRowView(server: server)
                             }
                             .modifier(GlowBorderModifier(isActive: isSSHConnected))
+                            .contextMenu { memoryButton(for: server) }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 Button(role: .destructive) {
                                     Task { await viewModel.deleteServer(server) }
@@ -153,6 +158,9 @@ struct ServerListView: View {
                 Task { await viewModel.updateServer(updated, password: password, groupID: groupID) }
             }
         }
+        .sheet(item: $memoryServer) { server in
+            ServerMemoryView(serverID: server.id, memoryService: memoryService)
+        }
         .sheet(isPresented: $showRunbooks) {
             if let runbookModel {
                 RunbookListView(
@@ -180,6 +188,15 @@ struct ServerListView: View {
             if editingServer != nil {
                 Task { sshKeys = (try? await viewModel.fetchSSHKeys()) ?? [] }
             }
+        }
+    }
+
+    /// 聊天要连上服务器才能打开，连不上时从这里查看和删除记忆。
+    private func memoryButton(for server: Server) -> some View {
+        Button {
+            memoryServer = server
+        } label: {
+            Label(String(localized: "Assistant Memory", bundle: LanguageSettings.currentBundle), systemImage: "bookmark")
         }
     }
 }

@@ -11,7 +11,6 @@ struct TaskExecutionContextFactory {
 
     private let sshManager: SSHSessionManager
     private let toolRegistry: ToolRegistryProtocol
-    private let memoryContextProvider: MemoryContextProvider
     private let memoryService: MemoryService?
     private let store: SwiftDataStore
 
@@ -23,7 +22,6 @@ struct TaskExecutionContextFactory {
     init(
         sshManager: SSHSessionManager,
         toolRegistry: ToolRegistryProtocol,
-        memoryContextProvider: MemoryContextProvider,
         memoryService: MemoryService?,
         store: SwiftDataStore,
         approvalPolicyStore: ApprovalPolicyProviding = NoOpApprovalPolicy(),
@@ -31,22 +29,22 @@ struct TaskExecutionContextFactory {
     ) {
         self.sshManager = sshManager
         self.toolRegistry = toolRegistry
-        self.memoryContextProvider = memoryContextProvider
         self.memoryService = memoryService
         self.store = store
         self.approvalPolicyStore = approvalPolicyStore
         self.approvalPreviewBuilder = approvalPreviewBuilder
     }
 
-    /// 获取指定服务器的 SSH 客户端。
+    /// 任务执行用的 SSH 客户端。执行途中断线重连后会自动换用新连接。
     func getClient(for serverID: UUID) -> (any SSHClientProtocol)? {
-        sshManager.getClient(for: serverID)
+        guard sshManager.hasClientOrIsReconnecting(for: serverID) else { return nil }
+        return ReconnectingSSHClient(manager: sshManager, serverID: serverID)
     }
 
     // MARK: - Context Construction
 
     /// 构建服务器上下文字符串，包含基础信息、系统 profile、服务器 AGENTS.md / skills 摘要和记忆上下文。
-    func buildServerContext(serverID: UUID, server: Server, userInput: String) async -> String {
+    func buildServerContext(serverID: UUID, server: Server) async -> String {
         let detectedOS = sshManager.getDetectedOS(for: serverID)
         var baseServerContext = "ServerName: \(server.name), Host: \(server.host), User: \(server.username), OS: \(detectedOS)"
 
@@ -61,22 +59,24 @@ struct TaskExecutionContextFactory {
             baseServerContext += "\n\n" + block
         }
 
-        // 记忆上下文
-        let memoryBlock = await memoryContextProvider.buildMemoryContext(serverID: serverID, userInput: userInput)
-        return memoryBlock.isEmpty
-            ? baseServerContext
-            : baseServerContext + "\n\n" + memoryBlock
+        // 长期记忆
+        if let memory = await memoryService?.promptSection(for: serverID), !memory.isEmpty {
+            baseServerContext += "\n\n" + memory
+        }
+        return baseServerContext
     }
 
     // MARK: - Tool Registry
 
-    /// 构建任务级工具注册表，按需注入记忆读写工具。
-    func makeTaskToolRegistry(serverID: UUID) -> ToolRegistryProtocol {
-        return ToolRegistryFactory.makeTaskRegistry(
+    /// 这次任务的工具表，以及只提供这些工具的 AI 服务。
+    /// 两者必须一起换：模型看到的工具来自 AI 服务，只加进工具表的工具模型不知道，也就永远不会用。
+    func makeTaskTools(serverID: UUID, aiService: AIServiceProtocol) -> (registry: ToolRegistryProtocol, aiService: AIServiceProtocol) {
+        let registry = ToolRegistryFactory.makeTaskRegistry(
             baseTools: toolRegistry.tools,
             serverID: serverID,
             memoryService: memoryService
         )
+        return (registry, (aiService as? any ToolScopableAIService)?.withToolRegistry(registry, trustedInstructions: nil) ?? aiService)
     }
 
     // MARK: - Permission Resolution

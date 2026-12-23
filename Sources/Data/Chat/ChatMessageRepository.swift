@@ -26,6 +26,13 @@ struct ChatMessageRepository: Sendable {
         try await store.addMessages(messages, toServer: serverID)
     }
 
+    // MARK: - 排队的消息
+
+    /// 把排队的消息移到聊天记录最后，彼此的先后不变。
+    func moveMessagesToEnd(_ messageIDs: [UUID], forServer serverID: UUID) async throws {
+        try await store.moveMessagesToEnd(messageIDs, forServer: serverID)
+    }
+
     // MARK: - 系统消息
 
     /// 追加系统消息（如连接/断开/错误等提示）。

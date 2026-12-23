@@ -14,6 +14,8 @@ enum DirectSessionEvent: Sendable {
     case streamUpdate(AgentStreamEvent)
     /// 消息已就绪，可用于追加和持久化。
     case messageReady(Message)
+    /// 代理的一轮结束或中途停下，按发生的顺序包含它说的话和执行的步骤。
+    case turnReady([Message])
     /// 退出时的 AI 上下文摘要。
     case contextSummaryReady(String)
     /// 错误信息。
@@ -161,11 +163,7 @@ final class DirectSessionCoordinator {
             do {
                 try await session.sendPrompt(trimmed)
                 guard !Task.isCancelled else { return }
-                _ = self.emitAssistantMessageIfNeeded(
-                    source: source,
-                    fallbackContent: "Done",
-                    allowEmptyContent: true
-                )
+                self.emit(self.takeTurn(source: source, fallback: "Done"))
                 self.markExecuting(false)
                 self.directPromptTask = nil
             } catch {
@@ -178,30 +176,21 @@ final class DirectSessionCoordinator {
                     return
                 }
 
-                if self.emitAssistantMessageIfNeeded(source: source) {
-                    self.markExecuting(false)
-                    self.directPromptTask = nil
-
-                    if case ACPConnectionError.disconnected = error {
-                        await self.disconnect()
-                    }
-                    return
+                let isDisconnected = if case ACPConnectionError.disconnected = error { true } else { false }
+                let turn = self.takeTurn(source: source, unfinished: isDisconnected ? .connectionLost : nil)
+                self.emit(turn)
+                // 说到一半断线时，断开的提示已经说明了原因
+                if !isDisconnected || !turn.contains(where: { $0.role == .assistant }) {
+                    self.eventContinuation.yield(.messageReady(Message(
+                        role: .assistant,
+                        content: "Error: \(error.localizedDescription)",
+                        source: source
+                    )))
                 }
-
-                self.state.accumulatedEvents = []
                 self.markExecuting(false)
                 self.directPromptTask = nil
 
-                let errorMsg = Message(
-                    role: .assistant,
-                    content: "Error: \(error.localizedDescription)",
-                    source: source
-                )
-                self.eventContinuation.yield(.messageReady(errorMsg))
-
-                if case ACPConnectionError.disconnected = error {
-                    await self.disconnect()
-                }
+                if isDisconnected { await self.disconnect() }
             }
         }
     }
@@ -221,6 +210,7 @@ final class DirectSessionCoordinator {
         guard canCancel else { return }
         directPromptTask?.cancel()
         directPromptTask = nil
+        emit(takeUnfinishedTurn())
         state.accumulatedEvents = []
         markExecuting(false)
 
@@ -238,6 +228,8 @@ final class DirectSessionCoordinator {
         let sessionToken = state.currentSessionToken
         let agentName = agent.name
 
+        let unfinished = takeUnfinishedTurn()
+        emit(unfinished)
         transitionLifecycle(to: .disconnecting)
         directPromptTask?.cancel()
         directPromptTask = nil
@@ -249,7 +241,7 @@ final class DirectSessionCoordinator {
         }
 
         // 构建上下文摘要
-        let summary = buildContextSummary(agentName: agentName, messages: messages)
+        let summary = buildContextSummary(agentName: agentName, messages: messages + unfinished)
         if let summary {
             eventContinuation.yield(.contextSummaryReady(summary))
         }
@@ -269,13 +261,22 @@ final class DirectSessionCoordinator {
     private func buildContextSummary(agentName: String, messages: [Message]) -> String? {
         let directMessages = messages
             .dropFirst(state.directModeStartMessageCount)
-            .filter { if case .directAgent = $0.source { return true }; return false }
+            .filter { message in
+                guard message.role == .user || message.role == .assistant, case .directAgent = message.source else { return false }
+                return true
+            }
         guard !directMessages.isEmpty else { return nil }
 
-        let summary = directMessages.prefix(20).map { message in
-            let role = message.role == .user ? "User" : agentName
-            let content = message.content.prefix(200)
-            return "- \(role): \(content)"
+        // 代理一轮里可能分几次说话，合在一起算一条
+        let turns = directMessages.reduce(into: [(role: Message.MessageRole, content: String)]()) { turns, message in
+            if message.role == .assistant, turns.last?.role == .assistant {
+                turns[turns.count - 1].content += " " + message.content
+            } else {
+                turns.append((message.role, message.content))
+            }
+        }
+        let summary = turns.prefix(20).map { turn in
+            "- \(turn.role == .user ? "User" : agentName): \(turn.content.prefix(200))"
         }.joined(separator: "\n")
 
         return "[Context] Direct session with \(agentName):\n\(summary)"
@@ -575,6 +576,7 @@ final class DirectSessionCoordinator {
                 if self.suppressedDisconnectSessionIDs.remove(sessionID) != nil {
                     return
                 }
+                self.emit(self.takeUnfinishedTurn(as: .connectionLost))
                 await self.disconnect()
             }
         }
@@ -604,7 +606,7 @@ final class DirectSessionCoordinator {
             return
         }
         guard let event = AgentStreamEvent.from(update) else { return }
-        state.accumulatedEvents.append(event)
+        state.accumulatedEvents.merge(event)
         eventContinuation.yield(.streamUpdate(event))
     }
 
@@ -618,44 +620,20 @@ final class DirectSessionCoordinator {
         suppressedDisconnectSessionIDs.insert(sessionIdentity(session))
     }
 
-    /// 将当前累计的流式输出整理成 assistant 消息。
-    @discardableResult
-    private func emitAssistantMessageIfNeeded(
-        source: MessageSource,
-        fallbackContent: String? = nil,
-        allowEmptyContent: Bool = false
-    ) -> Bool {
-        let thinkingText = state.accumulatedEvents.compactMap { event -> String? in
-            if case .thinking(let text) = event { return text }
-            return nil
-        }.joined()
+    /// 取出这一轮到目前为止的内容，整理成聊天里的消息。
+    private func takeTurn(source: MessageSource, fallback: String? = nil, unfinished: ToolOutcome.Status? = nil) -> [Message] {
+        defer { state.accumulatedEvents = [] }
+        return state.accumulatedEvents.messages(source: source, fallback: fallback, unfinished: unfinished)
+    }
 
-        let streamedText = state.accumulatedEvents.compactMap { event -> String? in
-            if case .text(let text) = event { return text }
-            return nil
-        }.joined()
+    /// 取出中途停下的这一轮。没有在执行时为空。
+    /// 事件没有人接收时（正在关闭聊天），由调用方保存。
+    func takeUnfinishedTurn(as status: ToolOutcome.Status = .cancelled) -> [Message] {
+        guard canCancel, let agent = state.activeAgent else { return [] }
+        return takeTurn(source: .directAgent(agentName: agent.name), unfinished: status)
+    }
 
-        let content: String
-        if !streamedText.isEmpty {
-            content = streamedText
-        } else if let fallbackContent {
-            content = fallbackContent
-        } else {
-            content = ""
-        }
-
-        guard allowEmptyContent || !content.isEmpty || !thinkingText.isEmpty else {
-            return false
-        }
-
-        let assistantMsg = Message(
-            role: .assistant,
-            content: content,
-            reasoningContent: thinkingText.isEmpty ? nil : thinkingText,
-            source: source
-        )
-        eventContinuation.yield(.messageReady(assistantMsg))
-        state.accumulatedEvents = []
-        return true
+    private func emit(_ turn: [Message]) {
+        if !turn.isEmpty { eventContinuation.yield(.turnReady(turn)) }
     }
 }

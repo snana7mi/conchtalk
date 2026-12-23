@@ -2,13 +2,12 @@
 import Foundation
 import NIOCore
 import NIOSSH
-import os
 
 /// HostKeyVerifier：
 /// 把「读当前记录」和「用户点头之后的比较写入」拆开。
 /// 首次连接不再静默信任；密钥变化时带着旧指纹和新指纹去确认。
 nonisolated enum HostKeyVerifier {
-    /// 根据当前准入决定能不能继续握手。用户拒绝或没有确认器时不写盘。
+    /// 根据当前准入决定能不能信任这枚密钥。用户拒绝、任务取消或没有确认器时不写盘。
     static func verify(
         store: KnownHostsStore,
         prompter: (any HostKeyPrompting)?,
@@ -27,6 +26,7 @@ nonisolated enum HostKeyVerifier {
                 }
                 let prompt = HostKeyPrompt(id: UUID(), host: host, port: port, admission: admission)
                 let decision = await prompter.decide(prompt)
+                try Task.checkCancellation()
                 guard decision == .accept else {
                     throw rejectedError(admission, host: host)
                 }
@@ -75,62 +75,30 @@ nonisolated enum HostKeyVerifier {
     }
 }
 
-/// ConfirmingHostKeyValidator：
-/// 在 NIO 的主机密钥回调里挂起，等 `HostKeyVerifier` 完成确认后再兑现 promise。
-nonisolated final class ConfirmingHostKeyValidator: NIOSSHClientServerAuthenticationDelegate, @unchecked Sendable {
+/// KnownHostKeyValidator：
+/// 在 NIO 的主机密钥回调里只比对已保存的指纹，不在握手中等用户。
+/// 未知或变化的密钥让握手立即失败，由 `NIOSSHClient` 断开后再请用户确认。
+nonisolated final class KnownHostKeyValidator: NIOSSHClientServerAuthenticationDelegate, Sendable {
     private let store: KnownHostsStore
     private let host: String
     private let port: Int
-    private let prompter: (any HostKeyPrompting)?
 
-    init(store: KnownHostsStore, host: String, port: Int, prompter: (any HostKeyPrompting)?) {
+    init(store: KnownHostsStore, host: String, port: Int) {
         self.store = store
         self.host = host
         self.port = port
-        self.prompter = prompter
     }
 
     func validateHostKey(hostKey: NIOSSHPublicKey, validationCompletePromise: EventLoopPromise<Void>) {
         let fingerprint = KnownHostsStore.fingerprint(of: hostKey)
-        let store = self.store
-        let host = self.host
-        let port = self.port
-        let prompter = self.prompter
-        let once = OSAllocatedUnfairLock(initialState: false)
-
-        Task {
-            do {
-                try await HostKeyVerifier.verify(
-                    store: store,
-                    prompter: prompter,
-                    host: host,
-                    port: port,
-                    fingerprint: fingerprint
-                )
-                Self.complete(once, promise: validationCompletePromise, result: .success(()))
-            } catch {
-                Self.complete(once, promise: validationCompletePromise, result: .failure(error))
-            }
-        }
-    }
-
-    /// promise 只能完成一次；取消和确认撞在一起时丢掉后一次。
-    private static func complete(
-        _ once: OSAllocatedUnfairLock<Bool>,
-        promise: EventLoopPromise<Void>,
-        result: Result<Void, Error>
-    ) {
-        let first = once.withLock { done -> Bool in
-            if done { return false }
-            done = true
-            return true
-        }
-        guard first else { return }
-        switch result {
-        case .success:
-            promise.succeed(())
-        case .failure(let error):
-            promise.fail(error)
+        validationCompletePromise.completeWithTask { [store, host, port] in
+            try await HostKeyVerifier.verify(
+                store: store,
+                prompter: nil,
+                host: host,
+                port: port,
+                fingerprint: fingerprint
+            )
         }
     }
 }

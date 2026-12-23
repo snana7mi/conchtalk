@@ -30,6 +30,8 @@ nonisolated struct IntegrationTestConfig: Sendable, Codable {
     let aiBaseURL: String
     let aiModel: String
     let aiAPIKey: String
+    /// `APIFormat` 的原始值，例如 `openai`（默认）、`openai-responses`、`anthropic`。
+    let aiAPIFormat: String?
 
     // MARK: - 加载
 
@@ -106,7 +108,8 @@ nonisolated struct IntegrationTestConfig: Sendable, Codable {
             password: password,
             aiBaseURL: aiBaseURL,
             aiModel: aiModel,
-            aiAPIKey: aiAPIKey
+            aiAPIKey: aiAPIKey,
+            aiAPIFormat: env["CT_TEST_AI_API_FORMAT"]
         )
     }
 
@@ -152,7 +155,7 @@ nonisolated struct IntegrationTestConfig: Sendable, Codable {
         let defaults = UserDefaults.standard
         defaults.set(aiBaseURL, forKey: "aiEndpointURL")
         defaults.set(aiModel, forKey: "aiModelName")
-        defaults.set("openai", forKey: "aiAPIFormat")
+        defaults.set(aiAPIFormat ?? "openai", forKey: "aiAPIFormat")
 
         // 写入 API Key 到 MockKeychainService
         try? keychainService.saveAPIKey(aiAPIKey)
@@ -171,6 +174,7 @@ nonisolated struct IntegrationTestConfig: Sendable, Codable {
         defaults.removeObject(forKey: "aiEndpointURL")
         defaults.removeObject(forKey: "aiModelName")
         defaults.removeObject(forKey: "aiAPIFormat")
+        defaults.removeObject(forKey: "aiThinkingLevel")
     }
 
     /// 创建并连接 SSH，同时返回 NIOSSHClient 和底层 Citadel SSHClient。

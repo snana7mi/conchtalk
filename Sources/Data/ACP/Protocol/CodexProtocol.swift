@@ -165,7 +165,7 @@ nonisolated struct CodexItemWrapper: Decodable, Sendable {
 }
 
 /// CodexItem：Codex 流式通知中的 item。
-nonisolated struct CodexItem: Decodable, Sendable {
+nonisolated struct CodexItem: Sendable {
     let type: String
     let id: String?
     let text: String?
@@ -174,6 +174,73 @@ nonisolated struct CodexItem: Decodable, Sendable {
     let query: String?
     let aggregatedOutput: String?
     let content: [CodexItemContent]?
+    /// inProgress / completed / failed / declined。
+    var status: String? = nil
+    var exitCode: Int? = nil
+    var durationMs: Double? = nil
+    /// fileChange 改动的文件。
+    var changes: [CodexFileChange]? = nil
+    /// mcpToolCall 的服务、工具、参数和结果。
+    var server: String? = nil
+    var tool: String? = nil
+    var arguments: AnyCodableJSON? = nil
+    var result: CodexToolResult? = nil
+    var error: CodexToolError? = nil
+}
+
+nonisolated extension CodexItem: Decodable {
+    private enum CodingKeys: String, CodingKey {
+        case type, id, text, phase, command, query, aggregatedOutput, content
+        case status, exitCode, durationMs, changes, server, tool, arguments, result, error
+    }
+
+    /// 同名字段在不同类型的 item 里结构不一样（例如 imageGeneration 的 `result` 是字符串）。
+    /// 对不上时只丢掉这个字段，不能因此丢掉整个 item。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        func value<T: Decodable>(_ key: CodingKeys) -> T? { try? container.decode(T.self, forKey: key) }
+        type = try container.decode(String.self, forKey: .type)
+        id = value(.id)
+        text = value(.text)
+        phase = value(.phase)
+        command = value(.command)
+        query = value(.query)
+        aggregatedOutput = value(.aggregatedOutput)
+        content = value(.content)
+        status = value(.status)
+        exitCode = value(.exitCode)
+        durationMs = value(.durationMs)
+        changes = value(.changes)
+        server = value(.server)
+        tool = value(.tool)
+        arguments = value(.arguments)
+        result = value(.result)
+        error = value(.error)
+    }
+}
+
+nonisolated struct CodexToolResult: Decodable, Sendable {
+    let content: [CodexItemContent]?
+
+    var text: String? {
+        let texts = content?.compactMap(\.text) ?? []
+        return texts.isEmpty ? nil : texts.joined(separator: "\n")
+    }
+}
+
+nonisolated struct CodexToolError: Decodable, Sendable {
+    let message: String?
+}
+
+/// CodexFileChange：一个文件的改动。修改时 `diff` 是 unified diff，新建和删除时是文件内容。
+nonisolated struct CodexFileChange: Decodable, Sendable {
+    let path: String
+    let diff: String?
+    let kind: Kind?
+
+    struct Kind: Decodable, Sendable {
+        let type: String?
+    }
 }
 
 nonisolated struct CodexItemContent: Decodable, Sendable {

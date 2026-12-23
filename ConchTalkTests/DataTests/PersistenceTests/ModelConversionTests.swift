@@ -217,30 +217,3 @@ struct SSHKeyModelConversionTests {
         #expect(model.sourceRaw == "imported")
     }
 }
-
-// MARK: - MemoryModel
-
-@Suite("MemoryModel Conversion")
-struct MemoryModelConversionTests {
-
-    @Test("memory round-trip")
-    func memoryRoundTrip() {
-        let serverID = UUID()
-        let original = TestFixtures.makeMemory(serverID: serverID, content: "Server runs Ubuntu 24.04")
-        let model = MemoryModel.fromDomain(original)
-        let restored = model.toDomain()
-
-        #expect(restored.id == original.id)
-        #expect(restored.serverID == original.serverID)
-        #expect(restored.content == original.content)
-    }
-
-    @Test("memory model stores serverID correctly")
-    func memoryModelServerIDField() {
-        let serverID = UUID()
-        let memory = TestFixtures.makeMemory(serverID: serverID)
-        let model = MemoryModel.fromDomain(memory)
-
-        #expect(model.serverID == serverID)
-    }
-}

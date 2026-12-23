@@ -15,12 +15,12 @@ struct WebFetchToolSafetyTests {
             let sut = WebFetchTool()
             let mock = MockSSHClient()
             await #expect(throws: ToolError.self) {
-                _ = try await sut.executeStreaming(
+                _ = try await sut.execute(
                     arguments: ["url": url, "explanation": "test"],
                     sshClient: mock
                 )
             }
-            // 拦截发生在构建流之前 -> 远端 curl 不执行
+            // 拦截发生在执行之前 -> 远端 curl 不执行
             #expect(mock.executedCommands.isEmpty)
         }
 
@@ -76,17 +76,26 @@ struct WebFetchToolSafetyTests {
             ]
 
             // 公网 IP 字面量（1.1.1.1）无需 DNS，判定确定为公网
-            let stream = try await sut.executeStreaming(
+            let result = try await sut.execute(
                 arguments: ["url": "https://1.1.1.1/", "explanation": "test"],
                 sshClient: mock
             )
-            var last = ""
-            if let stream {
-                for try await chunk in stream { last = chunk }
-            }
 
             #expect(!mock.executedCommands.isEmpty)
-            #expect(last.contains("hello"))
+            // 抓取过程中的进度提示不进入结果
+            #expect(result.output == "URL: https://1.1.1.1/\nContent-Type: text/plain\nFormat: markdown\n---\nhello")
+        }
+
+        @Test("HTTP 错误按失败处理")
+        func httpErrorIsAFailure() async throws {
+            let mock = MockSSHClient()
+            mock.executeResults = ["none", "/tmp/conchtalk_wf.test\n404\ntext/html", ""]
+            let result = try await WebFetchTool().execute(
+                arguments: ["url": "https://1.1.1.1/missing", "explanation": "test"],
+                sshClient: mock
+            )
+            #expect(!result.isSuccess)
+            #expect(result.output.contains("404"))
         }
 
         @Test("validateSafety 对公网与非公网 URL 均返回 .safe（拦截在执行期）")
@@ -101,7 +110,7 @@ struct WebFetchToolSafetyTests {
             let sut = WebFetchTool()
             let mock = MockSSHClient()
             await #expect(throws: ToolError.self) {
-                _ = try await sut.executeStreaming(
+                _ = try await sut.execute(
                     arguments: ["url": url, "explanation": "test"],
                     sshClient: mock
                 )

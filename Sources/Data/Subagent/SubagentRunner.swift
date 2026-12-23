@@ -130,13 +130,14 @@ nonisolated final class SubagentRunner: SubagentRunning, @unchecked Sendable {
                 conversationHistory: [],
                 serverContext: serverContext
             )
-            let outcome = messages.last(where: { $0.role == .assistant })?.content ?? ""
+            // 中途说的话也是 assistant 消息，只有最后一条才是结论
+            let conclusion = messages.last.flatMap { $0.role == .assistant ? $0.content : nil }
             return SubagentResult(
                 subagentName: def.name,
                 task: task.prompt,
-                outcome: outcome,
-                succeeded: true,
-                errorSummary: nil
+                outcome: conclusion ?? "",
+                succeeded: conclusion != nil,
+                errorSummary: conclusion == nil ? "Stopped before reaching a conclusion." : nil
             )
         } catch {
             return SubagentResult(
@@ -149,11 +150,12 @@ nonisolated final class SubagentRunner: SubagentRunning, @unchecked Sendable {
         }
     }
 
-    /// 只属于主 agentic loop 的工具：子 agent 不能再派生子 agent，也不能直接向用户提问或更新用户可见的计划。
+    /// 只属于主 agentic loop 的工具：子 agent 不能再派生子 agent，也不能直接向用户提问、更新用户可见的计划或改动记忆。
     nonisolated static let mainLoopOnlyTools: Set<String> = [
         DispatchSubagentTool.toolName,
         AskUserTool.toolName,
         UpdatePlanTool.toolName,
+        MemoryWriteTool.toolName,
     ]
 
     /// 构建受限工具注册表：按白名单过滤；空白名单继承父工具；永远剔除主循环专属工具（嵌套防护 / 用户交互）。

@@ -8,7 +8,7 @@ import Foundation
 /// - 工具调用缓冲到 `message_stop` 再统一产出，以便结合 `stop_reason` 判断是否被 max_tokens 截断。
 /// - 被截断的工具调用标记 `truncatedByMaxTokens`，由执行层反馈给模型而不是报 JSON 解码错误。
 /// 纯值类型、无 I/O，便于单元测试。
-nonisolated struct AnthropicStreamParser {
+nonisolated struct AnthropicStreamParser: StreamResponseParser {
 
     /// 本次请求的 max_tokens，用于生成截断提示。
     let maxTokens: Int?
@@ -23,6 +23,8 @@ nonisolated struct AnthropicStreamParser {
     private(set) var stopReason: String?
     private var usage = StreamingTokenUsage()
     private(set) var isFinished = false
+    /// 有的兼容端点给出 stop_reason 后不再发 message_stop。
+    var isComplete: Bool { isFinished || stopReason != nil }
 
     init(maxTokens: Int? = nil) {
         self.maxTokens = maxTokens
@@ -31,7 +33,8 @@ nonisolated struct AnthropicStreamParser {
     /// 处理一条 SSE 事件，返回需要立即产出的 delta。
     mutating func handle(event: String?, json: [String: Any]) -> [StreamingDelta] {
         guard !isFinished else { return [] }
-        switch event {
+        // 部分兼容端点不发 event: 行，退回 data 中的 type 字段
+        switch event ?? json["type"] as? String {
         case "message_start":
             if let message = json["message"] as? [String: Any] {
                 messageID = message["id"] as? String
@@ -100,7 +103,7 @@ nonisolated struct AnthropicStreamParser {
                 thinkingBlocks.append(block)
             }
             if blockTypes[index] == "tool_use", let block = toolBlocks.removeValue(forKey: index) {
-                toolCalls.append(Self.makeToolCall(id: block.id, name: block.name, json: block.json))
+                toolCalls.append(ToolCall(id: block.id, name: block.name, arguments: block.json))
             }
             blockTypes.removeValue(forKey: index)
             return []
@@ -120,13 +123,7 @@ nonisolated struct AnthropicStreamParser {
 
         case "error":
             isFinished = true
-            let message: String
-            if let errorObj = json["error"] as? [String: Any], let msg = errorObj["message"] as? String {
-                message = msg
-            } else {
-                message = "Unknown Anthropic stream error"
-            }
-            return [.error(AIServiceError.apiError(statusCode: 0, message: message))]
+            return [.error(AIServiceError(streamEvent: json))]
 
         default:
             return []
@@ -141,7 +138,7 @@ nonisolated struct AnthropicStreamParser {
         // 未收到 content_block_stop 的残留块（流被截断）也按截断处理
         for index in toolBlocks.keys.sorted() {
             if let block = toolBlocks[index] {
-                toolCalls.append(Self.makeToolCall(id: block.id, name: block.name, json: block.json))
+                toolCalls.append(ToolCall(id: block.id, name: block.name, arguments: block.json))
             }
         }
         toolBlocks.removeAll()
@@ -166,6 +163,8 @@ nonisolated struct AnthropicStreamParser {
 
         if toolCalls.isEmpty && hitOutputLimit {
             deltas.append(.content(Self.truncationNotice(maxTokens: maxTokens, hadText: producedText)))
+        } else if toolCalls.isEmpty, !producedText, stopReason == "refusal" {
+            deltas.append(.content(Self.refusalNotice))
         }
         deltas.append(.done)
         return deltas
@@ -176,18 +175,5 @@ nonisolated struct AnthropicStreamParser {
         let limit = maxTokens.map { " (\($0) tokens)" } ?? ""
         let prefix = hadText ? "\n\n" : ""
         return prefix + "[Reply cut off: the model reached its max output token limit\(limit). Send “continue” to let it finish, or raise Max Output Tokens in Settings.]"
-    }
-
-    private static func makeToolCall(id: String, name: String, json: String) -> ToolCall {
-        // 无参数工具：Anthropic 可能不发送任何 input_json_delta，视为空对象
-        let argsData = (json.isEmpty ? "{}" : json).data(using: .utf8) ?? Data()
-        let explanation: String
-        if let args = try? JSONSerialization.jsonObject(with: argsData) as? [String: Any],
-           let expl = args["explanation"] as? String {
-            explanation = expl
-        } else {
-            explanation = name
-        }
-        return ToolCall(id: id, toolName: name, argumentsJSON: argsData, explanation: explanation)
     }
 }

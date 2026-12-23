@@ -103,14 +103,6 @@ private final class ScriptedSSHAIService: AIServiceProtocol, @unchecked Sendable
         }
     }
 
-    func generateMemorySummary(
-        recentMessages: [Message],
-        existingConversationMemory: String?,
-        existingServerMemory: String?,
-        existingGlobalMemory: String?
-    ) async throws -> MemorySummaryResult {
-        MemorySummaryResult(conversationMemory: nil, serverMemory: nil, globalMemory: nil)
-    }
 
-    func sendSimpleMessage(_ prompt: String) async throws -> String { "" }
+    func sendSimpleMessage(_ prompt: String, maxTokens: Int) async throws -> String { "" }
 }

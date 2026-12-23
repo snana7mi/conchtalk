@@ -12,12 +12,20 @@ enum StreamingDelta: Sendable {
     case toolCall(ToolCall)
     /// 流正常结束。
     case done
-    /// 上下文正在压缩中（旧消息折叠为摘要）。
-    case contextCompressing
+    /// 请求失败或中途断开，正在从头重试。之前收到的内容作废。
+    case retrying
     /// 本次请求的 token 用量（含提示缓存读写），仅在服务端返回 usage 时产出。
     case usage(StreamingTokenUsage)
     /// 流中断或处理失败。
     case error(Error)
+
+    /// 是否是模型产出的内容。
+    nonisolated var isOutput: Bool {
+        switch self {
+        case .reasoning, .content, .toolCall: true
+        case .done, .retrying, .usage, .error: false
+        }
+    }
 }
 
 /// StreamingTokenUsage：流式请求的 token 用量。

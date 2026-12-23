@@ -3,8 +3,7 @@ import Foundation
 import SwiftData
 
 /// MemoryEntryModel：
-/// 细粒度记忆条目持久化模型，每条记录对应一个从对话中提取的事实或实体。
-/// 通过 serverID 关联服务器，支持按标签和实体检索。
+/// 长期记忆里的一条事实，通过 serverID 关联服务器。
 @Model
 final class MemoryEntryModel {
     @Attribute(.unique) var id: UUID
@@ -12,13 +11,12 @@ final class MemoryEntryModel {
     var serverID: UUID
     /// 记忆内容文本。
     var content: String
-    /// 标签列表，用于分类检索。
+    /// 1.1.0 用来检索的标签和实体，现在不再检索。留着是为了不改动已有数据库的结构，`tags` 改作 `isUnwanted` 的存放处。
     var tags: [String]
-    /// 提及的实体（人名、服务名、路径等）。
     var entities: [String]
     /// 创建时间。
     var createdAt: Date
-    /// 来源描述（如 "conversation"、"user_input" 等）。
+    /// `MemoryEntry.Source`。1.1.0 写入的是别的值，都算自动整理的。
     var source: String
 
     var modifiedAt: Date = Date()
@@ -28,19 +26,25 @@ final class MemoryEntryModel {
         id: UUID = UUID(),
         serverID: UUID,
         content: String,
-        tags: [String] = [],
-        entities: [String] = [],
-        createdAt: Date = Date(),
-        source: String = "conversation"
+        createdAt: Date,
+        source: String
     ) {
         self.id = id
         self.serverID = serverID
         self.content = content
-        self.tags = tags
-        self.entities = entities
+        self.tags = []
+        self.entities = []
         self.createdAt = createdAt
         self.source = source
     }
+
+    /// 用户删掉的内容。那段对话里可能还说到它，自动整理时不能再记回来。
+    var isUnwanted: Bool {
+        get { tags == [Self.unwantedTag] }
+        set { tags = newValue ? [Self.unwantedTag] : [] }
+    }
+
+    private static let unwantedTag = "deleted-by-user"
 
     /// 转换为领域层 `MemoryEntry` 实体。
     func toDomain() -> MemoryEntry {
@@ -48,10 +52,8 @@ final class MemoryEntryModel {
             id: id,
             serverID: serverID,
             content: content,
-            tags: tags,
-            entities: entities,
             createdAt: createdAt,
-            source: source
+            source: MemoryEntry.Source(rawValue: source) ?? .learned
         )
     }
 
@@ -61,10 +63,8 @@ final class MemoryEntryModel {
             id: entry.id,
             serverID: entry.serverID,
             content: entry.content,
-            tags: entry.tags,
-            entities: entry.entities,
             createdAt: entry.createdAt,
-            source: entry.source
+            source: entry.source.rawValue
         )
     }
 }

@@ -17,24 +17,35 @@ nonisolated enum ClaudeCodeMessageTranslator {
             return .agentMessageChunk(.text(TextContent(text: text)))
         case .thinking(let text):
             return .agentThoughtChunk(.text(TextContent(text: text)))
+        case .toolUse(_, "TodoWrite", let input):
+            return .plan(todoPlan(input))
         case .toolUse(let id, let name, let input):
-            let inputStr = input.map { "\($0.key): \($0.value.stringValue ?? String(describing: $0.value))" }
-                .joined(separator: ", ")
-            let kind = toolKind(for: name)
             return .toolCall(ToolCallUpdate(
                 toolCallId: id,
                 status: .inProgress,
-                title: "\(name): \(String(inputStr.prefix(100)))",
-                kind: kind
+                title: input["description"]?.stringValue ?? name,
+                kind: toolKind(for: name),
+                rawInput: AnyCodable(AnyCodableJSON.object(input).plainValue),
+                _meta: [AgentToolStep.toolNameKey: AnyCodable(name)]
             ))
         }
+    }
+
+    /// Claude Code 用 TodoWrite 工具维护计划，按计划清单显示。
+    private static func todoPlan(_ input: [String: AnyCodableJSON]) -> Plan {
+        guard case .array(let todos) = input["todos"] else { return Plan(entries: []) }
+        return Plan(entries: todos.compactMap { todo in
+            guard case .object(let fields) = todo, let content = fields["content"]?.stringValue else { return nil }
+            let status = fields["status"]?.stringValue.flatMap(PlanEntryStatus.init(rawValue:)) ?? .pending
+            return PlanEntry(content: content, priority: .medium, status: status)
+        })
     }
 
     /// 将 user 消息中的 tool_result 翻译为 SessionUpdate。
     static func translateToolResult(_ result: ClaudeToolResultContent) -> SessionUpdate {
         .toolCallUpdate(ToolCallUpdateDetails(
             toolCallId: result.toolUseId ?? "unknown",
-            status: .completed,
+            status: result.isError ? .failed : .completed,
             content: result.content.map { [.content(.text(TextContent(text: $0)))] }
         ))
     }

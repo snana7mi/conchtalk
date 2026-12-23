@@ -15,18 +15,23 @@ private struct StreamingMessageBubbleView: View {
     let viewModel: ChatViewModel
     let agentType: AgentType?
     let presentationState: DirectModePresentationState
+    let showsAvatar: Bool
+    let onOpenStep: (ToolStep) -> Void
 
     var body: some View {
         MessageBubbleView(
             message: message,
             liveContentText: viewModel.activeContentText.isEmpty ? nil : viewModel.activeContentText,
-            liveToolOutput: viewModel.liveToolOutput,
+            activeSteps: viewModel.activeSteps,
+            isRetrying: viewModel.isRetrying,
             agentStreamEvents: viewModel.agentStreamEvents,
             isAgentExecuting: viewModel.isAgentExecuting,
             serverIconImage: viewModel.serverIconImage,
             agentType: agentType,
             modeColors: presentationState.modeColors,
-            presentationState: presentationState
+            presentationState: presentationState,
+            showsAvatar: showsAvatar,
+            onOpenStep: onOpenStep
         )
     }
 }
@@ -256,6 +261,8 @@ struct ChatMessageListView: View {
     @Binding var isNearBottom: Bool
     /// 点击服务器头像时的回调
     var onServerAvatarTap: (() -> Void)? = nil
+    /// 点击「已记住几条」时的回调
+    var onShowMemory: () -> Void = {}
 
     private static let bubbleRetractDuration: Double = 0.2
     private static let bubbleBurstDuration: TimeInterval = BubblePullInteraction.membraneBurstDuration
@@ -270,6 +277,10 @@ struct ChatMessageListView: View {
     @State private var bubbleLiveOverscroll: CGFloat = 0
     /// 键盘显示期间禁用底部 clear-context 手势，避免收键盘时误触发。
     @State private var isKeyboardVisible: Bool = false
+    /// 正在查看详情的工具步骤。放在列表上，新消息让那一行滚出屏幕时详情不会跟着关闭。
+    @State private var openedStep: ToolStep?
+    /// 打开聊天后是否已经滚到最新消息。
+    @State private var hasOpened = false
     /// 使用 ScrollPosition 精确控制滚动锚点，避免 defaultScrollAnchor 在键盘弹出时导致布局跳变。
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
 
@@ -281,26 +292,34 @@ struct ChatMessageListView: View {
                     ProgressView()
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 8)
-                        .onAppear {
-                            Task { await viewModel.loadOlderMessages() }
+                        .task(id: canLoadOlder) {
+                            if canLoadOlder { await loadOlderMessages() }
                         }
                 }
                 ForEach(viewModel.displayMessages) { message in
                     if message.systemMessageType == .contextBreak {
-                        ContextBreakView(timestamp: message.timestamp)
+                        ContextBreakView(
+                            timestamp: message.timestamp,
+                            learningResult: viewModel.learningResults[message.id] ?? .nothingNew,
+                            onShowMemory: onShowMemory,
+                            onRetryLearning: { Task { await viewModel.learn(beforeBreak: message.id) } }
+                        )
                             .id(message.id)
                     } else {
                         let isBeforeBreak = viewModel.messageIDsBeforeBreak.contains(message.id)
 
                         if !message.isLoading,
                            let reasoning = message.reasoningContent, !reasoning.isEmpty {
+                            let precedesStep = message.toolCall != nil
                             HStack {
                                 ThinkingBubbleView(
                                     reasoningContent: reasoning,
-                                    isLiveStreaming: false
+                                    isLiveStreaming: false,
+                                    isCompact: precedesStep
                                 )
-                                Spacer(minLength: 60)
+                                Spacer(minLength: precedesStep ? 0 : 60)
                             }
+                            .padding(.leading, precedesStep ? 48 : 0)
                             .opacity(isBeforeBreak ? 0.6 : 1.0)
                             .id("thinking-\(message.id)")
                         }
@@ -315,7 +334,9 @@ struct ChatMessageListView: View {
                                 message: message,
                                 viewModel: viewModel,
                                 agentType: viewModel.directModePresentation.chatMode.agentType,
-                                presentationState: viewModel.directModePresentation
+                                presentationState: viewModel.directModePresentation,
+                                showsAvatar: !viewModel.idsWithoutAvatar.contains(message.id),
+                                onOpenStep: { openedStep = $0 }
                             )
                             .opacity(isBeforeBreak ? 0.6 : 1.0)
                             .id(message.id)
@@ -327,6 +348,8 @@ struct ChatMessageListView: View {
                                 agentType: nil,
                                 modeColors: viewModel.directModePresentation.modeColors,
                                 presentationState: viewModel.directModePresentation,
+                                showsAvatar: !viewModel.idsWithoutAvatar.contains(message.id),
+                                onOpenStep: { openedStep = $0 },
                                 onServerAvatarTap: onServerAvatarTap,
                                 onAnswerQuestion: viewModel.answerableQuestionMessageID == message.id
                                     ? { answer in
@@ -353,6 +376,7 @@ struct ChatMessageListView: View {
                     }
                 }
             }
+            .scrollTargetLayout()
             .padding(.horizontal, Theme.screenPadding)
             .padding(.vertical, 8)
         }
@@ -403,15 +427,13 @@ struct ChatMessageListView: View {
                 // prepend 时不自动滚动，保持当前位置
                 return
             }
-            if oldCount == 0 {
-                // 首次加载：延迟一帧确保 LazyVStack 布局完成后再滚动
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(50))
-                    scrollPosition.scrollTo(edge: .bottom)
-                }
-            } else if isNearBottom {
+            // 首次加载由 openAtLatestMessage 处理
+            if oldCount > 0, isNearBottom {
                 scrollPosition.scrollTo(edge: .bottom)
             }
+        }
+        .task(id: viewModel.messages.isEmpty) {
+            if !viewModel.messages.isEmpty { await openAtLatestMessage() }
         }
         .onChange(of: viewModel.canTriggerContextBreak) { _, canTrigger in
             if !BubbleGestureReducer.gestureEnabled(
@@ -436,6 +458,10 @@ struct ChatMessageListView: View {
             default:
                 retractingProgress = nil
             }
+        }
+        .sheet(item: $openedStep) { step in
+            ToolStepDetailView(step: step)
+                .presentationDetents([.medium, .large])
         }
         .overlay {
             ScrollTriggerView(viewModel: viewModel, scrollPosition: $scrollPosition, isNearBottom: isNearBottom)
@@ -476,6 +502,29 @@ struct ChatMessageListView: View {
             }
         }
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: viewModel.directModePresentation)
+    }
+
+    /// 打开聊天时滚到最新消息。LazyVStack 边滚边算出各行的真实高度，滚一次到不了底，要多滚几次。
+    private func openAtLatestMessage() async {
+        for _ in 0..<5 {
+            try? await Task.sleep(for: .milliseconds(50))
+            guard !Task.isCancelled else { return }
+            if isDragging { break }
+            scrollPosition.scrollTo(edge: .bottom)
+        }
+        hasOpened = true
+    }
+
+    /// 刚打开时列表还在顶部，不算用户在往上翻。
+    private var canLoadOlder: Bool { hasOpened && !isNearBottom }
+
+    /// 加载更早的消息，加载后仍停在原来看到的那一条。
+    private func loadOlderMessages() async {
+        let first = viewModel.displayMessages.first?.id
+        await viewModel.loadOlderMessages()
+        if let first, viewModel.displayMessages.first?.id != first {
+            scrollPosition.scrollTo(id: first, anchor: .top)
+        }
     }
 
     private var bubbleDisplayState: BubbleGestureState {

@@ -1,5 +1,6 @@
 /// 文件说明：HealthCheckCoordinator，按 iOS 后台刷新的限制调度磁盘、负载和服务检查。
 import Foundation
+import os
 
 /// HealthCheckCoordinator：
 /// 每次系统唤醒最多检查一台到期的服务器，然后重新提交下一次请求。
@@ -72,15 +73,12 @@ final class HealthCheckCoordinator {
     }
 
     func handle(_ task: any HealthRefreshTask) async {
-        final class Flag: @unchecked Sendable {
-            var value = false
-        }
-        let expired = Flag()
-        task.setExpirationHandler { expired.value = true }
-        if !expired.value {
+        let expired = OSAllocatedUnfairLock(initialState: false)
+        task.setExpirationHandler { expired.withLock { $0 = true } }
+        if !expired.withLock({ $0 }) {
             _ = await runNextDue()
         }
-        task.setTaskCompleted(success: !expired.value)
+        task.setTaskCompleted(success: !expired.withLock { $0 })
         reschedule()
     }
 

@@ -162,6 +162,35 @@ struct SSHExecutionIntegrationTests {
         #expect(ContinuousClock.now - start < .seconds(10))
     }
 
+    /// 回归：计时进程曾经占着输出通道，让 AI 的每条命令都等满超时才返回。
+    @Test
+    func supervisedCommandReturnsAsSoonAsItFinishes() async throws {
+        let config = try #require(IntegrationTestConfig.load())
+        let client = try await config.connectSSH()
+        defer { Task { await client.disconnect() } }
+
+        let start = ContinuousClock.now
+        let output = try await client.execute(command: "sleep 0.2; echo done", timeout: 20, reclaimOnTimeout: true)
+        #expect(output == "done\n")
+        #expect(ContinuousClock.now - start < .seconds(5))
+    }
+
+    /// 受监督的命令超时后，远端进程被结束，连接还能继续用。
+    @Test
+    func supervisedTimeoutKeepsConnection() async throws {
+        let config = try #require(IntegrationTestConfig.load())
+        let client = try await config.connectSSH()
+        defer { Task { await client.disconnect() } }
+
+        let start = ContinuousClock.now
+        await #expect(throws: SSHError.timeout) {
+            try await client.execute(command: "sleep 4321", timeout: 2, reclaimOnTimeout: true)
+        }
+        #expect(ContinuousClock.now - start < .seconds(8))
+        let leftovers = try await client.execute(command: "ps -eo args | grep '^sleep 4321$' || true")
+        #expect(leftovers.isEmpty)
+    }
+
     /// 输出持续流动的命令超时后及时返回（checkCancellation 生效），且连接保持可用（watchdog 未触发）。
     @Test
     func executeTimeoutWithFlowingOutputCancelsPromptly() async throws {

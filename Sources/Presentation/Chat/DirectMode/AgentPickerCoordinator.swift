@@ -90,7 +90,7 @@ final class AgentPickerCoordinator {
     // MARK: - Agent 选择流程
 
     /// 请求展示 Agent 选择器，根据服务器能力探测结果决定展示方式。
-    func requestAgentPicker(preferredAgentType: String? = nil, cwd: String? = nil, directories: [String]? = nil, homePath: String? = nil) {
+    func requestAgentPicker(preferredAgentType: String? = nil, cwd: String? = nil) {
         // 防止多次并发调用（observer 在 async 间隙可能重复触发）
         guard !isPickerRequestInFlight else { return }
         isPickerRequestInFlight = true
@@ -98,13 +98,16 @@ final class AgentPickerCoordinator {
             defer { isPickerRequestInFlight = false }
 
             // 获取可用代理列表：通过 SSH 探测服务器能力
-            let agents: [AgentInfo]
             guard let client = sshManager.getClient(for: server.id) else {
                 taskCoordinator.resolveAgentConnection(for: serverID, with: .cancelled)
                 return
             }
-            let caps = await client.serverCapabilities
-            agents = caps.availableAgents
+            var agents = await client.serverCapabilities.availableAgents
+            if agents.isEmpty || preferredAgentType.map({ type in !agents.contains { $0.type.rawValue == type } }) == true {
+                // 可能是刚装好的，重新找一次
+                await sshManager.refreshCapabilities(for: server.id)
+                agents = await client.serverCapabilities.availableAgents
+            }
             guard !agents.isEmpty else {
                 onSystemMessage(
                     String(localized: "No coding agents available on this server", bundle: LanguageSettings.currentBundle),
@@ -167,12 +170,7 @@ final class AgentPickerCoordinator {
                 initialPath = await resolveHomeDirectory()
             }
             browserPath = initialPath
-            if let directories, !directories.isEmpty, homePath == initialPath {
-                // AI 预取的目录列表与当前路径一致，直接使用
-                browserEntries = directories
-            } else {
-                fetchDirectoryEntries(path: initialPath)
-            }
+            fetchDirectoryEntries(path: initialPath)
             showDirectoryBrowser = true
         }
     }

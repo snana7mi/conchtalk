@@ -49,15 +49,7 @@ struct ExecuteNaturalLanguageCommandUseCaseTests {
             }
         }
 
-        func generateMemorySummary(
-            recentMessages: [Message],
-            existingConversationMemory: String?,
-            existingServerMemory: String?,
-            existingGlobalMemory: String?
-        ) async throws -> MemorySummaryResult {
-            MemorySummaryResult(conversationMemory: nil, serverMemory: nil, globalMemory: nil)
-        }
-        func sendSimpleMessage(_ prompt: String) async throws -> String { "" }
+        func sendSimpleMessage(_ prompt: String, maxTokens: Int) async throws -> String { "" }
     }
 
     private actor Counter {
@@ -158,7 +150,7 @@ struct ExecuteNaturalLanguageCommandUseCaseTests {
         #expect(messages.count == 1)
         #expect(messages[0].role == .assistant)
         #expect(messages[0].content.isEmpty == false)
-        #expect(messages[0].content.contains("no visible reply"))
+        #expect(messages[0].content == AIResponseConsumer.emptyReplyText(hadReasoning: false))
     }
 
     // MARK: - 3. 安全工具自动执行
@@ -313,9 +305,7 @@ struct ExecuteNaturalLanguageCommandUseCaseTests {
         #expect(deniedMessages.count == 1)
         let feedbackCall = aiService.callHistory.last { $0.method == "sendToolResultStreaming" }
         #expect(feedbackCall?.history?.contains {
-            $0.role == .command
-                && $0.toolCall?.id == toolCall.id
-                && $0.toolOutput?.contains("DENIED") == true
+            $0.toolCall?.id == toolCall.id && $0.toolOutput?.contains("DENIED") == true
         } == true)
     }
 
@@ -376,11 +366,10 @@ struct ExecuteNaturalLanguageCommandUseCaseTests {
             serverContext: ""
         )
 
-        // 应包含关于未知工具的系统错误消息
-        let systemMessages = messages.filter { $0.role == .system }
-        #expect(systemMessages.count >= 1)
-        let unknownMsg = systemMessages.first { $0.content.contains("Unknown tool") }
-        #expect(unknownMsg != nil)
+        // 聊天里留下失败的这一步
+        let steps = messages.filter { $0.role == .command }
+        #expect(steps.count == 1)
+        #expect(steps.first?.toolCall?.outcome?.status == .failed)
         // 循环继续后应有 assistant 回复
         let assistantMessages = messages.filter { $0.role == .assistant }
         #expect(assistantMessages.count == 1)
@@ -671,32 +660,7 @@ struct ExecuteNaturalLanguageCommandUseCaseTests {
 
     // MARK: - 循环内压缩（问题 6a）
 
-    @Test("初始预算估算不重复读取已注入的记忆")
-    func initialBudgetDoesNotReloadMemory() async throws {
-        let aiService = MockAIService()
-        aiService.streamingResponses = [[.content("done"), .done]]
-        let useCase = ExecuteNaturalLanguageCommandUseCase(
-            aiService: aiService,
-            sshClient: MockSSHClient(),
-            toolRegistry: MockToolRegistry(),
-            serverID: UUID(),
-            permissionLevel: .standard
-        )
-        let memoryService = MockMemoryService()
-        useCase.contextBuilder = ContextBuilder(memoryContextProvider: memoryService)
-
-        _ = try await useCase.execute(
-            userMessage: "go",
-            conversationHistory: [],
-            serverContext: "server context\n\nremembered once"
-        )
-
-        #expect(await memoryService.buildMemoryContextCallCount == 0)
-    }
-
-    /// 构造带压缩依赖的用例：MockTool 每轮回大输出，注入小 maxContextTokens。
-    /// 注意：ToolExecutionResult.init 自带 8000 字符硬截断，单轮输出须 ≤ 8000 字符才能精确控制
-    /// token 数学，靠轮数累积把历史推过压缩阈值。
+    /// 构造带压缩依赖的用例：MockTool 每轮回大输出，注入小 maxContextTokens，靠轮数累积把历史推过压缩阈值。
     private func makeCompactingUseCase(
         toolOutputChars: Int,
         maxContextTokens: Int,
@@ -706,8 +670,10 @@ struct ExecuteNaturalLanguageCommandUseCaseTests {
         aiService.simpleMessageResult = "MID-TASK SUMMARY"  // ContextCompactor 的摘要返回
 
         // rounds 轮 toolCall + 最后一轮文本回复（分步赋值帮助字面量类型推断）
-        let toolCall = TestFixtures.makeToolCall(toolName: "mock_tool", arguments: [:])
-        var responses: [[StreamingDelta]] = (0..<rounds).map { _ in [.toolCall(toolCall), .done] }
+        // 每轮参数不同，否则会被当成原地打转
+        var responses: [[StreamingDelta]] = (0..<rounds).map { round in
+            [.toolCall(TestFixtures.makeToolCall(id: "call_\(round)", toolName: "mock_tool", arguments: ["round": round])), .done]
+        }
         responses.append([.content("done"), .done])
         aiService.streamingResponses = responses
 
@@ -725,29 +691,17 @@ struct ExecuteNaturalLanguageCommandUseCaseTests {
             serverID: UUID(),  // 压缩链路需要 serverID
             permissionLevel: .standard
         )
-        let memoryService = MockMemoryService()
-        let entryStore = MockMemoryEntryStore()
-        useCase.contextBuilder = ContextBuilder(memoryContextProvider: memoryService)
-        useCase.contextCompactor = ContextCompactor(
-            aiService: aiService,
-            retainService: RetainService(
-                aiService: aiService, memoryWriter: memoryService, entryStore: entryStore),
-            reflectService: ReflectService(
-                aiService: aiService, entryStore: entryStore,
-                memoryWriter: memoryService, memoryReader: memoryService)
-        )
+        useCase.contextCompactor = ContextCompactor(aiService: aiService, memoryService: nil)
         useCase.maxContextTokens = maxContextTokens
         return (useCase, aiService)
     }
 
     @Test("循环中段历史超限时触发压缩")
     func loopCompactsWhenHistoryGrowsMidTask() async throws {
-        // 每轮工具输出 7_900 ASCII 字符 ≈ 1_975 token（低于实体 8K 截断，数学精确）；
-        // 旧结果清理（ToolResultContextPolicy）后估算只计最近约 8~11 条完整输出 + 存根，
-        // 窗口 35_000，reserve 20_000 → 估算超过 15_000 后剩余预算 < 20k；
-        // 原始历史超过 recentTokenBudget(20k) 后压缩在循环中段真实触发并裁剪头部
+        // 每轮输出 7_900 个 ASCII 字符，约 1_975 token。窗口 20_000，要留出 5_000：
+        // 到第 8 轮空间就不够了，而最近 8 条结果不会被缩短，只能压缩
         let (useCase, aiService) = makeCompactingUseCase(
-            toolOutputChars: 7_900, maxContextTokens: 35_000, rounds: 15)
+            toolOutputChars: 7_900, maxContextTokens: 20_000, rounds: 15)
 
         var compressingEvents: [Bool] = []
         useCase.onContextCompressing = { compressingEvents.append($0) }
@@ -767,10 +721,50 @@ struct ExecuteNaturalLanguageCommandUseCaseTests {
         let compactedCall = toolResultCalls.first { call in
             call.history?.first?.systemMessageType == .aiContext
         }
-        #expect(compactedCall != nil)
+        // 用户的要求紧跟在摘要后面，原样保留
+        #expect(compactedCall?.history?.dropFirst().first?.content == "do heavy work")
+        // 腾出空间后任务继续，没有丢掉步骤
+        #expect(messages.count { $0.role == .command } == 15)
         // 任务仍正常收敛到文本回复
         #expect(messages.last?.role == .assistant)
         #expect(messages.last?.content == "done")
+    }
+
+    @Test("交接说明随聊天记录保存，下一条消息从它接着，不用再写一份")
+    func nextMessageContinuesFromNote() async throws {
+        let (useCase, aiService) = makeCompactingUseCase(toolOutputChars: 7_900, maxContextTokens: 20_000, rounds: 15)
+        let request = Message(role: .user, content: "do heavy work")
+        let recorded = try await useCase.execute(userMessage: request.content, conversationHistory: [], serverContext: "ctx")
+        let note = try #require(recorded.last { $0.isHandoffNote })
+        // 聊天记录按时间排序，说明仍然在它代替的步骤和留下的步骤之间
+        let stored = ([request] + recorded).sorted { $0.timestamp < $1.timestamp }
+        #expect(ExecuteNaturalLanguageCommandUseCase.currentContext(in: stored).first?.id == note.id)
+
+        let requestsSoFar = aiService.callHistory.count
+        aiService.streamingResponses.append([.content("next answer"), .done])
+        let next = try await useCase.execute(userMessage: "and now?", conversationHistory: stored, serverContext: "ctx")
+        #expect(next.map(\.content) == ["next answer"])
+        #expect(aiService.callHistory.count == requestsSoFar + 1)
+        let history = try #require(aiService.callHistory.last?.history)
+        #expect(history.first?.id == note.id)
+        // 说明之后的步骤和回答一个不少
+        #expect(history.count == stored.count - (stored.firstIndex { $0.id == note.id } ?? 0))
+        #expect(history.last?.content == "done")
+    }
+
+    @Test("空间不够时先写交接说明，不会悄悄缩短旧输出；写不成才缩短，而且不反复去写", arguments: [true, false])
+    func loopWritesNoteBeforeShortening(canSummarize: Bool) async throws {
+        // 窗口 40_000，要留出 10_000：第 16 轮左右空间不够。缩短 8 条旧输出就能腾出约 14_000，但那样会丢掉里面的内容
+        let (useCase, aiService) = makeCompactingUseCase(
+            toolOutputChars: 7_900, maxContextTokens: 40_000, rounds: 18)
+        if !canSummarize { aiService.simpleMessageResult = " " }
+        _ = try await useCase.execute(userMessage: "do heavy work", conversationHistory: [], serverContext: "ctx")
+
+        let requests = aiService.callHistory.filter { $0.method == "sendToolResultStreaming" }.compactMap(\.history)
+        #expect(requests.contains { $0.contains { $0.systemMessageType == .aiContext } } == canSummarize)
+        #expect(requests.contains { $0.contains { $0.resultForModel?.hasPrefix("[Older mock_tool output shortened") == true } } == !canSummarize)
+        let notes = aiService.callHistory.count { $0.message?.contains("Write the handoff note") == true }
+        #expect(notes == 1)
     }
 
     @Test("低于阈值时循环内不触发压缩")

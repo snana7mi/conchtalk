@@ -21,44 +21,52 @@ enum ChatViewModelTestSupport {
         return SwiftDataStore(modelContainer: container)
     }
 
+    /// 自动记住的开关存在 UserDefaults 里，每个测试用自己的一份，互不影响。
+    static func makeMemoryService(store: SwiftDataStore, aiService: any AIServiceProtocol, learningWait: Duration = .seconds(8)) -> MemoryService {
+        MemoryService(store: store, aiService: aiService, defaults: UserDefaults(suiteName: "memory-\(UUID().uuidString)")!, learningWait: learningWait)
+    }
+
+    static func makeCoordinator(
+        store: SwiftDataStore,
+        sshManager: SSHSessionManager,
+        toolRegistry: ToolRegistryProtocol = MockToolRegistry(),
+        aiService: any AIServiceProtocol = MockAIService(),
+        memoryService: MemoryService? = nil
+    ) -> TaskExecutionCoordinator {
+        TaskExecutionCoordinator(
+            taskQueue: PerServerTaskQueue(),
+            stateStore: TaskStreamingStateStore(),
+            lifecycleManager: TaskLifecycleManager(),
+            messageRepository: ChatMessageRepository(store: store),
+            contextFactory: TaskExecutionContextFactory(
+                sshManager: sshManager,
+                toolRegistry: toolRegistry,
+                memoryService: memoryService,
+                store: store
+            ),
+            aiService: aiService,
+            keepAlive: BackgroundKeepAlive(),
+            notificationService: NotificationService(),
+            subagentRegistry: SubagentRegistry(preloaded: [])
+        )
+    }
+
     static func makeViewModel(
         server: Server,
         store: SwiftDataStore,
-        speechCoordinator: SpeechInputCoordinator? = nil
+        speechCoordinator: SpeechInputCoordinator? = nil,
+        aiService: MockAIService = MockAIService()
     ) -> ChatViewModel {
         let sshManager = SSHSessionManager()
         sshManager.store = store
 
-        let aiService = MockAIService()
         let toolRegistry = MockToolRegistry()
         let keychainService = MockKeychainService()
-        let memoryService = MockMemoryService()
 
-        let notificationService = NotificationService()
-        let contextFactory = TaskExecutionContextFactory(
+        let coordinator = makeCoordinator(
+            store: store,
             sshManager: sshManager,
-            toolRegistry: toolRegistry,
-            memoryContextProvider: memoryService,
-            memoryService: nil,
-            store: store
-        )
-        let messageRepository = ChatMessageRepository(store: store)
-        let coordinator = TaskExecutionCoordinator(
-            taskQueue: PerServerTaskQueue(),
-            stateStore: TaskStreamingStateStore(),
-            lifecycleManager: TaskLifecycleManager(),
-            messageRepository: messageRepository,
-            contextFactory: contextFactory,
-            aiService: aiService,
-            keepAlive: BackgroundKeepAlive(),
-            notificationService: notificationService,
-            subagentRegistry: SubagentRegistry(preloaded: [])
-        )
-        let entryStore = MockMemoryEntryStore()
-        let retainService = RetainService(
-            aiService: aiService,
-            memoryWriter: memoryService,
-            entryStore: entryStore
+            aiService: aiService
         )
 
         let resolvedSpeechCoordinator = speechCoordinator ?? SpeechInputCoordinator(speechRecognitionService: SpeechRecognitionService(permissionManager: AudioPermissionManager()))
@@ -71,8 +79,7 @@ enum ChatViewModelTestSupport {
             toolRegistry: toolRegistry,
             keychainService: keychainService,
             taskCoordinator: coordinator,
-            memoryReader: memoryService,
-            retainService: retainService,
+            memoryService: makeMemoryService(store: store, aiService: aiService),
             speechCoordinator: resolvedSpeechCoordinator,
             approvalPolicyStore: ApprovalPolicyStore(store: store)
         )

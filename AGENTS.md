@@ -15,7 +15,7 @@ ConchTalk 是一个运行在 iOS 上的 AI 个人助手应用，通过 SSH 连�
 - **UI**: SwiftUI
 - **持久化**: SwiftData
 - **SSH**: Citadel 0.12.1（基于 SwiftNIO SSH；临时以本地包 vendored 于 `Vendor/`，swift-nio-ssh 打了 GHSA-998x-vgvp-xwpc 补丁，恢复上游步骤见 `Vendor/README.md`）
-- **AI 接入**: 用户自有 API（OpenAI Compatible / Anthropic）、Apple Foundation Models on Private Cloud Compute（iOS 27+，`RoutingAIService` 按设置路由，PCC 失败时回退到自有端点）+ ACP Direct Mode
+- **AI 接入**: 用户自有 API（OpenAI Compatible / OpenAI Responses / Anthropic / Google Gemini）、Apple Foundation Models on Private Cloud Compute（iOS 27+，`RoutingAIService` 按设置路由，PCC 失败时回退到自有端点）+ ACP Direct Mode
 - **构建**: Xcode project（`PBXFileSystemSynchronizedRootGroup`，Sources/ 下文件自动包含）
 - **部署目标**: iOS 26+
 
@@ -34,7 +34,7 @@ Sources/
 │   ├── BackgroundTask/     # 后台任务编排（Coordinator 模式）
 │   ├── Chat/               # ChatMessageRepository 等聊天数据层
 │   ├── Context/            # Token 预算与上下文压缩
-│   ├── Memory/             # AI 记忆
+│   ├── Memory/             # 每台服务器的长期记忆
 │   ├── Network/            # API 调用
 │   ├── Persistence/        # SwiftData Models + SwiftDataStore
 │   ├── Security/           # Keychain
@@ -168,13 +168,13 @@ triggers:
 
 ```
 用户发送消息:
-ChatViewModel
-  → ChatSessionCoordinator.sendNormalMessage()
-    → TaskExecutionCoordinator.enqueueTask()
+ChatViewModel.sendMessage()
+  → SwiftDataStore.addMessage()                      [先存好，任务从数据库读取它之前的对话]
+    → TaskExecutionCoordinator.enqueueTask()         [按发送的先后；撤回或断开连接后不再入队]
       → PerServerTaskQueue.enqueue()
-      → dequeueAndExecuteNext()
+      → startNextTask()                              [没有任务在执行时才启动]
         → TaskLifecycleManager.registerTask()
-        → TaskExecutionContextFactory.makeTaskToolRegistry() / getSSHClient() / resolvePermissionLevel()
+        → TaskExecutionContextFactory.makeTaskTools() / getSSHClient() / resolvePermissionLevel()
         → ExecuteNaturalLanguageCommandUseCase.execute()
 
 AI 循环（每轮）:
@@ -188,7 +188,8 @@ ExecuteNaturalLanguageCommandUseCase
       → web_search: Brave Search API                [使用用户 Key 直连]
   → case .text → 循环结束，返回消息
   → ChatMessageRepository.appendMessages()           [持久化]
-  → TaskExecutionCoordinator.drainQueueAfterTaskCompletion()
+  → ChatMessageRepository.moveMessagesToEnd()        [排队的消息移到这次写下的内容后面，聊天记录的先后就是执行的先后]
+  → TaskExecutionCoordinator.startNextTask()         [执行下一条排队的消息]
 ```
 
 ### 直连代理模式（Direct Agent）
@@ -202,12 +203,14 @@ DirectSessionCoordinator.connect(agent:cwd:sshClient:)
       ACPAgentConnection     → SSHACPTransport → ACPClientConnection（ACP 握手）
 
 发送消息:
-ChatSessionCoordinator.sendMessage() [directAgent 模式]
+ChatViewModel.sendMessage() [直连代理时]
   → DirectSessionCoordinator.sendPrompt()
     → DirectAgentSession.sendPrompt()
       → ClaudeCodeConnection / ACPAgentConnection 写入
-      → 消息路由器异步消费输出 → updateHandler → eventContinuation.yield(.messageReady)
-  → ChatViewModel 收到事件 → 更新 UI
+      → 消息路由器异步消费输出 → updateHandler → AgentStreamEvent.from(update)
+        → yield(.streamUpdate)                        [进行中的内容]
+    → 一轮结束、取消或断线 → yield(.turnReady)        [代理说的话和执行的步骤，按发生的顺序]
+  → ChatViewModel 收到事件 → 更新 UI 并保存
 ```
 
 ### 后台任务管理
@@ -216,7 +219,7 @@ ChatSessionCoordinator.sendMessage() [directAgent 模式]
 TaskExecutionCoordinator [编排，App 级单例]
   → PerServerTaskQueue       — 按服务器 FIFO 排队
   → TaskLifecycleManager     — 注册/取消/等待任务
-  → TaskStreamingStateStore  — 流式状态快照 + 观察者分发
+  → TaskStreamingStateStore  — 流式状态快照 + 观察者分发（含进行中的工具步骤 ActiveToolStep）
   （审批续体 + 双层超时防御、任务完成后处理均为 coordinator 内部实现）
 
 前台恢复:
@@ -234,8 +237,9 @@ SSHSessionManager.ensureConnected(to:)
   → detectAndSaveSystemProfile()                    [uname 探测 + 持久化]
 
 命令执行:
-NIOSSHClient.executeStreaming(command:)
-  → Citadel exec channel → 流式输出
+NIOSSHClient.run(command:timeout:onOutput:)
+  → RemoteCommandSupervisor.wrap()                  [远端超时、进程组、优先使用 bash]
+  → Citadel exec channel → 流式输出 → RemoteCommandResult（退出码、耗时、结束方式）
 ```
 
 ### 消息持久化
@@ -248,9 +252,29 @@ ChatMessageRepository
     → SwiftDataStore.fetchMessages()                [SwiftData 读取]
 
 上下文过滤:
-ExecuteNaturalLanguageCommandUseCase.filterAfterLastContextBreak()
-  → 只取最后一个 contextBreak 之后的消息作为对话历史
+ExecuteNaturalLanguageCommandUseCase.currentContext()
+  → 从最后一个 contextBreak 之后，或最后一份交接说明开始，作为对话历史
 ```
+
+### 长期记忆
+
+```
+读取:
+TaskExecutionContextFactory.buildServerContext()
+  → MemoryService.promptSection()                  [整份清单放进提示词；上一段对话还在整理时最多等 8 秒]
+
+写入:
+用户要求: MemoryWriteTool → MemoryService.remember() / forget()    [来源 user，自动整理不能删]
+自动整理: 清理上下文（ChatViewModel.triggerContextBreak）或压缩（ContextCompactor.compact）
+  → MemoryService.learn() → MemoryExtraction       [带上已有事实和用户删掉的事实，再请求一次模型，来源 learned]
+  → MemoryContentPolicy                            [密码、密钥一律不存]
+
+删除: ServerMemoryView / MemoryWriteTool → MemoryService.delete()   [记下是用户删的，同一段对话不再记回来]
+```
+
+等模型回复时，用户可能改动记忆、全部删除或关掉自动整理。`MemoryService.updateFacts()` 在保存前重新核对，清单变了就再问一次。新的事实没有全部存下时，不删旧的。自动记下的事实，时间算对话结束的时候：过后重试一段旧对话，不会盖掉更晚的事实。
+
+任务专用的工具要通过 `makeTaskTools()` 同时交给工具表和 AI 服务：模型看到的工具来自 AI 服务，只加进工具表的工具模型不知道。
 
 ### 用户自有 AI 路线
 
@@ -260,9 +284,11 @@ SettingsView
   → KeychainService.saveAPIKey()                  [API key 存 Keychain]
 
 普通 AI 请求:
-UserAIService.resolveRequestConfig()
+RoutingAIService                                  [按设置选择服务；选了 Apple PCC 时走 PCCAIService，还没有输出就失败则改走下面的自有端点]
+  → UserAIService.currentConfig()
   → 强制读取用户配置的 endpoint/API key/model
-  → StreamingExecutor                             [设备直连用户选择的 AI 服务商]
+  → APIFormatStrategy                             [按接口格式生成请求、解析响应；端点拒绝某个参数时给出替代写法]
+  → AIRequestExecutor                             [设备直连用户选择的 AI 服务商，按 RetryPolicy 重试，用 StrategyMemory 记住被拒绝过的写法]
 
 不存在 ConchTalk 托管 endpoint、登录 token、订阅权限或平台兜底路线。
 ```
@@ -272,7 +298,7 @@ UserAIService.resolveRequestConfig()
 所有实体删除操作使用软删除（`isDeleted = true`），不直接调用 `modelContext.delete()`：
 - 删除时设置 `modifiedAt` 并保留 tombstone，供本地恢复与延迟物理清理
 - 所有 UI 层 fetch 方法过滤 `isDeleted == false`
-- `upsertMemory`/`upsertSystemProfile` 写入时恢复软删除记录（`isDeleted = false`）
+- `upsertSystemProfile` 写入时恢复软删除记录（`isDeleted = false`）
 - 所有 insert 方法（`saveServer`/`addMessage`/`addMessages` 等）检查同 ID 软删除记录，恢复而非新建
 - `deleteGroup` 先解除下属 server 的 group 引用并更新本地修订字段
 - 物理清理由本地持久化维护流程执行（30 天保留期）
@@ -316,5 +342,5 @@ README 是项目对外的第一印象，保持与代码同步。
 
 - `PBXFileSystemSynchronizedRootGroup` 意味着 Sources/ 下新文件自动加入编译，无需手动拖入 Xcode
 - Swift 6 strict concurrency 下，跨 actor 边界传递的类型必须是 `Sendable`
-- Citadel SSH 命令执行返回的字符串可能包含 ANSI 转义序列，需用 `stripANSIEscapes()` 清理
+- Citadel SSH 命令执行返回的字符串可能包含 ANSI 转义序列，需用 `strippingANSIEscapes()` 清理
 - `ShellChannel` 对非零 exit code 可能抛异常，探测类命令用 `|| true` 兜底

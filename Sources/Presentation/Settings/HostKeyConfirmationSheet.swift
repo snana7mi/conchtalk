@@ -2,7 +2,7 @@
 import SwiftUI
 
 /// HostKeyConfirmationSheet：
-/// 接受才会让握手继续并写入指纹；取消则拒绝，不改已保存的记录。
+/// 接受会写入指纹并重新连接；取消则拒绝，不改已保存的记录。
 struct HostKeyConfirmationSheet: View {
     let prompt: HostKeyPrompt
     let onDecision: (HostKeyPromptDecision) -> Void

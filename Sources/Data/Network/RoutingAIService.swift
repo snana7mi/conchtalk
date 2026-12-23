@@ -1,7 +1,7 @@
 /// 文件说明：RoutingAIService，按用户选择在 Apple PCC 与自有端点之间路由 AI 请求，并在 PCC 失败时回退。
 import Foundation
 
-/// ToolScopableAIService：可生成「受限工具表 + 可信角色说明」视图的 AI 服务（供 subagent 使用）。
+/// ToolScopableAIService：可生成「指定工具表 + 可信角色说明」视图的 AI 服务（供任务与 subagent 使用）。
 nonisolated protocol ToolScopableAIService: AIServiceProtocol {
     func withToolRegistry(_ toolRegistry: ToolRegistryProtocol, trustedInstructions: String?) -> Self
 }
@@ -114,10 +114,7 @@ nonisolated final class RoutingAIService: AIServiceProtocol, ToolScopableAIServi
                         continuation.finish()
                         return
                     }
-                    switch delta {
-                    case .content, .reasoning, .toolCall: hasEmittedOutput = true
-                    default: break
-                    }
+                    if delta.isOutput { hasEmittedOutput = true }
                     continuation.yield(delta)
                 }
                 continuation.finish()
@@ -128,19 +125,8 @@ nonisolated final class RoutingAIService: AIServiceProtocol, ToolScopableAIServi
 
     // MARK: - Non-streaming
 
-    func generateMemorySummary(recentMessages: [Message], existingConversationMemory: String?, existingServerMemory: String?, existingGlobalMemory: String?) async throws -> MemorySummaryResult {
-        try await withFallback { service in
-            try await service.generateMemorySummary(
-                recentMessages: recentMessages,
-                existingConversationMemory: existingConversationMemory,
-                existingServerMemory: existingServerMemory,
-                existingGlobalMemory: existingGlobalMemory
-            )
-        }
-    }
-
-    func sendSimpleMessage(_ prompt: String) async throws -> String {
-        try await withFallback { service in try await service.sendSimpleMessage(prompt) }
+    func sendSimpleMessage(_ prompt: String, maxTokens: Int) async throws -> String {
+        try await withFallback { service in try await service.sendSimpleMessage(prompt, maxTokens: maxTokens) }
     }
 
     func estimateRequestOverheadTokens(serverContext: String, permissionLevel: PermissionLevel, serverName: String, serverCapabilities: ServerCapabilities) -> Int {

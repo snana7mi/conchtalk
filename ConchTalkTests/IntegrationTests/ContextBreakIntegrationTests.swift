@@ -27,7 +27,7 @@ struct ContextBreakIntegrationTests {
         ]
 
         let allMessages = oldMessages + [breakMsg] + newMessages
-        let filtered = ExecuteNaturalLanguageCommandUseCase.filterAfterLastContextBreak(allMessages)
+        let filtered = ExecuteNaturalLanguageCommandUseCase.currentContext(in: allMessages)
         let aiMessages = MessageBuilder.build(from: filtered)
 
         #expect(aiMessages.count == 1)
@@ -59,7 +59,7 @@ struct ContextBreakIntegrationTests {
         ))
         messages.append(TestFixtures.makeMessage(role: .assistant, content: "new done"))
 
-        let filtered = ExecuteNaturalLanguageCommandUseCase.filterAfterLastContextBreak(messages)
+        let filtered = ExecuteNaturalLanguageCommandUseCase.currentContext(in: messages)
         let aiMessages = MessageBuilder.build(from: filtered)
 
         // break 之后只有 3 条消息 → 转成 AI 格式为 4 条（user + assistant(tool_calls) + tool + assistant）
@@ -76,7 +76,7 @@ struct ContextBreakIntegrationTests {
         let msg = TestFixtures.makeMessage(role: .user, content: "old task")
         let breakMsg = TestFixtures.makeMessage(role: .system, content: "", systemMessageType: .contextBreak)
 
-        let filtered = ExecuteNaturalLanguageCommandUseCase.filterAfterLastContextBreak([msg, breakMsg])
+        let filtered = ExecuteNaturalLanguageCommandUseCase.currentContext(in: [msg, breakMsg])
         let aiMessages = MessageBuilder.build(from: filtered)
 
         #expect(aiMessages.isEmpty)

@@ -7,54 +7,19 @@ struct AgentStreamView: View {
     let events: [AgentStreamEvent]
     let isExecuting: Bool
     var accentColor: Color = .orange
-    @State private var mergedEvents: [AgentStreamEvent]
+    /// 点按已结束的步骤时打开详情。
+    var onOpenStep: ((ToolStep) -> Void)? = nil
 
-    init(events: [AgentStreamEvent], isExecuting: Bool, accentColor: Color = .orange) {
-        self.events = events
-        self.isExecuting = isExecuting
-        self.accentColor = accentColor
-        _mergedEvents = State(initialValue: Self.mergeContentEvents(events))
-    }
-
-    /// 从事件流中提取代理名称，回退到默认值。
-    private var agentName: String {
-        for event in events {
-            if case .agentConnected(let name) = event { return name }
-        }
-        return "Coding Agent"
-    }
-
-    /// 合并连续同类型事件（thinking/text chunks → 单条），过滤元事件。
-    private static func mergeContentEvents(_ events: [AgentStreamEvent]) -> [AgentStreamEvent] {
-        var merged: [AgentStreamEvent] = []
-        for event in events {
-            switch event {
-            case .agentConnected, .completed:
-                continue
-            case .thinking(let text):
-                if case .thinking(let prev) = merged.last {
-                    merged[merged.count - 1] = .thinking(prev + text)
-                } else {
-                    merged.append(event)
-                }
-            case .text(let text):
-                if case .text(let prev) = merged.last {
-                    merged[merged.count - 1] = .text(prev + text)
-                } else {
-                    merged.append(event)
-                }
-            default:
-                merged.append(event)
-            }
-        }
-        return merged
+    /// 事件流里报告的代理名称。直连模式的气泡上已经写了名称，没有这个事件。
+    private var agentName: String? {
+        events.lazy.compactMap { if case .agentConnected(let name) = $0 { name } else { nil } }.first
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            agentHeader
+            if let agentName { header(agentName) }
 
-            ForEach(Array(mergedEvents.enumerated()), id: \.offset) { _, event in
+            ForEach(Array(events.enumerated()), id: \.offset) { _, event in
                 eventCard(for: event)
             }
 
@@ -66,16 +31,13 @@ struct AgentStreamView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                .padding(.horizontal, 12)
+                .padding(.horizontal, 4)
             }
         }
         .padding(.vertical, 8)
-        .onChange(of: events) { _, newEvents in
-            mergedEvents = Self.mergeContentEvents(newEvents)
-        }
     }
 
-    private var agentHeader: some View {
+    private func header(_ agentName: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "bolt.fill")
                 .foregroundStyle(accentColor)
@@ -97,10 +59,9 @@ struct AgentStreamView: View {
             thinkingCard(text: text)
         case .text(let text):
             textCard(text: text)
-        case .toolCall(let name, let arguments, let status):
-            toolCallCard(name: name, arguments: arguments, status: status)
-        case .toolResult(let name, let result):
-            toolResultCard(name: name, result: result)
+        case .tool(let step):
+            AgentStepRow(step: step, onOpen: onOpenStep)
+                .equatable()
         case .plan(let entries):
             planCard(entries: entries)
         case .completed:
@@ -134,70 +95,17 @@ struct AgentStreamView: View {
                 .frame(width: 3)
         }
         .clipShape(RoundedRectangle(cornerRadius: 8))
-        .padding(.horizontal, 12)
     }
 
     private func textCard(text: String) -> some View {
         Text(text)
             .font(.callout)
             .foregroundStyle(.primary)
-            .padding(.horizontal, 12)
-    }
-
-    private func toolCallCard(name: String, arguments: String, status: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Label {
-                Text(name)
-                    .font(.caption.monospaced())
-            } icon: {
-                Image(systemName: toolIcon(for: name))
-            }
-            .foregroundStyle(toolColor(for: name))
-
-            if !arguments.isEmpty {
-                Text(arguments)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(toolColor(for: name).opacity(0.08))
-        .overlay(alignment: .leading) {
-            Rectangle()
-                .fill(toolColor(for: name).opacity(0.5))
-                .frame(width: 3)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .padding(.horizontal, 12)
-    }
-
-    private func toolResultCard(name: String, result: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Label {
-                Text(name)
-                    .font(.caption.monospaced())
-            } icon: {
-                Image(systemName: "checkmark.circle.fill")
-            }
-            .foregroundStyle(.green)
-
-            Text(result)
-                .font(.caption2.monospaced())
-                .foregroundStyle(.secondary)
-                .lineLimit(4)
-        }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.green.opacity(0.05))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
-        .padding(.horizontal, 12)
+            .padding(.horizontal, 4)
     }
 
     private func planCard(entries: [AgentPlanEntry]) -> some View {
         PlanChecklistView(entries: entries)
-            .padding(.horizontal, 12)
     }
 
     private var completedCard: some View {
@@ -210,14 +118,18 @@ struct AgentStreamView: View {
         }
         .padding(.horizontal, 12)
     }
+}
 
-    // MARK: - 工具样式辅助
+/// AgentStepRow：代理每输出一段文字整个列表都会刷新，步骤没有变化时不重新计算。
+private struct AgentStepRow: View, Equatable {
+    let step: AgentToolStep
+    let onOpen: ((ToolStep) -> Void)?
 
-    private func toolIcon(for name: String) -> String {
-        ToolDisplayInfo.fuzzyInfo(for: name).iconName
+    var body: some View {
+        ToolStepView(step: ToolStep(step), onOpen: step.outcome == nil ? nil : onOpen)
     }
 
-    private func toolColor(for name: String) -> Color {
-        ToolDisplayInfo.fuzzyInfo(for: name).color
+    nonisolated static func == (lhs: AgentStepRow, rhs: AgentStepRow) -> Bool {
+        lhs.step == rhs.step
     }
 }

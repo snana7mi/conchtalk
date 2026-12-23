@@ -4,15 +4,14 @@ import Foundation
 import Testing
 
 /// ContextCompressionIntegrationTests：
-/// 验证当对话历史足够长时，AI 服务能触发上下文压缩（`.contextCompressing` delta），
-/// 以及压缩后 AI 仍能引用早期对话内容。
+/// 验证对话历史很长时请求仍能正常完成，并且 AI 仍能引用早期对话内容。
+/// 压缩由 ExecuteNaturalLanguageCommandUseCase 驱动，见 ContextCompactorTests。
 @Suite(.tags(.integration), .serialized, .enabled(if: IntegrationTestConfig.isAvailable))
 struct ContextCompressionIntegrationTests {
 
     // MARK: - contextCompactsOnLongConversation
 
-    /// 构建 50+ 条消息历史，设置极低的 maxContextTokensK，发送新消息后
-    /// 验证流中出现 `.contextCompressing` 事件（表示上下文压缩已触发）。
+    /// 构建 50+ 条消息历史，发送新消息后流能正常完成。
     @Test(.timeLimit(.minutes(3)))
     func contextCompactsOnLongConversation() async throws {
         let config = try #require(IntegrationTestConfig.load())
@@ -37,8 +36,6 @@ struct ContextCompressionIntegrationTests {
 
         for await delta in stream {
             switch delta {
-            case .contextCompressing:
-                break
             case .content:
                 hasContent = true
             case .done:
@@ -50,10 +47,6 @@ struct ContextCompressionIntegrationTests {
             }
         }
 
-        // 上下文压缩事件应在长历史 + 低 token 限制下触发
-        // 注意：压缩是否触发取决于 ContextBuilder + ContextCompactor 是否注入到 UserAIService；
-        // 在纯 UserAIService 调用中，压缩由 ExecuteNaturalLanguageCommandUseCase 驱动。
-        // 这里验证即使历史很长，流至少能正常完成。
         #expect(hasContent || hasDone, "Stream should produce content or finish normally even with long history")
     }
 

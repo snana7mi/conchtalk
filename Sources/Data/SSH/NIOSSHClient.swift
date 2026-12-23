@@ -14,6 +14,9 @@ import os
 actor NIOSSHClient: SSHClientProtocol {
     private var client: SSHClient?
     private var _isConnected = false
+
+    /// 连接刚断、断线回调还没送达时，以底层连接的状态为准。
+    private var isAlive: Bool { _isConnected && client?.isConnected != false }
     private var keepAliveTask: Task<Void, Never>?
     private let knownHostsStore: KnownHostsStore
     private let hostKeyPrompter: (any HostKeyPrompting)?
@@ -36,7 +39,7 @@ actor NIOSSHClient: SSHClientProtocol {
     }
 
     nonisolated var isConnected: Bool {
-        get async { await _isConnected }
+        get async { await isAlive }
     }
 
     nonisolated var serverCapabilities: ServerCapabilities {
@@ -95,26 +98,18 @@ actor NIOSSHClient: SSHClientProtocol {
             authMethod = try Self.parsePrivateKey(keyString: keyString, username: server.username, passphrase: keyPassphrase)
         }
 
-        // 首次连接展示指纹并等待确认；没有确认器时失败关闭，不自动信任。
-        let hostKeyValidator = await knownHostsStore.makeValidator(
-            host: server.host,
-            port: server.port,
-            prompter: hostKeyPrompter
-        )
-
         do {
-            let sshClient = try await SSHClient.connect(
-                host: server.host,
-                port: server.port,
-                authenticationMethod: authMethod,
-                hostKeyValidator: hostKeyValidator,
-                reconnect: .never
-            )
+            let sshClient = try await openConnection(to: server, authMethod: authMethod)
             self.client = sshClient
             self._isConnected = true
+            watchForClose(of: sshClient)
             startKeepAlive()
         } catch let error as SSHError {
             // 直接传播已知 SSH 错误（如 hostKeyMismatch）
+            self._isConnected = false
+            throw error
+        } catch let error as CancellationError {
+            // 等待确认时被取消，不是连接失败
             self._isConnected = false
             throw error
         } catch {
@@ -122,6 +117,43 @@ actor NIOSSHClient: SSHClientProtocol {
             throw Self.classifyConnectionError(error)
         }
     }
+
+    /// 建立底层连接。主机密钥还没被信任时，先断开，等用户确认并写入后再重新握手。
+    ///
+    /// 不能在握手里等用户：Citadel 的登录超时固定为 10 秒，服务端也有登录时限，
+    /// 而且用户切到别的 App 核对指纹时，系统会挂起这条连接。
+    /// 重新握手只认刚写入的指纹，服务器中途换了密钥会再次询问。
+    /// 没有确认器时直接失败，不自动信任。
+    private func openConnection(to server: Server, authMethod: SSHAuthenticationMethod) async throws -> SSHClient {
+        let validator = await knownHostsStore.makeValidator(host: server.host, port: server.port)
+        var confirmations = 0
+        while true {
+            do {
+                return try await SSHClient.connect(
+                    host: server.host,
+                    port: server.port,
+                    authenticationMethod: authMethod,
+                    hostKeyValidator: validator,
+                    reconnect: .never
+                )
+            } catch let error as SSHError {
+                guard let fingerprint = error.unconfirmedHostKey,
+                      let hostKeyPrompter,
+                      confirmations < Self.maxHostKeyConfirmations else { throw error }
+                confirmations += 1
+                try await HostKeyVerifier.verify(
+                    store: knownHostsStore,
+                    prompter: hostKeyPrompter,
+                    host: server.host,
+                    port: server.port,
+                    fingerprint: fingerprint
+                )
+            }
+        }
+    }
+
+    /// 一次连接里最多确认几次主机密钥。同一地址后面有多台机器时，每次握手的密钥可能不同。
+    private static let maxHostKeyConfirmations = 3
 
     // MARK: - Error Classification
 
@@ -180,11 +212,26 @@ actor NIOSSHClient: SSHClientProtocol {
     /// - Side Effects: 取消保活、关闭底层连接、清空 `client`、重置 `_isConnected`。
     func disconnect() async {
         cancelKeepAlive()
-        if let client {
-            try? await client.close()
-        }
+        // 先清掉引用再关闭：主动断开不能被当成意外断线，否则会触发自动重连
+        let closing = client
         self.client = nil
         self._isConnected = false
+        try? await closing?.close()
+    }
+
+    /// 连接一关闭就更新状态。保活要连续失败三次（一分半以上）才能发现，只用来兜底半开连接。
+    private func watchForClose(of sshClient: SSHClient) {
+        let closing = ObjectIdentifier(sshClient)
+        sshClient.onDisconnect { [weak self] in
+            Task { await self?.connectionDidClose(closing) }
+        }
+    }
+
+    /// 只处理当前连接的关闭；主动断开或已经换成新连接时忽略。
+    private func connectionDidClose(_ closed: ObjectIdentifier) {
+        guard let client, ObjectIdentifier(client) == closed else { return }
+        print("[SSH] Connection closed by the server or the network")
+        markDisconnected()
     }
 
     // MARK: - Execute (with timeout)
@@ -259,6 +306,9 @@ actor NIOSSHClient: SSHClientProtocol {
         }
     }
 
+    /// 命令失败时，错误信息里最多附带多少字符的输出。
+    private static let failureReasonLimit = 500
+
     /// 超时宽限期（秒）：超时取消后执行子任务仍未退出则判定连接挂死。
     private static let hangGraceSeconds: TimeInterval = 5
 
@@ -267,8 +317,8 @@ actor NIOSSHClient: SSHClientProtocol {
     private func forceCloseAfterHang() async {
         guard let client else { return }
         print("[SSH] Execute hang detected after timeout grace period, force closing connection")
-        try? await client.close()
         markDisconnected()
+        try? await client.close()
     }
 
     /// 在指定 SSHClient 上执行命令（纯函数，不依赖 actor 状态）。
@@ -307,7 +357,12 @@ actor NIOSSHClient: SSHClientProtocol {
             }
             // Non-zero exit code — command failed but connection is fine
             print("[SSH] Command failed (exit \(error.exitCode)): \(command)")
-            throw SSHError.commandFailed("Exit code: \(error.exitCode)")
+            // 带上错误输出的结尾，否则调用方只知道失败，不知道原因
+            let reason = (stderrStr.isEmpty ? stdoutStr : stderrStr)
+                .trimmingCharacters(in: .whitespacesAndNewlines).suffix(Self.failureReasonLimit)
+            throw SSHError.commandFailed(
+                reason.isEmpty ? "Exit code: \(error.exitCode)" : "Exit code: \(error.exitCode). \(reason)"
+            )
         }
 
         let stdoutStr = String(data: Data(buffer: stdout), encoding: .utf8) ?? ""
@@ -324,6 +379,124 @@ actor NIOSSHClient: SSHClientProtocol {
             return stdoutStr + "\n[stderr]\n" + stderrStr
         }
         return stdoutStr
+    }
+
+    // MARK: - Run (exit code + partial output)
+
+    /// 执行命令，返回输出、结束方式和耗时。见 `SSHClientProtocol.run`。
+    func run(
+        command: String,
+        timeout: TimeInterval,
+        onOutput: @escaping @Sendable (String) async -> Void
+    ) async throws -> RemoteCommandResult {
+        guard isAlive, let client else { throw SSHError.notConnected }
+
+        let pidFile = RemoteCommandSupervisor.pidFilePath(token: UUID().uuidString)
+        let start = ContinuousClock.now
+        let running: SSHClient.RunningCommand
+        do {
+            running = try await client.startCommand(
+                RemoteCommandSupervisor.wrap(command: command, pidFile: pidFile, timeout: timeout)
+            )
+        } catch CitadelError.channelCreationFailed {
+            // 服务器 15 秒没有回应打开通道的请求：连接已经不可用，关掉它，让自动重连接手。
+            await forceCloseAfterHang()
+            throw SSHError.notConnected
+        } catch where !client.isConnected {
+            throw SSHError.notConnected
+        }
+
+        let output = OSAllocatedUnfairLock(initialState: CommandOutputBuffer())
+        do {
+            var ending = try await withThrowingTaskGroup(of: RemoteCommandResult.Ending?.self) { group in
+                group.addTask {
+                    try await Self.readUntilClosed(running, into: output, onOutput: onOutput)
+                }
+                // 远端脚本会先到时结束命令，这里只防服务器一直没有回应。
+                group.addTask {
+                    try await Task.sleep(for: .seconds(timeout + Self.hangGraceSeconds))
+                    return .timedOut(stopped: false)
+                }
+                defer { group.cancelAll() }
+                return try await group.next() ?? nil
+            } ?? (client.isConnected ? .exited(nil) : .connectionLost)
+            running.close()
+
+            var text = output.withLock { $0.text }
+            if case .exited(let code?) = ending,
+               RemoteCommandSupervisor.isTimeoutResult(exitCode: code, stdout: "", stderr: text) {
+                ending = .timedOut(stopped: true)
+                text = RemoteCommandSupervisor.removingTimeoutMarker(from: text)
+            } else if ending == .timedOut(stopped: false) {
+                closeIfUnresponsive()
+            }
+            return RemoteCommandResult(output: text, ending: ending, duration: start.duration(to: .now).seconds)
+        } catch {
+            running.close()
+            guard error is CancellationError else { throw error }
+            // 用户停止了任务：关闭通道不会结束服务器上的进程，要另发一条命令。
+            Task.detached { _ = try? await client.executeCommand(RemoteCommandSupervisor.stop(pidFile: pidFile)) }
+            throw error
+        }
+    }
+
+    /// 读取输出直到通道关闭。服务器没有报告命令怎么结束时返回 nil。
+    nonisolated private static func readUntilClosed(
+        _ running: SSHClient.RunningCommand,
+        into output: OSAllocatedUnfairLock<CommandOutputBuffer>,
+        onOutput: @escaping @Sendable (String) async -> Void
+    ) async throws -> RemoteCommandResult.Ending? {
+        var ending: RemoteCommandResult.Ending?
+        var lastReport = ContinuousClock.now - .seconds(1)
+        var closing: Task<Void, Never>?
+        defer { closing?.cancel() }
+
+        do {
+            for try await event in running.events {
+                switch event {
+                case .stdout(let buffer), .stderr(let buffer):
+                    output.withLock { $0.append(buffer.readableBytesView) }
+                    guard lastReport.duration(to: .now) >= .milliseconds(150) else { continue }
+                    await onOutput(output.withLock { $0.recentText })
+                    lastReport = .now
+                case .exitStatus(let code):
+                    ending = .exited(code)
+                    closing = closeWhenQuiet(running, output: output)
+                case .exitSignal(let name):
+                    ending = .killed(signal: name)
+                    closing = closeWhenQuiet(running, output: output)
+                }
+            }
+        } catch CitadelError.channelFailure {
+            throw SSHError.commandFailed("The server refused to run the command.")
+        } catch {
+            // 通道异常关闭，与没有报告退出码是同一回事
+        }
+        try Task.checkCancellation()
+        return ending
+    }
+
+    /// 命令已经退出，但它留下的后台进程可能还占着输出通道，服务器会一直不关闭通道。
+    /// 连续 1 秒没有新输出就主动关闭；输出较多、网络较慢时会继续等。
+    nonisolated private static func closeWhenQuiet(
+        _ running: SSHClient.RunningCommand,
+        output: OSAllocatedUnfairLock<CommandOutputBuffer>
+    ) -> Task<Void, Never> {
+        Task {
+            var seen = -1
+            while true {
+                let count = output.withLock { $0.byteCount }
+                if count == seen { break }
+                seen = count
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+            running.close()
+        }
+    }
+
+    /// 到时后服务器仍没有回应：发一条空命令确认连接是否还通，不通就关掉重连。
+    private func closeIfUnresponsive() {
+        Task { [weak self] in _ = try? await self?.execute(command: "true", timeout: 5) }
     }
 
     // MARK: - Streaming Execute
@@ -421,14 +594,7 @@ actor NIOSSHClient: SSHClientProtocol {
 
     /// 通过 SFTP 将数据写入远端文件。先写同目录临时文件，保留原模式与属主后再原子替换。
     func sftpWriteFile(path: String, data: Data) async throws {
-        try await writeAtomically(path: path) { sftp, temporaryPath in
-            try await sftp.withFile(
-                filePath: temporaryPath,
-                flags: [.write, .create, .truncate]
-            ) { file in
-                try await file.write(ByteBuffer(data: data))
-            }
-        }
+        try await sftpWriteFileChunked(path: path, data: data) { _, _ in }
     }
 
     /// 只读取文件前缀，避免为了判断二进制而把整个文件拉进内存。
@@ -497,9 +663,11 @@ actor NIOSSHClient: SSHClientProtocol {
             ) { file in
                 var offset = 0
                 while offset < data.count {
+                    // 用户停止或到了时限，不再传剩下的
+                    try Task.checkCancellation()
                     let end = min(offset + chunkSize, data.count)
                     let chunk = data[offset..<end]
-                    try await file.write(ByteBuffer(data: Data(chunk)))
+                    try await file.write(ByteBuffer(data: Data(chunk)), at: UInt64(offset))
                     offset = end
                     await onProgress(Int64(offset), totalSize)
                 }
@@ -523,6 +691,7 @@ actor NIOSSHClient: SSHClientProtocol {
                 try await body(sftp, temporaryPath)
                 await Self.applyPreservedAttributes(on: sftp, at: temporaryPath, from: original)
             }
+            try Task.checkCancellation()
             _ = try await execute(
                 command: AtomicRemoteWrite.replaceCommand(temporaryPath: temporaryPath, destination: path),
                 timeout: 30,
@@ -668,6 +837,15 @@ enum SSHError: LocalizedError, Equatable {
     case hostKeyRejected(host: String, stored: String?, received: String)
     /// 没有确认器，未知主机密钥不会被写入。
     case hostKeyConfirmationRequired(host: String, fingerprint: String)
+
+    /// 握手时收到、但还没得到用户信任的主机密钥指纹。
+    nonisolated var unconfirmedHostKey: String? {
+        switch self {
+        case .hostKeyConfirmationRequired(_, let fingerprint): fingerprint
+        case .hostKeyMismatch(_, _, let received): received
+        default: nil
+        }
+    }
 
     /// 适用于 UI 展示的本地化错误文案。
     var errorDescription: String? {

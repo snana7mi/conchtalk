@@ -1,7 +1,8 @@
-/// AnthropicFormatStrategy：Anthropic Messages API 的线上格式实现。
-/// 接收 OpenAI 格式的 messages，自动转换为 Anthropic 格式后发送。
+/// 文件说明：AnthropicFormatStrategy，Anthropic Messages 接口的线上格式实现。
 import Foundation
 
+/// AnthropicFormatStrategy：
+/// 接收 OpenAI 格式的 messages，自动转换为 Anthropic 格式后发送。
 nonisolated struct AnthropicFormatStrategy: APIFormatStrategy {
 
     /// 是否在流式请求顶层加 `cache_control`（Anthropic 自动提示缓存：断点自动落在最后一个可缓存块，
@@ -74,10 +75,19 @@ nonisolated struct AnthropicFormatStrategy: APIFormatStrategy {
         return host.lowercased() == "api.anthropic.com"
     }
 
-    /// 请求体序列化：`.sortedKeys` 保证字典键顺序稳定（Swift 字典遍历顺序每次进程启动都会随机化，
-    /// 键序变化会改变请求前缀，导致提示缓存失效）。
-    static func serialize(_ body: [String: Any]) throws -> Data {
-        try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+    /// 思考配置与模型不匹配时换另一种：adaptive（"adaptive thinking is not supported"）与
+    /// manual（"thinking.type.enabled is not supported"）互换，只换一次。
+    func adjusted(after error: AIServiceError) -> (any APIFormatStrategy)? {
+        guard case .apiError(400, let message) = error,
+              thinkingLevel != .modelDefault, thinkingModeOverride == nil,
+              let mode = AnthropicModelCapabilities.thinkingModeFallback(from: message) else { return nil }
+        return withThinkingMode(mode)
+    }
+
+    // MARK: - 地址
+
+    func requestURL(endpoint: String, model: String, streaming: Bool) -> URL? {
+        Self.requestURL(endpoint: endpoint, path: "/v1/messages", accepted: ["/messages"])
     }
 
     // MARK: - Headers
@@ -94,7 +104,7 @@ nonisolated struct AnthropicFormatStrategy: APIFormatStrategy {
         model: String,
         toolDefinitions: [[String: Any]]
     ) throws -> Data {
-        let (systemText, convertedMessages) = convertMessages(messages)
+        let (systemText, convertedMessages) = convertMessages(messages, model: model)
         let convertedTools = convertToolDefinitions(toolDefinitions)
 
         let maxTokens = resolvedMaxTokens(model: model)
@@ -118,7 +128,7 @@ nonisolated struct AnthropicFormatStrategy: APIFormatStrategy {
         temperature: Double?,
         reasoningEffort: String?
     ) throws -> Data {
-        let (systemText, convertedMessages) = convertMessages(messages)
+        let (systemText, convertedMessages) = convertMessages(messages, model: model)
 
         var body: [String: Any] = [
             "model": model,
@@ -141,54 +151,9 @@ nonisolated struct AnthropicFormatStrategy: APIFormatStrategy {
 
     // MARK: - Response Parsing
 
-    func processSSEStream(
-        bytes: URLSession.AsyncBytes,
-        continuation: AsyncStream<StreamingDelta>.Continuation
-    ) async {
-        // max_tokens 仅用于截断提示文案；模型名在此不可得，提示中省略具体自动值
-        var parser = AnthropicStreamParser(maxTokens: maxOutputTokens)
-        var currentEvent: String?
-
-        do {
-            for try await line in bytes.lines {
-                try Task.checkCancellation()
-
-                // 解析 event: 行
-                if line.hasPrefix("event: ") {
-                    currentEvent = String(line.dropFirst(7))
-                    continue
-                }
-
-                // 解析 data: 行
-                guard line.hasPrefix("data: ") else { continue }
-                let payload = String(line.dropFirst(6))
-
-                guard let data = payload.data(using: .utf8),
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    continue
-                }
-
-                // 部分兼容端点不发 event: 行，退回 data 中的 type 字段
-                let event = currentEvent ?? (json["type"] as? String)
-                for delta in parser.handle(event: event, json: json) {
-                    continuation.yield(delta)
-                }
-                currentEvent = nil
-                if parser.isFinished {
-                    continuation.finish()
-                    return
-                }
-            }
-
-            // 流正常结束但未收到 message_stop：仍产出缓冲内容并完成
-            for delta in parser.finish() {
-                continuation.yield(delta)
-            }
-            continuation.finish()
-        } catch {
-            continuation.yield(.error(error))
-            continuation.finish()
-        }
+    func makeStreamParser(source: ProviderReplay.Source) -> any StreamResponseParser {
+        // max_tokens 仅用于截断提示文案；没有指定时提示里省略具体数值
+        AnthropicStreamParser(maxTokens: maxOutputTokens)
     }
 
     /// 合并 Anthropic usage 对象（message_start.message.usage / message_delta.usage）。
@@ -204,6 +169,8 @@ nonisolated struct AnthropicFormatStrategy: APIFormatStrategy {
 
     func parseNonStreamingContent(from data: Data) throws -> String {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              // 没写完或者拒绝回答的回复不能当成结果
+              !["max_tokens", "model_context_window_exceeded", "refusal"].contains(json["stop_reason"] as? String),
               let content = json["content"] as? [[String: Any]] else {
             throw AIServiceError.invalidResponse
         }
@@ -216,21 +183,11 @@ nonisolated struct AnthropicFormatStrategy: APIFormatStrategy {
         return texts.joined().trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func parseError(data: Data, statusCode: Int) -> AIServiceError {
-        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let errorObj = json["error"] as? [String: Any],
-           let message = errorObj["message"] as? String {
-            return .apiError(statusCode: statusCode, message: message)
-        }
-        let raw = String(data: data, encoding: .utf8) ?? "Unknown error"
-        return .apiError(statusCode: statusCode, message: raw)
-    }
-
     // MARK: - Private Helpers
 
     /// 将 OpenAI 格式消息数组转换为 Anthropic 格式。
     /// 返回 (systemText, messages)，system 消息被提取到顶层。
-    private func convertMessages(_ openAIMessages: [[String: Any]]) -> (String, [[String: Any]]) {
+    private func convertMessages(_ openAIMessages: [[String: Any]], model: String) -> (String, [[String: Any]]) {
         var systemParts: [String] = []
         var intermediate: [[String: Any]] = []
 
@@ -249,7 +206,10 @@ nonisolated struct AnthropicFormatStrategy: APIFormatStrategy {
                 // 优先原样回放 Anthropic 返回的 thinking / redacted_thinking 块（含 signature）；
                 // 否则退回 reasoning_content（DeepSeek 等兼容端点的思考模式需要）
                 if let verbatim = msg[MessageBuilder.anthropicThinkingBlocksKey] as? [[String: Any]], !verbatim.isEmpty {
-                    contentBlocks.append(contentsOf: verbatim)
+                    // 前面的内容改过以后，adaptive 模型会拒绝之前的思考块，但允许去掉；
+                    // manual 模型不检查这一点，反而要求工具调用前面必须有思考块
+                    let isRejected = msg[MessageBuilder.staleThinkingKey] != nil && resolvedThinkingMode(model: model) == .adaptive
+                    if !isRejected { contentBlocks.append(contentsOf: verbatim) }
                 } else if let reasoning = msg["reasoning_content"] as? String, !reasoning.isEmpty {
                     contentBlocks.append(["type": "thinking", "thinking": reasoning])
                 }
@@ -290,15 +250,16 @@ nonisolated struct AnthropicFormatStrategy: APIFormatStrategy {
                 // OpenAI tool result → Anthropic user message with tool_result 块
                 let toolCallId = msg["tool_call_id"] as? String ?? ""
                 let content = msg["content"] as? String ?? ""
-                let block: [String: Any] = [
+                var block: [String: Any] = [
                     "type": "tool_result",
                     "tool_use_id": toolCallId,
                     "content": content,
                 ]
+                if msg[MessageBuilder.failedResultKey] != nil { block["is_error"] = true }
                 intermediate.append(["role": "user", "content": [block]])
 
             case "user":
-                if let text = msg["content"] as? String {
+                if let text = msg["content"] as? String, !text.isEmpty {
                     intermediate.append([
                         "role": "user",
                         "content": [["type": "text", "text": text]],
