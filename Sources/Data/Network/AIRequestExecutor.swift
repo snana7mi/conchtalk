@@ -30,8 +30,17 @@ nonisolated struct AIRequestExecutor: Sendable {
         }
     }
 
-    /// 发送非流式请求，返回回复的文本。用于记忆提取、压缩摘要等后台工作。
+    /// 发送非流式请求，返回回复的文本。用于记忆提取、压缩摘要等后台工作，所以关掉推理，省时间也省费用。
     func complete(_ request: AIRequest, maxTokens: Int) async throws -> String {
+        do {
+            return try await complete(request, maxTokens: maxTokens, reasoningEffort: "none")
+        } catch let error as AIServiceError where error.isRejection {
+            // 有的模型不能关掉推理，说明又各写各的。只要请求被拒绝，就不带这个参数再试一次
+            return try await complete(request, maxTokens: maxTokens, reasoningEffort: nil)
+        }
+    }
+
+    private func complete(_ request: AIRequest, maxTokens: Int, reasoningEffort: String?) async throws -> String {
         try await perform(request, isStreaming: false) { request, _ in
             let config = request.config
             let body = try config.strategy.buildNonStreamingRequestBody(
@@ -39,7 +48,7 @@ nonisolated struct AIRequestExecutor: Sendable {
                 model: config.modelName,
                 maxTokens: maxTokens,
                 temperature: 0.3,
-                reasoningEffort: "none"
+                reasoningEffort: reasoningEffort
             )
             let (data, response) = try await session.data(for: config.urlRequest(streaming: false, body: body))
             guard let response = response as? HTTPURLResponse else { throw AIServiceError.invalidResponse }

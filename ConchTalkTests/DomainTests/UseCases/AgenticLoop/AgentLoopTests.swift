@@ -356,6 +356,22 @@ struct AgentLoopTests {
         #expect(ai.callCount("sendSimpleMessage") == 1)
     }
 
+    @Test("之前有一条太长的消息：换成交接说明，后面的短消息照常得到回答")
+    func recoversFromEarlierLongMessage() async throws {
+        ai.streamingResponses = [[.error(AIServiceError.apiError(statusCode: 413, message: "too large"))], reply(text: "ok")]
+        ai.simpleMessageResult = "HANDOFF"
+        let useCase = makeUseCase()
+        useCase.contextCompactor = ContextCompactor(aiService: ai, memoryService: nil)
+        useCase.maxContextTokens = 60_000
+        let long = Message(role: .user, content: String(repeating: "x", count: 120_000))
+        let messages = try await useCase.execute(userMessage: "go", conversationHistory: [long], serverContext: "")
+
+        #expect(messages.last?.content == "ok")
+        let retry = try #require(ai.callHistory.last)
+        #expect(retry.message == "go")
+        #expect(retry.history?.map(\.isHandoffNote) == [true])
+    }
+
     @Test("没有可以缩短的内容时，把错误告诉用户")
     func overflowWithNothingToShorten() async throws {
         ai.streamingResponses = [[.error(AIServiceError.apiError(statusCode: 413, message: "too large"))], reply(text: "ok")]

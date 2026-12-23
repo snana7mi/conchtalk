@@ -115,50 +115,45 @@ final class TaskExecutionCoordinator {
     /// - Returns: 是否真正从队列移除（false 表示该 ID 不在队列中——尚未入队或已开始执行）。
     @discardableResult
     func cancelQueuedTask(serverID: UUID, taskID: UUID) -> Bool {
-        taskQueue.cancel(serverID: serverID, taskID: taskID)
+        guard taskQueue.cancel(serverID: serverID, taskID: taskID) else { return false }
+        resumePromptWaiter(taskID, outcome: .failure("Cancelled"))
+        return true
+    }
+
+    /// 排队的任务都不再执行。
+    func clearQueue(for serverID: UUID) {
+        for task in taskQueue.tasks(for: serverID) { cancelQueuedTask(serverID: serverID, taskID: task.id) }
     }
 
     // MARK: - Public API: Enqueue
 
     /// 将指令排入队列；若该服务器当前无活跃任务，则立即启动。
-    /// - Parameter taskID: 任务 ID；传入触发该任务的用户消息 ID，使撤回/执行态判定与消息精确对应。
+    /// - Parameter taskID: 触发该任务的用户消息 ID。这条消息要先存好，任务开始时从数据库读取它之前的对话。
     func enqueueTask(
         taskID: UUID = UUID(),
         serverID: UUID,
         text: String,
         server: Server,
-        messages: [Message],
         attachments: [FileAttachment] = []
     ) {
-        let queued = QueuedTask(id: taskID, serverID: serverID, text: text, attachments: attachments)
-        taskQueue.enqueue(queued)
-        if !lifecycleManager.hasActiveTask(for: serverID) {
-            dequeueAndExecuteNext(serverID: serverID, messages: messages, server: server)
-        }
+        taskQueue.enqueue(QueuedTask(id: taskID, serverID: serverID, text: text, attachments: attachments))
+        startNextTask(serverID: serverID, server: server)
     }
 
     /// 在一台服务器上跑一条提示词并等待结束。
     /// 确认仍进入 `handleToolCallConfirmation(serverID:)`，按服务器分槽，不会把批准复制到其他服务器。
+    /// - Parameter onUserMessage: 这条消息存好、即将入队时调用。
     func runPrompt(
         server: Server,
         prompt: String,
-        history: [Message],
         onUserMessage: ((Message) -> Void)? = nil
     ) async -> ServerPromptOutcome {
         let user = Message(role: .user, content: prompt)
-        onUserMessage?(user)
-        var messages = history.filter { !$0.isLoading && $0.id != user.id }
-        messages.append(user)
         try? await messageRepository.appendMessage(user, toServer: server.id)
+        onUserMessage?(user)
         return await withCheckedContinuation { continuation in
             promptWaiters[user.id] = continuation
-            enqueueTask(
-                taskID: user.id,
-                serverID: server.id,
-                text: prompt,
-                server: server,
-                messages: messages
-            )
+            enqueueTask(taskID: user.id, serverID: server.id, text: prompt, server: server)
         }
     }
 
@@ -190,6 +185,14 @@ final class TaskExecutionCoordinator {
                 self?.cleanupTask(serverID: sid)
             }
         )
+    }
+
+    /// 用户断开了这台服务器：停下正在执行的任务，排队的也不再执行。
+    /// 自动重连时用 `cancelTasks`，排队的消息会接着执行。
+    @discardableResult
+    func stopAll(forServer serverID: UUID) async -> [UUID] {
+        clearQueue(for: serverID)
+        return await cancelTasks(forServer: serverID)
     }
 
     // MARK: - Public API: Query
@@ -275,65 +278,27 @@ final class TaskExecutionCoordinator {
 
     // MARK: - Internal: Dequeue & Execute
 
-    /// 从队列取出下一条指令并启动执行；失败时继续尝试下一条。
-    private func dequeueAndExecuteNext(serverID: UUID, messages: [Message], server: Server) {
-        guard let next = taskQueue.dequeue(for: serverID) else { return }
-        do {
-            try startTask(
-                taskID: next.id,
-                serverID: serverID,
-                text: next.text,
-                messages: messages,
-                server: server,
-                attachments: next.attachments
-            )
-        } catch {
-            // 启动失败（如 alreadyRunning），跳过并尝试下一条。批处理等待者不能因此挂起。
-            resumePromptWaiter(
-                next.id,
-                outcome: .failure("Could not start the task.")
-            )
-            dequeueAndExecuteNext(serverID: serverID, messages: messages, server: server)
-        }
-    }
-
-    /// 启动任务执行。
-    private func startTask(
-        taskID: UUID,
-        serverID: UUID,
-        text: String,
-        messages: [Message],
-        server: Server,
-        attachments: [FileAttachment] = []
-    ) throws {
-        guard !lifecycleManager.hasActiveTask(for: serverID) else {
-            throw BackgroundTaskError.alreadyRunning
-        }
+    /// 没有任务在执行时，取出下一条排队的指令并启动。
+    /// 检查、取出和启动之间没有 `await`，所以不会有两条同时启动，也不会取出了却没有执行。
+    private func startNextTask(serverID: UUID, server: Server) {
+        guard !lifecycleManager.hasActiveTask(for: serverID), let next = taskQueue.dequeue(for: serverID) else { return }
 
         // 初始化流式状态（携带当前执行任务 ID，供排队标记摘除与撤回判定使用）
         stateStore.initState(
             for: serverID,
-            state: TaskStreamingState(isStreaming: true, currentTaskID: taskID)
+            state: TaskStreamingState(isStreaming: true, currentTaskID: next.id)
         )
 
         let task = Task { [weak self] in
             guard let self else { return }
-            let outcome = await self.executeTask(
-                taskID: taskID,
-                serverID: serverID,
-                text: text,
-                messages: messages,
-                server: server,
-                attachments: attachments
-            )
+            let outcome = await self.executeTask(next, server: server)
             // 排队的消息发出得早，执行却在这次运行之后，所以移到它写下的内容后面。
             // 要在通知界面之前完成，界面收到通知就会重新加载聊天记录
             let waiting = self.taskQueue.tasks(for: serverID).map(\.id)
             try? await self.messageRepository.moveMessagesToEnd(waiting, forServer: serverID)
-            self.resumePromptWaiter(taskID, outcome: outcome)
+            self.resumePromptWaiter(next.id, outcome: outcome)
             self.cleanupTask(serverID: serverID)
-            // 任务完成后自动启动下一条排队指令
-            await self.drainQueueAfterTaskCompletion(serverID: serverID, server: server)
+            self.startNextTask(serverID: serverID, server: server)
         }
 
         lifecycleManager.registerTask(BackgroundTask(
@@ -369,14 +334,8 @@ final class TaskExecutionCoordinator {
         return (messages[..<taskIndex] + whileQueued).filter { !$0.isLoading }
     }
 
-    private func executeTask(
-        taskID: UUID,
-        serverID: UUID,
-        text: String,
-        messages: [Message],
-        server: Server,
-        attachments: [FileAttachment] = []
-    ) async -> ServerPromptOutcome {
+    private func executeTask(_ queued: QueuedTask, server: Server) async -> ServerPromptOutcome {
+        let serverID = queued.serverID
         // 获取 SSH 客户端
         guard let sshClient = contextFactory.getClient(for: serverID) else {
             let message = SSHError.notConnected.localizedDescription
@@ -406,7 +365,7 @@ final class TaskExecutionCoordinator {
             approvalPreviewBuilder: contextFactory.approvalPreviewBuilder
         )
 
-        useCase.attachments = attachments
+        useCase.attachments = queued.attachments
         useCase.serverName = server.name
         useCase.contextCompactor = contextCompactor
         useCase.maxContextTokens = AISettings.loadMaxContextTokens()
@@ -443,13 +402,14 @@ final class TaskExecutionCoordinator {
 
         // 执行 agentic loop
         do {
-            let filteredMessages = Self.conversationHistory(before: taskID, in: messages)
+            // 从数据库读，不用界面上的列表：那里可能只有最近一页，也可能正在重新加载
+            let messages = try await messageRepository.reloadMessages(forServer: serverID)
             // 直接 await：useCase 是 nonisolated，本就在 MainActor 之外执行，无需 Task.detached；
             // 而 detached 会切断结构化并发的取消传播——外层 Task 被取消时，detached 子任务收不到
             // 取消标志，AI/SSH 实际工作仍会继续跑。直接 await 让取消正确传到 execute 内部。
             let resultMessages = try await useCase.execute(
-                userMessage: text,
-                conversationHistory: filteredMessages,
+                userMessage: queued.text,
+                conversationHistory: Self.conversationHistory(before: queued.id, in: messages),
                 serverContext: serverContext
             )
 
@@ -718,22 +678,6 @@ final class TaskExecutionCoordinator {
             notifyStateChange(for: serverID)
         }
         return resolved
-    }
-
-    // MARK: - Internal: Queue Drain
-
-    /// 任务完成后，从持久化层加载最新消息，并启动下一条排队指令。
-    private func drainQueueAfterTaskCompletion(serverID: UUID, server: Server) async {
-        guard !taskQueue.isEmpty(for: serverID) else { return }
-        guard !lifecycleManager.hasActiveTask(for: serverID) else { return }
-        let latestMessages: [Message]
-        do {
-            latestMessages = try await messageRepository.reloadMessages(forServer: serverID)
-        } catch {
-            print("[TEC] drainQueue: 加载消息失败 \(error)")
-            latestMessages = []
-        }
-        dequeueAndExecuteNext(serverID: serverID, messages: latestMessages, server: server)
     }
 
     // MARK: - Internal: Cleanup

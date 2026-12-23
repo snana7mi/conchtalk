@@ -98,8 +98,7 @@ struct TaskExecutionCoordinatorCancelTests {
         coordinator.enqueueTask(
             serverID: server.id,
             text: "connect coding agent",
-            server: server,
-            messages: []
+            server: server
         )
 
         try await waitUntil {
@@ -129,8 +128,7 @@ struct TaskExecutionCoordinatorCancelTests {
         coordinator.enqueueTask(
             serverID: server.id,
             text: "connect coding agent",
-            server: server,
-            messages: []
+            server: server
         )
 
         try await waitUntil {

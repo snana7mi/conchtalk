@@ -59,11 +59,6 @@ struct ChatView: View {
             // SSH 连接已在上层导航流程建立，此处仅检查状态。
             _ = await viewModel.checkExistingConnection()
 
-            // 若有活跃后台任务，注册 observer 接续流式状态
-            if viewModel.hasActiveBackgroundTask {
-                viewModel.attachObserver()
-            }
-
             healthCheckActive = true
             if runbookModel == nil, let runbookCatalog {
                 runbookModel = RunbookListModel(catalog: runbookCatalog)

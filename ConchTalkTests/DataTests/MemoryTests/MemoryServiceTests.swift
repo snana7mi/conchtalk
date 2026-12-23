@@ -1,6 +1,5 @@
 /// 文件说明：MemoryServiceTests，验证长期记忆的保存、忘掉、自动整理和放进提示词的内容。
 import Foundation
-import SwiftData
 import Testing
 @testable import ConchTalk
 
@@ -11,7 +10,10 @@ struct MemoryServiceTests {
     private let aiService = MockAIService()
     private let store: SwiftDataStore
     private let memory: MemoryService
-    private let conversation = [Message(role: .user, content: "Where does the app run?"), Message(role: .assistant, content: "On port 3020.")]
+    /// 刚刚结束的对话。
+    private var conversation: [Message] {
+        [Message(role: .user, content: "Where does the app run?"), Message(role: .assistant, content: "On port 3020.")]
+    }
 
     init() throws {
         store = try ChatViewModelTestSupport.makeInMemoryStore()
@@ -24,6 +26,19 @@ struct MemoryServiceTests {
 
     private func reply(save: [String] = [], forget: [String] = []) throws -> String {
         String(decoding: try JSONSerialization.data(withJSONObject: ["save": save, "forget": forget]), as: UTF8.self)
+    }
+
+    /// 模型依次给出这些回复，但先扣着不发。
+    /// - Returns: `asked` 在模型收到第一次请求时打开；测试打开 `released` 以后，回复才发出来。
+    private func holdReplies(_ replies: [String]) -> (asked: Gate, released: Gate) {
+        let asked = Gate(), released = Gate(), left = LockedBox(replies)
+        aiService.simpleMessageHandler = { _ in
+            let reply = left.withValue { $0.removeFirst() }
+            await asked.open()
+            await released.wait()
+            return reply
+        }
+        return (asked, released)
     }
 
     // MARK: - 清单
@@ -89,28 +104,6 @@ struct MemoryServiceTests {
         #expect(await memory.promptSection(for: serverID).isEmpty)
     }
 
-    @Test("1.1.0 的数据：整段记忆拆成一条条，去掉重复和密码")
-    func upgradesOldData() async throws {
-        let context = ModelContext(store.modelContainer)
-        context.insert(MemoryModel(
-            serverID: serverID,
-            content: "Backups are in /backup/*\n## Services\n- Nginx listens on 8443\n- 数据库密码：hunter2xyz\n\nDo not touch:\n* /etc/hosts\n1. The staging database\n---",
-            updatedAt: Date(timeIntervalSince1970: 2_000)
-        ))
-        for (index, text) in ["Services: Nginx listens on 8443", "Backups run at 02:00", "backups run at 02:00."].enumerated() {
-            context.insert(MemoryEntryModel(serverID: serverID, content: text, createdAt: Date(timeIntervalSince1970: Double(index)), source: "conversation"))
-        }
-        try context.save()
-
-        let facts = try await memory.facts(for: serverID)
-        #expect(facts.map(\.content).sorted() == [
-            "Backups are in /backup/*", "Do not touch: /etc/hosts", "Do not touch: The staging database",
-            "Services: Nginx listens on 8443", "backups run at 02:00.",
-        ])
-        #expect(facts.allSatisfy { $0.source == .learned })
-        #expect(try await store.fetchMemory(forServer: serverID) == nil)
-    }
-
     // MARK: - 放进提示词
 
     @Test("提示词里从旧到新列出全部事实，内容不变时每次都一样")
@@ -152,6 +145,15 @@ struct MemoryServiceTests {
         let prompt = try #require(aiService.callHistory.last?.message)
         #expect(prompt.contains("[\(old.reference)]"))
         #expect(prompt.contains("On port 3020."))
+    }
+
+    @Test("过后才整理一段旧对话：不换掉更晚记下的事实，新记的排在它前面")
+    func learnsFromOlderConversation() async throws {
+        let earlier = conversation
+        let newer = try await memory.remember("App runs on port 3020", for: serverID, source: .learned)
+        aiService.simpleMessageResult = try reply(save: ["App runs on port 3017", "Logs are in /srv/app/log"], forget: [newer.reference])
+        #expect(await memory.learn(from: earlier, for: serverID) == .saved(2))
+        #expect(try await contents() == ["App runs on port 3017", "Logs are in /srv/app/log", "App runs on port 3020"])
     }
 
     @Test("不会删掉用户要求记住的，一次也不会清空记忆")
@@ -242,16 +244,14 @@ struct MemoryServiceTests {
     @Test("整理途中全部删除或关掉自动整理：这次的结果作废", arguments: [true, false])
     func discardsRunningLearning(deletesAll: Bool) async throws {
         try await memory.remember("Old fact", for: serverID, source: .learned)
-        let answer = try reply(save: ["App runs on port 3020"])
-        aiService.simpleMessageHandler = { _ in
-            try? await Task.sleep(for: .milliseconds(100))
-            return answer
-        }
+        let (asked, released) = holdReplies([try reply(save: ["App runs on port 3020"])])
         async let running = memory.learn(from: conversation, for: serverID)
+        await asked.wait()
         async let waiting = memory.learn(from: conversation, for: serverID)
-        try await Task.sleep(for: .milliseconds(30))
+        try await Task.sleep(for: .milliseconds(200))
         #expect(await memory.isLearning(for: serverID))
         if deletesAll { try await memory.deleteAll(for: serverID) } else { memory.learnsAutomatically = false }
+        await released.open()
         #expect(await [running, waiting] == [.nothingNew, .nothingNew])
         #expect(try await contents() == (deletesAll ? [] : ["Old fact"]))
         #expect(!(await memory.isLearning(for: serverID)))
@@ -261,15 +261,13 @@ struct MemoryServiceTests {
     @Test("整理途中用户改动了记忆：按新的清单再问一次")
     func asksAgainAfterChanges() async throws {
         let old = try await memory.remember("App runs on port 3017", for: serverID, source: .learned)
-        let replies = LockedBox([try reply(save: ["App runs on port 3017 behind nginx"], forget: [old.reference]), try reply(save: ["Nginx is in front"])])
-        aiService.simpleMessageHandler = { _ in
-            let reply = replies.withValue { $0.removeFirst() }
-            try? await Task.sleep(for: .milliseconds(80))
-            return reply
-        }
+        let (asked, released) = holdReplies([
+            try reply(save: ["App runs on port 3017 behind nginx"], forget: [old.reference]), try reply(save: ["Nginx is in front"]),
+        ])
         async let learning = memory.learn(from: conversation, for: serverID)
-        try await Task.sleep(for: .milliseconds(30))
+        await asked.wait()
         try await memory.delete([old])
+        await released.open()
         #expect(await learning == .saved(1))
         #expect(try await contents() == ["Nginx is in front"])
         #expect(aiService.callHistory.last?.message?.contains("Deleted by the user") == true)
@@ -277,13 +275,13 @@ struct MemoryServiceTests {
 
     @Test("记忆页等正在进行的整理结束")
     func finishesLearning() async throws {
-        let answer = try reply(save: ["App runs on port 3020"])
-        aiService.simpleMessageHandler = { _ in
-            try? await Task.sleep(for: .milliseconds(80))
-            return answer
-        }
+        let (asked, released) = holdReplies([try reply(save: ["App runs on port 3020"])])
         let learning = Task { await memory.learn(from: conversation, for: serverID) }
-        try await Task.sleep(for: .milliseconds(20))
+        await asked.wait()
+        Task {
+            try? await Task.sleep(for: .milliseconds(50))
+            await released.open()
+        }
         await memory.finishLearning(for: serverID)
         #expect(try await contents() == ["App runs on port 3020"])
         _ = await learning.value
@@ -327,19 +325,20 @@ struct MemoryServiceTests {
         #expect(try await contents() == ["First fact", "Second fact"])
     }
 
-    @Test("清理上下文后马上提问：等整理完，但不会一直等")
-    func waitsForLearning() async throws {
-        let answer = try reply(save: ["App runs on port 3020"])
-        for (delay, isIncluded) in [(100, true), (2_000, false)] {
-            let id = UUID()
-            aiService.simpleMessageHandler = { _ in
-                try await Task.sleep(for: .milliseconds(delay))
-                return answer
+    @Test("清理上下文后马上提问：等整理完，但不会一直等", arguments: [true, false])
+    func waitsForLearning(isAnswered: Bool) async throws {
+        let memory = ChatViewModelTestSupport.makeMemoryService(store: store, aiService: aiService, learningWait: isAnswered ? .seconds(60) : .milliseconds(200))
+        let (asked, released) = holdReplies([try reply(save: ["App runs on port 3020"])])
+        let learning = Task { await memory.learn(from: conversation, for: serverID) }
+        await asked.wait()
+        if isAnswered {
+            Task {
+                try? await Task.sleep(for: .milliseconds(50))
+                await released.open()
             }
-            let learning = Task { await memory.learn(from: conversation, for: id) }
-            try await Task.sleep(for: .milliseconds(20))
-            #expect(await memory.promptSection(for: id).contains("3020") == isIncluded)
-            learning.cancel()
         }
+        #expect(await memory.promptSection(for: serverID).contains("3020") == isAnswered)
+        await released.open()
+        _ = await learning.value
     }
 }

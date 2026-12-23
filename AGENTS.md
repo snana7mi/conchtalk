@@ -168,11 +168,11 @@ triggers:
 
 ```
 用户发送消息:
-ChatViewModel
-  → ChatSessionCoordinator.sendNormalMessage()
-    → TaskExecutionCoordinator.enqueueTask()
+ChatViewModel.sendMessage()
+  → SwiftDataStore.addMessage()                      [先存好，任务从数据库读取它之前的对话]
+    → TaskExecutionCoordinator.enqueueTask()         [按发送的先后；撤回或断开连接后不再入队]
       → PerServerTaskQueue.enqueue()
-      → dequeueAndExecuteNext()
+      → startNextTask()                              [没有任务在执行时才启动]
         → TaskLifecycleManager.registerTask()
         → TaskExecutionContextFactory.makeTaskTools() / getSSHClient() / resolvePermissionLevel()
         → ExecuteNaturalLanguageCommandUseCase.execute()
@@ -189,7 +189,7 @@ ExecuteNaturalLanguageCommandUseCase
   → case .text → 循环结束，返回消息
   → ChatMessageRepository.appendMessages()           [持久化]
   → ChatMessageRepository.moveMessagesToEnd()        [排队的消息移到这次写下的内容后面，聊天记录的先后就是执行的先后]
-  → TaskExecutionCoordinator.drainQueueAfterTaskCompletion()
+  → TaskExecutionCoordinator.startNextTask()         [执行下一条排队的消息]
 ```
 
 ### 直连代理模式（Direct Agent）
@@ -203,7 +203,7 @@ DirectSessionCoordinator.connect(agent:cwd:sshClient:)
       ACPAgentConnection     → SSHACPTransport → ACPClientConnection（ACP 握手）
 
 发送消息:
-ChatSessionCoordinator.sendMessage() [directAgent 模式]
+ChatViewModel.sendMessage() [直连代理时]
   → DirectSessionCoordinator.sendPrompt()
     → DirectAgentSession.sendPrompt()
       → ClaudeCodeConnection / ACPAgentConnection 写入
@@ -272,7 +272,7 @@ TaskExecutionContextFactory.buildServerContext()
 删除: ServerMemoryView / MemoryWriteTool → MemoryService.delete()   [记下是用户删的，同一段对话不再记回来]
 ```
 
-等模型回复时，用户可能改动记忆、全部删除或关掉自动整理。`MemoryService.updateFacts()` 在保存前重新核对，清单变了就再问一次。新的事实没有全部存下时，不删旧的。
+等模型回复时，用户可能改动记忆、全部删除或关掉自动整理。`MemoryService.updateFacts()` 在保存前重新核对，清单变了就再问一次。新的事实没有全部存下时，不删旧的。自动记下的事实，时间算对话结束的时候：过后重试一段旧对话，不会盖掉更晚的事实。
 
 任务专用的工具要通过 `makeTaskTools()` 同时交给工具表和 AI 服务：模型看到的工具来自 AI 服务，只加进工具表的工具模型不知道。
 

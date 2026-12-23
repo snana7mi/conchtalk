@@ -116,9 +116,9 @@ struct AISettingsTests {
             store: store, sshManager: sshManager, toolRegistry: baseTools, aiService: aiService, memoryService: memory
         )
 
-        #expect(await coordinator.runPrompt(server: server, prompt: "记住：应用在 3017 端口", history: []).assistantText == "记住了")
+        #expect(await coordinator.runPrompt(server: server, prompt: "记住：应用在 3017 端口").assistantText == "记住了")
         #expect(try await memory.facts(for: server.id).map(\.content) == ["应用在 3017 端口"])
-        _ = await coordinator.runPrompt(server: server, prompt: "哪个端口？", history: [])
+        _ = await coordinator.runPrompt(server: server, prompt: "哪个端口？")
 
         let requests = api.requests
         #expect(requests.count == 3)

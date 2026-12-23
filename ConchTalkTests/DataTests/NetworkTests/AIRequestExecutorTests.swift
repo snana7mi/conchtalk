@@ -205,6 +205,23 @@ struct AIRequestExecutorTests {
         #expect(allEmpty.error == nil)
     }
 
+    @Test("服务商写到一半自己停下：重试", arguments: ["insufficient_system_resource", "network_error"])
+    func retriesInterruptedReply(reason: String) async throws {
+        let result = await run([.http(body: ScriptedAPI.events([
+            #"{"choices":[{"delta":{"content":"Hel"}}]}"#,
+            #"{"choices":[{"delta":{},"finish_reason":"\#(reason)"}]}"#,
+        ])), Self.hello])
+        #expect(result.deltas == ["Hel", "retrying", "Hello", "done"])
+
+        let api = ScriptedAPI([
+            .http(body: #"{"choices":[{"finish_reason":"\#(reason)","message":{"content":"half"}}]}"#),
+            .http(body: #"{"choices":[{"finish_reason":"stop","message":{"content":"whole"}}]}"#),
+        ])
+        var executor = AIRequestExecutor(session: api.session)
+        executor.backgroundPolicy = Self.quick
+        #expect(try await executor.complete(makeRequest(), maxTokens: 10) == "whole")
+    }
+
     @Test("工具调用没有传完就结束：重试，最后一次按截断交出，不会执行")
     func incompleteToolCall() async {
         let half = ScriptedAPI.Reply.http(body: ScriptedAPI.events([
@@ -275,7 +292,7 @@ struct AIRequestExecutorTests {
     func completeDropsRejectedParameters() async throws {
         let api = ScriptedAPI([
             .http(status: 400, body: #"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."}}"#),
-            .http(status: 400, body: #"{"error":{"message":"Unsupported value: 'temperature' does not support 0.3 with this model."}}"#),
+            .http(status: 422, body: #"{"error":{"message":"Unsupported value: 'temperature' does not support 0.3 with this model."}}"#),
             .http(status: 400, body: #"{"error":{"message":"Unsupported value: 'reasoning_effort' does not support 'none' with this model."}}"#),
             .http(body: #"{"choices":[{"message":{"content":" summary "}}]}"#),
         ])
@@ -284,6 +301,16 @@ struct AIRequestExecutorTests {
         let last = try #require(api.requests.last)
         #expect(last["max_tokens"] == nil && last["temperature"] == nil && last["reasoning_effort"] == nil)
         #expect(last["max_completion_tokens"] as? Int == 500)
+    }
+
+    @Test("后台请求：模型不能关掉推理时，不带这个设置再发")
+    func completeWithMandatoryReasoning() async throws {
+        let api = ScriptedAPI([
+            .http(status: 400, body: #"{"error":{"message":"Reasoning is mandatory for this endpoint and cannot be disabled."}}"#),
+            .http(body: #"{"choices":[{"message":{"content":"summary"}}]}"#),
+        ])
+        #expect(try await AIRequestExecutor(session: api.session).complete(makeRequest(), maxTokens: 500) == "summary")
+        #expect(api.requests.map { $0["reasoning_effort"] as? String } == ["none", nil])
     }
 
     @Test("后台请求：出错时抛出服务商的说明")
@@ -297,7 +324,10 @@ struct AIRequestExecutorTests {
 
     @Test("后台请求：没写完或者被拦下的回复不当成结果，也不重发", arguments: [
         (APIFormat.openAI, #"{"choices":[{"finish_reason":"length","message":{"content":"half"}}]}"#),
+        (.openAI, #"{"choices":[{"finish_reason":"model_length","message":{"content":"half"}}]}"#),
         (.openAI, #"{"choices":[{"finish_reason":"content_filter","message":{"content":"half"}}]}"#),
+        (.openAI, #"{"choices":[{"finish_reason":"sensitive","message":{"content":"half"}}]}"#),
+        (.openAI, #"{"choices":[{"finish_reason":"stop","message":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"hm"}]}]}}]}"#),
         (.openAIResponses, #"{"status":"incomplete","output":[{"type":"message","content":[{"type":"output_text","text":"half"}]}]}"#),
         (.openAIResponses, #"{"status":"completed","output":[{"type":"message","content":[{"type":"refusal","refusal":"I can't help."}]}]}"#),
         (.anthropic, #"{"stop_reason":"max_tokens","content":[{"type":"text","text":"half"}]}"#),
@@ -315,6 +345,7 @@ struct AIRequestExecutorTests {
 
     @Test("后台请求：正常结束的回复照常使用", arguments: [
         (APIFormat.openAI, #"{"choices":[{"finish_reason":"stop","message":{"content":"done"}}]}"#),
+        (.openAI, #"{"choices":[{"finish_reason":"stop","message":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"hm"}]},{"type":"text","text":"done"}]}}]}"#),
         (.openAIResponses, #"{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}"#),
         (.anthropic, #"{"stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}"#),
         (.gemini, #"{"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"done"}]}}]}"#),
@@ -335,7 +366,10 @@ struct AIRequestExecutorTests {
 
     @Test("写在正文开头的思考要去掉；正文里提到的标记保留", arguments: [
         ("<think>hm {\"save\": []}</think>\n\nanswer", "answer"), ("hm</think>answer", "answer"),
-        ("Use the <think>…</think> tags", "Use the <think>…</think> tags"), ("answer", "answer"),
+        ("hm\n</think>\n\nanswer", "answer"), ("</think>answer", "answer"), ("answer", "answer"),
+        ("Use the <think>…</think> tags", "Use the <think>…</think> tags"),
+        ("The parser stops at </think> on web1", "The parser stops at </think> on web1"),
+        ("The tag `</think>` ends it", "The tag `</think>` ends it"), ("结束标记（</think>）", "结束标记（</think>）"),
     ])
     func dropsInlineThinking(content: String, expected: String) throws {
         let body = try JSONSerialization.data(withJSONObject: ["choices": [["finish_reason": "stop", "message": ["content": content]]]])
@@ -467,6 +501,17 @@ struct OpenAIStreamParserTests {
         #expect(plain.count == 1 && plain[0].replay == nil)
     }
 
+    @Test("内容分成思考和正文几段时都能取出")
+    func contentInParts() throws {
+        let deltas = try parse([
+            #"{"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"hm"}]}]}}]}"#,
+            #"{"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"!"}]},{"type":"text","text":"The"}]}}]}"#,
+            #"{"choices":[{"delta":{"content":" answer"},"finish_reason":"stop"}]}"#,
+        ]).deltas
+        #expect(deltas.compactMap { if case .reasoning(let text) = $0 { text } else { nil } } == ["hm", "!"])
+        #expect(deltas.compactMap { if case .content(let text) = $0 { text } else { nil } } == ["The", " answer"])
+    }
+
     @Test("推理字段两种名字都认；安全策略拦下时给出说明；错误事件")
     func otherFields() throws {
         let reasoning = try parse([#"{"choices":[{"delta":{"reasoning":"hm"}}]}"#])
@@ -508,6 +553,10 @@ struct AIServiceErrorParsingTests {
         (#"{"message":"bad"}"#, "bad"),
         (#"{"detail":"bad"}"#, "bad"),
         ("bad", "bad"),
+        (#"{"error":{"message":"Provider returned error","metadata":{"raw":"{\"error\":{\"message\":\"bad\"}}"}}}"#, "Provider returned error: bad"),
+        (#"{"error":{"message":"Provider returned error","metadata":{"raw":{"message":"bad"}}}}"#, "Provider returned error: bad"),
+        (#"{"error":{"message":"Provider returned error","metadata":{"raw":"bad"}}}"#, "Provider returned error: bad"),
+        (#"{"error":{"message":"bad","metadata":{"raw":null}}}"#, "bad"),
     ])
     func messages(body: String, expected: String) {
         guard case .apiError(400, expected) = AIServiceError(statusCode: 400, body: Data(body.utf8)) else {

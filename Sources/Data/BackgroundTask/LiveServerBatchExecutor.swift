@@ -9,7 +9,6 @@ final class LiveServerBatchExecutor: ServerBatchExecuting {
     private let sshManager: SSHSessionManager
     private let keychain: any KeychainServiceProtocol
     private let coordinator: TaskExecutionCoordinator
-    private let messages: ChatMessageRepository
     /// 聊天页已打开时，把用户消息插进当前列表。
     var onUserMessage: ((Server, Message) -> Void)?
 
@@ -17,13 +16,11 @@ final class LiveServerBatchExecutor: ServerBatchExecuting {
         sshManager: SSHSessionManager,
         keychain: any KeychainServiceProtocol,
         coordinator: TaskExecutionCoordinator,
-        messages: ChatMessageRepository,
         onUserMessage: ((Server, Message) -> Void)? = nil
     ) {
         self.sshManager = sshManager
         self.keychain = keychain
         self.coordinator = coordinator
-        self.messages = messages
         self.onUserMessage = onUserMessage
     }
 
@@ -54,8 +51,7 @@ final class LiveServerBatchExecutor: ServerBatchExecuting {
             )
         }
 
-        let history = (try? await messages.reloadMessages(forServer: server.id)) ?? []
-        let outcome = await coordinator.runPrompt(server: server, prompt: prompt, history: history) { message in
+        let outcome = await coordinator.runPrompt(server: server, prompt: prompt) { message in
             self.onUserMessage?(server, message)
         }
         let summary: String

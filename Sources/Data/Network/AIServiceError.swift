@@ -52,10 +52,7 @@ nonisolated enum AIServiceError: LocalizedError {
 nonisolated extension AIServiceError {
     /// 从错误响应里取出说明。
     init(statusCode: Int, body: Data) {
-        let json = try? JSONSerialization.jsonObject(with: body)
-        // Gemini 有时把错误包在数组里
-        let object = json as? [String: Any] ?? (json as? [[String: Any]])?.first
-        if let message = object.flatMap(Self.message) {
+        if let message = Self.object(from: body).flatMap(Self.message) {
             self = .apiError(statusCode: statusCode, message: message)
             return
         }
@@ -87,21 +84,41 @@ nonisolated extension AIServiceError {
         ("authentication", 401), ("permission", 403), ("not_found", 404), ("timeout", 504),
     ]
 
+    private static func object(from body: Data) -> [String: Any]? {
+        let json = try? JSONSerialization.jsonObject(with: body)
+        // Gemini 有时把错误包在数组里
+        return json as? [String: Any] ?? (json as? [[String: Any]])?.first
+    }
+
     /// 各家都把说明放在 `error` 里，只是有的是对象，有的直接是文本。
     private static func message(in object: [String: Any]) -> String? {
         let error = object["error"]
         let details = error as? [String: Any] ?? object
         let candidates = [details["message"], error, object["message"], object["detail"]]
         guard let message = candidates.lazy.compactMap({ $0 as? String }).first(where: { !$0.isEmpty }) else { return nil }
+        // OpenRouter 的说明只有「服务商返回了错误」，原因在它转述的原文里
+        if let cause = Self.cause(in: (details["metadata"] as? [String: Any])?["raw"]) { return "\(message): \(cause)" }
         // OpenAI 的说明里不一定写出是哪个参数，例如只说不支持 'none'
         guard let parameter = details["param"] as? String, !parameter.isEmpty, !message.contains(parameter) else { return message }
         return "\(message) [param: \(parameter)]"
     }
+
+    private static func cause(in raw: Any?) -> String? {
+        if let object = raw as? [String: Any] { return message(in: object) }
+        guard let text = raw as? String, !text.isEmpty else { return nil }
+        return object(from: Data(text.utf8)).flatMap(message) ?? String(text.prefix(2_000))
+    }
 }
 
-// MARK: - 上下文超长
+// MARK: - 请求被拒绝的原因
 
 nonisolated extension AIServiceError {
+    /// 端点不接受请求的写法或者某个参数，换一种写法也许可以。
+    var isRejection: Bool {
+        guard case .apiError(let statusCode, _) = self else { return false }
+        return [400, 404, 422].contains(statusCode) && !isContextOverflow
+    }
+
     /// 是否因为内容超过了模型的上下文窗口而被拒绝。各家没有统一的错误码，只能看文字。
     var isContextOverflow: Bool {
         guard case .apiError(let statusCode, let message) = self else { return false }

@@ -119,8 +119,10 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
 
     /// Run：一次运行中的状态。
     private struct Run {
-        /// 发给模型的完整内容。
+        /// 发给模型的对话。
         var history: [Message]
+        /// 用户这次的要求。第一次请求由 AIService 附在最后，得到回复后才加进 `history`。
+        var request: Message?
         var budget: ContextBudget
         let serverContext: String
         let capabilities: ServerCapabilities
@@ -129,6 +131,15 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         var summaryFailed = false
         /// 最近一条工具结果，请求模型时一起交出。
         var lastResult: (call: ToolCall, output: String)?
+
+        /// 还剩多少空间。
+        var remaining: Int { budget.remaining(after: outgoing) }
+        private var outgoing: [Message] { history + (request.map { [$0] } ?? []) }
+
+        /// 模型的窗口装不下现在的内容：估算偏小，或者设置里的窗口比实际的大。按现在的用量收紧。
+        mutating func tightenBudget() {
+            budget = ContextBudget(maxTokens: min(budget.maxTokens, budget.used(by: outgoing)), fixedTokens: budget.fixedTokens)
+        }
     }
 
     /// 处理完一个调用之后做什么。
@@ -163,6 +174,7 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
             history: ToolResultContextPolicy.settled(
                 Self.currentContext(in: conversationHistory).filter { !$0.isDirectAgentStep }
             ),
+            request: Message(role: .user, content: userMessage),
             budget: ContextBudget(
                 maxTokens: maxContextTokens,
                 fixedTokens: aiService.estimateRequestOverheadTokens(
@@ -176,10 +188,10 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
             capabilities: capabilities
         )
 
-        var reply = try await requestReply(&run, newUserMessage: userMessage)
-        // 第一次请求由 sendMessageStreaming 附上用户这条消息；之后的请求只带 history，
-        // 不补上的话，模型执行完第一个工具就看不到用户问的是什么。
-        run.history.append(Message(role: .user, content: userMessage))
+        var reply = try await requestReply(&run)
+        // 之后的请求只带 history，不补上的话，模型执行完第一个工具就看不到用户问的是什么。
+        if let request = run.request { run.history.append(request) }
+        run.request = nil
 
         for _ in 0..<maxIterations {
             guard !reply.toolCalls.isEmpty else { return await finish(with: reply, &run) }
@@ -600,16 +612,15 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
 
     // MARK: - 请求模型
 
-    /// 请求模型的下一次回复。`newUserMessage` 只用于第一次请求，那时它还不在历史里。
-    private func requestReply(_ run: inout Run, newUserMessage: String? = nil) async throws -> AIReply {
+    /// 请求模型的下一次回复。
+    private func requestReply(_ run: inout Run) async throws -> AIReply {
         await makeRoom(&run)
         var rejections = 0
         while true {
             do {
-                return try await stream(run, newUserMessage: newUserMessage)
+                return try await stream(run)
             } catch let error as AIServiceError where error.isContextOverflow {
-                // 估算偏小，或设置里的窗口比模型实际的大：按这次失败时的用量收紧，再试
-                run.budget = ContextBudget(maxTokens: min(run.budget.maxTokens, run.budget.used(by: run.history)), fixedTokens: run.budget.fixedTokens)
+                run.tightenBudget()
                 rejections += 1
                 let madeRoom = switch rejections {
                 case 1: await makeRoom(&run, mustShrink: true)
@@ -622,12 +633,12 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         }
     }
 
-    private func stream(_ run: Run, newUserMessage: String?) async throws -> AIReply {
+    private func stream(_ run: Run) async throws -> AIReply {
         try Task.checkCancellation()
         let deltas: AsyncStream<StreamingDelta>
-        if let newUserMessage {
+        if let request = run.request {
             deltas = aiService.sendMessageStreaming(
-                newUserMessage, conversationHistory: run.history, serverContext: run.serverContext, serverID: serverID,
+                request.content, conversationHistory: run.history, serverContext: run.serverContext, serverID: serverID,
                 permissionLevel: permissionLevel, serverName: serverName, serverCapabilities: run.capabilities
             )
         } else if let last = run.lastResult {
@@ -654,7 +665,7 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
     @discardableResult
     private func makeRoom(_ run: inout Run, mustShrink: Bool = false) async -> Bool {
         let reserve = run.budget.reserve
-        guard mustShrink || run.budget.remaining(after: run.history) < reserve else { return false }
+        guard mustShrink || run.remaining < reserve else { return false }
         let triesNote = !run.summaryFailed
         if triesNote {
             if await compact(&run, mustShrink: false) { return true }
@@ -664,7 +675,7 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         let shortened = ToolResultContextPolicy.clearingOldOutputs(in: run.history)
         run.history = shortened ?? run.history
         // 已经被拒绝过一次时不知道超了多少，要多腾一些
-        guard run.budget.remaining(after: run.history) < (mustShrink ? reserve : reserve / 2) else { return shortened != nil }
+        guard run.remaining < (mustShrink ? reserve : reserve / 2) else { return shortened != nil }
         return await compact(&run, mustShrink: true, writesNote: !triesNote) || shortened != nil
     }
 
@@ -672,7 +683,8 @@ nonisolated final class ExecuteNaturalLanguageCommandUseCase: @unchecked Sendabl
         guard let contextCompactor, let serverID else { return false }
         await onContextCompressing?(true)
         let compacted = await contextCompactor.compact(
-            serverID: serverID, messages: run.history, budget: run.budget, mustShrink: mustShrink, writesNote: writesNote
+            serverID: serverID, messages: run.history, includesRequest: run.request == nil,
+            budget: run.budget, mustShrink: mustShrink, writesNote: writesNote
         )
         await onContextCompressing?(false)
         guard let compacted else { return false }

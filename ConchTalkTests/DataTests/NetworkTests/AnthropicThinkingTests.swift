@@ -305,7 +305,7 @@ struct OpenAITruncationTests {
             (id: "c2", name: "write_file", args: #"{"path":"/b","content":"xx"#),
             (id: "c3", name: "get_time", args: ""),
             (id: nil, name: "broken", args: "{}"),
-        ], finishReason: "length")
+        ], isTruncated: true)
         #expect(calls.count == 3)
         #expect(!calls[0].isTruncated)
         #expect(calls[1].isTruncated)
@@ -356,7 +356,7 @@ struct ThinkingFallbackTests {
         #expect(!String(decoding: body, as: UTF8.self).contains("reasoning_effort"))
         #expect(fallback.adjusted(after: error) == nil)
         #expect(strategy.adjusted(after: AIServiceError.apiError(statusCode: 400, message: "bad request")) == nil)
-        #expect(strategy.adjusted(after: AIServiceError.apiError(statusCode: 500, message: "reasoning_effort")) == nil)
+        #expect(!AIServiceError.apiError(statusCode: 500, message: "reasoning_effort").isRejection)
     }
 }
 

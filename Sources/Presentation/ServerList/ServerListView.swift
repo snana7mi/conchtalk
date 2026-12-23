@@ -32,6 +32,7 @@ struct ServerListView: View {
                     } label: {
                         ServerRowView(server: server)
                     }
+                    .contextMenu { memoryButton(for: server) }
                 }
             } else if viewModel.servers.isEmpty && !viewModel.isLoading {
                 ContentUnavailableView {
@@ -64,14 +65,7 @@ struct ServerListView: View {
                                 ServerRowView(server: server)
                             }
                             .modifier(GlowBorderModifier(isActive: isSSHConnected))
-                            .contextMenu {
-                                // 聊天要连上服务器才能打开，连不上时从这里查看和删除
-                                Button {
-                                    memoryServer = server
-                                } label: {
-                                    Label(String(localized: "Assistant Memory", bundle: LanguageSettings.currentBundle), systemImage: "bookmark")
-                                }
-                            }
+                            .contextMenu { memoryButton(for: server) }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 Button(role: .destructive) {
                                     Task { await viewModel.deleteServer(server) }
@@ -194,6 +188,15 @@ struct ServerListView: View {
             if editingServer != nil {
                 Task { sshKeys = (try? await viewModel.fetchSSHKeys()) ?? [] }
             }
+        }
+    }
+
+    /// 聊天要连上服务器才能打开，连不上时从这里查看和删除记忆。
+    private func memoryButton(for server: Server) -> some View {
+        Button {
+            memoryServer = server
+        } label: {
+            Label(String(localized: "Assistant Memory", bundle: LanguageSettings.currentBundle), systemImage: "bookmark")
         }
     }
 }

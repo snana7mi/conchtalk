@@ -99,12 +99,18 @@ nonisolated enum MemoryExtraction {
               let root = try? JSONSerialization.jsonObject(with: Data(reply[start...end].utf8)) as? [String: Any],
               root["save"] != nil || root["forget"] != nil else { return nil }
         // 有的模型会把每条事实写成对象
-        let facts = (root["save"] as? [Any] ?? []).map { ($0 as? String) ?? ($0 as? [String: Any])?["content"] as? String }
+        let facts = list(root["save"]).map { ($0 as? String) ?? ($0 as? [String: Any])?["content"] as? String }
         let accepted = facts.compactMap { $0 }.filter { !MemoryContentPolicy.looksLikeInjectedInstruction($0) }.prefix(limit)
         return Changes(
             save: Array(accepted),
-            forget: root["forget"] as? [String] ?? [],
+            forget: list(root["forget"]).compactMap { $0 as? String },
             isIncomplete: accepted.count < facts.count
         )
+    }
+
+    /// 只有一条时，有的模型不写成清单。
+    private static func list(_ value: Any?) -> [Any] {
+        guard let value, !(value is NSNull) else { return [] }
+        return value as? [Any] ?? [value]
     }
 }

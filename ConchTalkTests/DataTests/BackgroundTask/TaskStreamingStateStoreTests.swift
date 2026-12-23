@@ -110,16 +110,19 @@ struct TaskStreamingStateStoreTests {
         #expect(store.state(for: id) == nil)
     }
 
-    @Test("removeState 同时清除 observer")
-    func removeStateRemovesObserver() {
+    @Test("任务结束后 observer 还在，继续收到下一个任务的状态")
+    func observerSurvivesRemoveState() {
         let store = TaskStreamingStateStore()
         let id = UUID()
-        store.initState(for: id)
-        store.setObserver(for: id) { _ in }
-
-        #expect(store.hasObserver(for: id))
-        store.removeState(for: id)
-        #expect(!store.hasObserver(for: id))
+        var received: [String] = []
+        store.setObserver(for: id) { received.append($0.activeContentText) }
+        for text in ["first", "second"] {
+            store.initState(for: id)
+            store.updateState(for: id) { $0.activeContentText = text }
+            store.notifyObserver(for: id)
+            store.removeState(for: id)
+        }
+        #expect(received == ["first", "second"])
     }
 
     @Test("hasObserver 正确反映")

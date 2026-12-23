@@ -151,7 +151,7 @@ extension ChatViewModel {
         clearTransientStreamingState()
         isProcessing = false
 
-        await taskCoordinator.cancelTasks(forServer: server.id)
+        await taskCoordinator.stopAll(forServer: server.id)
         sshManager.clearReconnectState(for: server.id)
         await sshManager.disconnect(from: server.id)
         isConnected = false
@@ -166,9 +166,10 @@ extension ChatViewModel {
 
     /// 关闭当前服务器的 AI 任务（关闭按钮点击时调用）。
     func closeSession() async {
-        // 取消尚未 enqueue 的延迟任务（ensureFullHistoryLoaded 期间用户断开）
-        deferredEnqueueTask?.cancel()
-        deferredEnqueueTask = nil
+        // 还没执行的消息都不再执行，包括正要入队的
+        pendingEnqueueMessageIDs.removeAll()
+        queuedMessageIDs.removeAll()
+        taskCoordinator.clearQueue(for: serverID)
 
         // 清理直连会话（通过 DirectSessionCoordinator）
         if directSessionCoordinator.hasActiveSession {

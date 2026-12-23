@@ -18,6 +18,12 @@ struct MemoryContentPolicyTests {
         "password: 8812xyz!", "数据库密码是 7200sunny!", "The password is 2026-12abc", "password: disabled99x", "Root password: 30days!x", "密码是 1password",
         "数据库密码是 888888，每月更换", "客户端 client secret 8f3a9c21d7b4", "Bitwarden 主密码改为了 Kestrel-7741-blue", "记住：订单数据库的账号是 orders，密码是 Kestrel-7741-blue。",
         "パスフレーズは kestrel7741blue です", "暗証番号は 482913", "アクセスキー：AKx9f3kd02", "シークレットキーは 9f3kd02xx1", "私钥口令是 Kestrel7741",
+        "MySQL 的 root 密码已重置为 Abc12345", "root 密码已改为 Abc12345", "数据库密码修改为 Abc12345", "密码现在是 Abc12345", "密码（root）：Abc12345",
+        "用户名和密码分别是 admin 和 Abc12345", "用户 admin，密码 Abc12345；端口 5432", "用户 admin，密码 Abc12345（只读）", "The root password is now Hunter22x",
+        "Password for root: Hunter22x", "The password for 10.0.0.5 is Hunter22x", "The username and password are admin and Hunter22x", "パスワードは現在 Hunter22x です",
+        "APP_KEY=base64:3f8a9c21d7e6b5a43f8a9c21d7e6b5a4=", "oc login --token=sha256~Zx81kQ9w2Lm4Tt0", "密码是 x123456", "root 密码是 hs1234", "password: x1234567",
+        "OpenAIのキーはsk-abcdefghijklmnopqrst", "OpenAI 的 key 是sk-abcdefghijklmnopqrst", "GitHub 用ghp_abcdefghijklmnop1234拉代码", "AWS の AKIAABCDEFGHIJKLMNOPを使う",
+        "redis://:Hunter22x@10.0.0.5:6379/0",
     ])
     func recognizesSecrets(text: String) {
         #expect(MemoryContentPolicy.containsSecret(text))
@@ -45,6 +51,11 @@ struct MemoryContentPolicyTests {
         "パスワードは Vault の secret/db2 にある", "The app reads its token from APP_TOKEN2", "Backups go to s3://acme-backup2/db every night at 02:30",
         "订单服务的单元是 orders-api.service，程序在 /srv/orders/bin/api，监听 3017 端口", "PostgreSQL 16 在 10.0.0.9:5432，库名 orders_v2，账号 orders",
         "証明書は 2027-03-01 に期限切れ、certbot が毎日更新", "用户只允许用密钥登录，端口 2222", "The user wants password logins to stay disabled on port 22",
+        "记住：登录 web01 用的私钥是 aws-tokyo-1.pem", "SSH 私钥：aws-tokyo-1.pem", "The private key is aws-tokyo-1.pem in ~/.ssh", "备份用的加密密钥是 AES-256-GCM",
+        "The API uses Bearer authentication", "The API uses Bearer authentication.", "Grafana 在 http://10.0.0.5:3000，管理员邮箱是admin@example.com",
+        "Grafanaは http://10.0.0.5:3000、通知先はops@example.com", "Use the password for sudo. The app port is 8443 on web1", "The token (JWT) is valid for 3600 seconds",
+        "密码修改为每 90 天一次", "root 密码已改为只能在控制台使用", "The password for web01.example.com is in 1Password", "密码现在是 32 位", "密码和端口分别是必填项",
+        "The password is random and 32 characters long", "The root password is now only known to the user", "数据库密码和端口都在 /etc/app/db.env2",
     ])
     func keepsHarmlessFacts(text: String) {
         #expect(!MemoryContentPolicy.containsSecret(text))

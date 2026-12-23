@@ -30,8 +30,6 @@ actor MemoryService {
     nonisolated(unsafe) private let defaults: UserDefaults
     /// 上一段对话还在整理时，新对话最多等多久。
     private let learningWait: Duration
-    /// 已经处理过旧版本数据的服务器。
-    private var upgradedServers: Set<UUID> = []
     /// 每台服务器正在进行的整理，先开始的在前。后一次等前一次结束，否则看不到对方刚存的事实。
     private var learning: [UUID: [Task<LearningResult, Never>]] = [:]
 
@@ -55,8 +53,7 @@ actor MemoryService {
 
     /// 按时间从旧到新。
     func facts(for serverID: UUID) async throws -> [MemoryEntry] {
-        if upgradedServers.insert(serverID).inserted { try await upgradeOldMemory(for: serverID) }
-        return try await store.fetchMemoryEntries(forServer: serverID)
+        try await store.fetchMemoryEntries(forServer: serverID)
     }
 
     /// 按短编号找出事实。
@@ -79,9 +76,12 @@ actor MemoryService {
     }
 
     /// 存下一条事实。清单里已经有这一条时不再存一份；写法变了、而且旧的该换掉时，才存新的。
-    /// - Parameter outdated: 要删掉的旧事实。留用的会从里面拿走，被这条取代的会加进去。
+    /// - Parameters:
+    ///   - date: 这条事实是什么时候的。
+    ///   - outdated: 要删掉的旧事实。留用的会从里面拿走，被这条取代的会加进去。
     private func save(
-        _ content: String, for serverID: UUID, source: MemoryEntry.Source, known: [MemoryEntry], outdated: inout [MemoryEntry]
+        _ content: String, for serverID: UUID, source: MemoryEntry.Source, date: Date = Date(),
+        known: [MemoryEntry], outdated: inout [MemoryEntry]
     ) async throws -> MemoryEntry {
         let content = content.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !content.isEmpty else { throw MemoryError.empty }
@@ -99,7 +99,7 @@ actor MemoryService {
             if staysAsIs { return same }
             outdated.insert(same, at: 0)
         }
-        let entry = MemoryEntry(serverID: serverID, content: content, source: source)
+        let entry = MemoryEntry(serverID: serverID, content: content, createdAt: date, source: source)
         try await store.addMemoryEntry(entry)
         return entry
     }
@@ -131,38 +131,6 @@ actor MemoryService {
             guard source == .user else { return entry?.source == .learned ? entry : nil }
             guard let entry else { throw MemoryError.unknownReference(reference) }
             return entry
-        }
-    }
-
-    /// 1.1.0 把一部分记忆存成一整段文字，还会反复保存同一条事实。
-    private func upgradeOldMemory(for serverID: UUID) async throws {
-        if let old = try await store.fetchMemory(forServer: serverID) {
-            for fact in Self.facts(inOldMemory: old.content) {
-                try await store.addMemoryEntry(MemoryEntry(serverID: serverID, content: fact, createdAt: old.updatedAt))
-            }
-            try await store.deleteMemory(forServer: serverID)
-        }
-        // 重复的只留最新一条；当时的检查漏掉了一些密码的写法，也在这里删掉
-        var seen: Set<String> = []
-        let unwanted = try await store.fetchMemoryEntries(forServer: serverID).reversed().filter {
-            !seen.insert(MemoryContentPolicy.normalized($0.content)).inserted || MemoryContentPolicy.containsSecret($0.content)
-        }
-        try await store.deleteMemoryEntries(unwanted.map(\.id))
-    }
-
-    /// 整段文字里每一行算一条。小标题放到它下面各条的前面，「不要做的事：」这样的标题丢掉以后意思就反了。
-    static func facts(inOldMemory text: String) -> [String] {
-        var heading = ""
-        return text.split(whereSeparator: \.isNewline).compactMap { line in
-            let line = line.trimmingCharacters(in: .whitespaces)
-            // 只去掉开头的列表符号：行尾的 * 可能是 cron 或路径的一部分
-            let content = line.replacing(/^(?:[-*•]|\d+[.)])\s+/, with: "")
-            if line.hasPrefix("#") || content.hasSuffix(":") || content.hasSuffix("：") {
-                heading = content.trimmingCharacters(in: CharacterSet(charactersIn: "#:：* "))
-                return nil
-            }
-            guard content.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
-            return heading.isEmpty ? content : "\(heading): \(content)"
         }
     }
 
@@ -253,7 +221,7 @@ actor MemoryService {
     }
 
     private func updateFacts(from messages: [Message], for serverID: UUID) async -> LearningResult {
-        guard let first = messages.first else { return .nothingNew }
+        guard let first = messages.first, let last = messages.last else { return .nothingNew }
         do {
             // 对话可能从交接说明开始，而用户删除的时间比说明还早，所以要从上次清理上下文算起
             let start = try await store.contextBreakDate(before: first.timestamp, forServer: serverID) ?? .distantPast
@@ -265,7 +233,7 @@ actor MemoryService {
                       let changes = try await proposedChanges(to: checklist, from: messages),
                       learnsAutomatically, !Task.isCancelled else { return .nothingNew }
                 if try await self.checklist(for: serverID, conversationStart: start) == checklist {
-                    return try await apply(changes, to: checklist, for: serverID)
+                    return try await apply(changes, to: checklist, date: last.timestamp, for: serverID)
                 }
             }
             return .failed
@@ -284,7 +252,7 @@ actor MemoryService {
         let isNearlyFull = used > Self.promptTokenLimit * 3 / 4
         guard let prompt = MemoryExtraction.prompt(
             for: messages,
-            // 1.1.0 不限条数。太长时先整理放得下的，剩下的下次再说
+            // 用户要求记住的不限条数。太长时只给放得下的
             known: Self.fitting(checklist.known, tokenLimit: AISettings.loadMaxContextTokens() / 4),
             unwanted: Self.fitting(checklist.unwanted, tokenLimit: Self.promptTokenLimit),
             isNearlyFull: isNearlyFull, tokenLimit: tokenLimit
@@ -296,17 +264,21 @@ actor MemoryService {
         return changes
     }
 
-    private func apply(_ changes: MemoryExtraction.Changes, to checklist: Checklist, for serverID: UUID) async throws -> LearningResult {
+    /// - Parameter date: 这段对话结束的时间。没整理成的对话可以过后再试，那时可能已经有了更晚的事实：
+    ///   它们不会被换掉，这次记下的也排在它们前面，以更晚的为准。
+    private func apply(
+        _ changes: MemoryExtraction.Changes, to checklist: Checklist, date: Date, for serverID: UUID
+    ) async throws -> LearningResult {
         let unwanted = Set(checklist.unwanted.map { MemoryContentPolicy.normalized($0.content) })
         var known = checklist.known
-        var outdated = try Self.find(changes.forget, in: known, for: .learned)
+        var outdated = try Self.find(changes.forget, in: known, for: .learned).filter { $0.createdAt <= date }
         var saved = 0
         var isComplete = !changes.isIncomplete
         for fact in changes.save {
             // 正在保存时用户点了「全部删除」
             guard !Task.isCancelled else { return .nothingNew }
             guard !unwanted.contains(MemoryContentPolicy.normalized(fact)),
-                  let entry = try? await save(fact, for: serverID, source: .learned, known: known, outdated: &outdated) else {
+                  let entry = try? await save(fact, for: serverID, source: .learned, date: date, known: known, outdated: &outdated) else {
                 isComplete = false
                 continue
             }

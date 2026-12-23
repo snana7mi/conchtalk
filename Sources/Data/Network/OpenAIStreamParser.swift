@@ -11,7 +11,7 @@ nonisolated struct OpenAIStreamParser: StreamResponseParser {
     private var positions: [Int: Int] = [:]
     /// 附在调用上的内容，按 `calls` 里的位置存。Gemini 的签名在这里，下一步不带回去会被拒绝。
     private var extraContent: [Int: [String: Any]] = [:]
-    private var finishReason: String?
+    private var ending: OpenAIFormatStrategy.Ending?
     private var producedText = false
     private(set) var isFinished = false
 
@@ -20,7 +20,7 @@ nonisolated struct OpenAIStreamParser: StreamResponseParser {
     }
 
     var isComplete: Bool {
-        if isFinished || finishReason != nil { return true }
+        if isFinished || ending != nil { return true }
         // 有的兼容端点不发 finish_reason。内容看起来是完整的就接受。
         if calls.isEmpty { return producedText }
         return toolCalls.allSatisfy(\.hasValidArgumentsJSON)
@@ -37,17 +37,23 @@ nonisolated struct OpenAIStreamParser: StreamResponseParser {
         // usage 通常在 choices 为空的最后一个 chunk 中
         if let usage = OpenAIFormatStrategy.parseUsage(from: json) { deltas.append(.usage(usage)) }
         guard let choice = (json["choices"] as? [[String: Any]])?.first else { return deltas }
-        if let reason = choice["finish_reason"] as? String { finishReason = reason }
+        if let reason = choice["finish_reason"] as? String {
+            let ending = OpenAIFormatStrategy.ending(reason)
+            self.ending = ending
+            if ending == .interrupted {
+                isFinished = true
+                return deltas + [.error(OpenAIFormatStrategy.interruption(reason))]
+            }
+        }
         // 不支持流式的端点会一次返回完整的 message
         guard let delta = (choice["delta"] ?? choice["message"]) as? [String: Any] else { return deltas }
 
-        // DeepSeek 等用 reasoning_content，OpenRouter、vLLM 等用 reasoning
-        if let reasoning = delta["reasoning_content"] as? String ?? delta["reasoning"] as? String, !reasoning.isEmpty {
-            deltas.append(.reasoning(reasoning))
-        }
-        if let content = delta["content"] as? String ?? delta["refusal"] as? String, !content.isEmpty {
+        let parts = OpenAIFormatStrategy.parts(of: delta)
+        if !parts.reasoning.isEmpty { deltas.append(.reasoning(parts.reasoning)) }
+        let text = parts.text.isEmpty ? delta["refusal"] as? String ?? "" : parts.text
+        if !text.isEmpty {
             producedText = true
-            deltas.append(.content(content))
+            deltas.append(.content(text))
         }
         for call in delta["tool_calls"] as? [[String: Any]] ?? [] { accumulate(call) }
         return deltas
@@ -64,16 +70,16 @@ nonisolated struct OpenAIStreamParser: StreamResponseParser {
             toolCalls[0].replay = ProviderReplay(source: source, items: items)
         }
         var deltas = toolCalls.map(StreamingDelta.toolCall)
-        if deltas.isEmpty, finishReason == "length" {
+        if deltas.isEmpty, ending == .truncated {
             deltas.append(.content(OpenAIFormatStrategy.truncationNotice(hadText: producedText)))
-        } else if deltas.isEmpty, !producedText, finishReason == "content_filter" {
+        } else if deltas.isEmpty, !producedText, ending == .filtered {
             deltas.append(.content(Self.refusalNotice))
         }
         return deltas + [.done]
     }
 
     private var toolCalls: [ToolCall] {
-        OpenAIFormatStrategy.finalizeToolCalls(calls, finishReason: finishReason ?? "length")
+        OpenAIFormatStrategy.finalizeToolCalls(calls, isTruncated: (ending ?? .truncated) == .truncated)
     }
 
     private mutating func accumulate(_ chunk: [String: Any]) {

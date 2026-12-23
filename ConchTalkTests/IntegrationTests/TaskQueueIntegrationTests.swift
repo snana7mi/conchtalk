@@ -100,8 +100,7 @@ struct TaskQueueIntegrationTests {
         coordinator.enqueueTask(
             serverID: serverID,
             text: "First task",
-            server: server,
-            messages: []
+            server: server
         )
 
         // 验证第一个任务正在运行
@@ -111,8 +110,7 @@ struct TaskQueueIntegrationTests {
         coordinator.enqueueTask(
             serverID: serverID,
             text: "Second task",
-            server: server,
-            messages: []
+            server: server
         )
 
         // 验证第二个任务在队列中
@@ -144,19 +142,17 @@ struct TaskQueueIntegrationTests {
         coordinator.enqueueTask(
             serverID: serverID,
             text: "First quick task",
-            server: server,
-            messages: []
+            server: server
         )
 
         // 第一个已被 dequeue 并启动，再入队第二个
         coordinator.enqueueTask(
             serverID: serverID,
             text: "Second quick task",
-            server: server,
-            messages: []
+            server: server
         )
 
-        // 等待所有任务完成（drainQueueAfterTaskCompletion 会自动处理）
+        // 第一个结束后，第二个会自动开始
         try await waitUntil(timeoutSeconds: 10) {
             !coordinator.hasActiveTask(for: serverID) && coordinator.taskQueue.isEmpty(for: serverID)
         }
@@ -168,7 +164,7 @@ struct TaskQueueIntegrationTests {
 
     // MARK: - cancelRunningDequeuesNext
 
-    /// 入队长任务和第二个任务，取消后验证队列被清空。
+    /// 取消正在执行的任务后，排队的接着执行。
     @Test(.timeLimit(.minutes(2)))
     func cancelRunningDequeuesNext() async throws {
         let aiService = MockAIService()
@@ -191,8 +187,7 @@ struct TaskQueueIntegrationTests {
         coordinator.enqueueTask(
             serverID: serverID,
             text: "Long running task",
-            server: server,
-            messages: []
+            server: server
         )
 
         #expect(coordinator.hasActiveTask(for: serverID), "First task should be running")
@@ -201,15 +196,14 @@ struct TaskQueueIntegrationTests {
         coordinator.enqueueTask(
             serverID: serverID,
             text: "Next task after cancel",
-            server: server,
-            messages: []
+            server: server
         )
         #expect(coordinator.taskQueue.count(for: serverID) == 1, "Second task should be in queue")
 
         // 取消第一个任务
         await coordinator.cancelAndWait(for: serverID)
 
-        // 取消后，drainQueueAfterTaskCompletion 应该已经触发
+        // 取消以后，排队的会接着执行
         try await waitUntil(timeoutSeconds: 10) {
             coordinator.taskQueue.isEmpty(for: serverID)
         }

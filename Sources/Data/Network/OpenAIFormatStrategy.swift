@@ -92,13 +92,12 @@ nonisolated struct OpenAIFormatStrategy: APIFormatStrategy {
     // MARK: - 被拒绝的参数
 
     func adjusted(after error: AIServiceError) -> (any APIFormatStrategy)? {
-        guard case .apiError(let status, let message) = error else { return nil }
+        guard case .apiError(_, let message) = error else { return nil }
         let text = message.lowercased()
         // OpenAI 较新的模型只能在 Responses 接口里调用工具，报错时会写明改用哪个接口
         if text.contains("v1/responses") || text.contains("responses api") {
             return OpenAIResponsesFormatStrategy(reasoningEffort: reasoningEffort)
         }
-        guard status == 400 else { return nil }
         if !fillsMissingSignatures, text.contains("thought_signature") || text.contains("thought signature") {
             var adjusted = self
             adjusted.fillsMissingSignatures = true
@@ -131,34 +130,75 @@ nonisolated struct OpenAIFormatStrategy: APIFormatStrategy {
     func parseNonStreamingContent(from data: Data) throws -> String {
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choice = (json["choices"] as? [[String: Any]])?.first,
-              // 没写完或者被拦下的回复不能当成结果
-              !["length", "content_filter"].contains(choice["finish_reason"] as? String),
-              // 输出额度全被推理用完时 content 是 null
-              let content = (choice["message"] as? [String: Any])?["content"] as? String else {
-            throw AIServiceError.invalidResponse
+              let message = choice["message"] as? [String: Any] else { throw AIServiceError.invalidResponse }
+        let finishReason = choice["finish_reason"] as? String
+        switch Self.ending(finishReason) {
+        case .complete: break
+        // 没写完或者被拦下的回复不能当成结果
+        case .truncated, .filtered: throw AIServiceError.invalidResponse
+        case .interrupted: throw Self.interruption(finishReason)
         }
-        return Self.withoutThinking(content).trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = Self.withoutThinking(Self.parts(of: message).text).trimmingCharacters(in: .whitespacesAndNewlines)
+        // 输出额度全被推理用完时没有正文
+        guard !text.isEmpty else { throw AIServiceError.invalidResponse }
+        return text
+    }
+
+    /// 一段回复里的推理和正文。流式的 `delta` 和一次返回的 `message` 写法相同。
+    static func parts(of message: [String: Any]) -> (reasoning: String, text: String) {
+        // DeepSeek 等用 reasoning_content，OpenRouter、vLLM 等用 reasoning
+        var reasoning = message["reasoning_content"] as? String ?? message["reasoning"] as? String ?? ""
+        if let text = message["content"] as? String { return (reasoning, text) }
+        // Mistral 会思考的模型把内容分成几段，每段是思考或者正文
+        var text = ""
+        for case let part as [String: Any] in message["content"] as? [Any] ?? [] {
+            text += part["text"] as? String ?? ""
+            for case let thought as [String: Any] in part["thinking"] as? [Any] ?? [] { reasoning += thought["text"] as? String ?? "" }
+        }
+        return (reasoning, text)
+    }
+
+    /// 回复是怎么结束的。
+    enum Ending {
+        case complete, truncated, filtered, interrupted
+    }
+
+    /// 正常结束的写法各家不同，所以只认不正常的。
+    static func ending(_ finishReason: String?) -> Ending {
+        switch finishReason {
+        case "length", "model_length", "model_context_window_exceeded": .truncated
+        case "content_filter", "sensitive": .filtered
+        // 写到一半，服务商资源不足或者出错了
+        case "insufficient_system_resource", "network_error", "error": .interrupted
+        default: .complete
+        }
+    }
+
+    /// 服务商写到一半停下时的错误。和它返回 503 一样，过一会儿可以重试。
+    static func interruption(_ finishReason: String?) -> AIServiceError {
+        .apiError(statusCode: 503, message: "The provider stopped halfway through its reply (\(finishReason ?? "unknown")).")
     }
 
     /// 有的兼容服务把思考写在正文开头：`<think>…</think>`，有的还漏掉开头的标记。
     private static func withoutThinking(_ content: String) -> Substring {
         guard let end = content.range(of: "</think>") else { return content[...] }
-        let opening = content[..<end.lowerBound].range(of: "<think>")
-        // 标记前面已经有别的内容时，它是正文的一部分
-        guard opening.map({ content[..<$0.lowerBound].allSatisfy(\.isWhitespace) }) ?? true else { return content[...] }
-        return content[end.upperBound...]
+        let thinking = content[..<end.lowerBound]
+        // 正文里也可能提到这个标记。这时前面已经有别的内容，或者紧挨着空格、引号、括号
+        let isMarker = if let opening = thinking.range(of: "<think>") {
+            thinking[..<opening.lowerBound].allSatisfy(\.isWhitespace)
+        } else {
+            thinking.last.map { !" `'\"([{“‘「『（【".contains($0) } ?? true
+        }
+        return isMarker ? content[end.upperBound...] : content[...]
     }
 
     /// 流结束后把按 index 累积的原始工具调用转换为 `ToolCall`。
-    /// `finish_reason == "length"` 时参数 JSON 不完整的调用标记为截断，交由执行层反馈给模型。
-    static func finalizeToolCalls(
-        _ raw: [(id: String?, name: String?, args: String)],
-        finishReason: String?
-    ) -> [ToolCall] {
+    /// - Parameter isTruncated: 回复没有写完。参数 JSON 不完整的调用标记为截断，交由执行层反馈给模型。
+    static func finalizeToolCalls(_ raw: [(id: String?, name: String?, args: String)], isTruncated: Bool) -> [ToolCall] {
         raw.compactMap { tc in
             guard let id = tc.id, let name = tc.name else { return nil }
             var toolCall = ToolCall(id: id, name: name, arguments: tc.args)
-            if finishReason == "length" && !toolCall.hasValidArgumentsJSON {
+            if isTruncated && !toolCall.hasValidArgumentsJSON {
                 toolCall.truncatedByMaxTokens = true
             }
             return toolCall

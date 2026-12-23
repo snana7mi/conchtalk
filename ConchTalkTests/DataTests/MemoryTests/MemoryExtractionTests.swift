@@ -65,9 +65,16 @@ struct MemoryExtractionTests {
         #"{"save": ["A"], "forget": ["ab12cd"]}"#,
         "Here you go:\n```json\n{\"save\": [\"A\"], \"forget\": [\"ab12cd\"]}\n```\nDone.",
         #"{"save": [{"content": "A"}], "forget": ["ab12cd"]}"#,
+        #"{"save": "A", "forget": "ab12cd"}"#,
     ])
     func parses(reply: String) {
         #expect(MemoryExtraction.parse(reply, limit: 8) == .init(save: ["A"], forget: ["ab12cd"]))
+    }
+
+    @Test("看不懂的事实不会被悄悄漏掉", arguments: [#"{"save": {"port": 3020}}"#, #"{"save": ["A", 3020]}"#])
+    func noticesUnreadableFacts(reply: String) throws {
+        #expect(try #require(MemoryExtraction.parse(reply, limit: 8)).isIncomplete)
+        #expect(MemoryExtraction.parse(#"{"save": null, "forget": []}"#, limit: 8)?.isIncomplete == false)
     }
 
     @Test("读不懂的回复不当作「没有要记的」", arguments: ["", "Nothing to save.", "[]", #"{"facts": []}"#, #"{"save": ["A""#])

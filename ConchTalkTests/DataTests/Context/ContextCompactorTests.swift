@@ -150,6 +150,15 @@ struct ContextCompactorTests {
         #expect(compacted[1].content == "fix nginx")
     }
 
+    @Test("一条消息自己就太长：以前说的可以压缩，正在等回答的不动", arguments: [false, true])
+    func foldsLongMessage(isWaiting: Bool) async {
+        let long = Message(role: .user, content: String(repeating: "x", count: 120_000))
+        let compacted = await makeCompactor(summaryText: "S").compact(
+            serverID: UUID(), messages: [long], includesRequest: isWaiting, budget: budget, mustShrink: true
+        )
+        #expect(compacted?.map(\.isHandoffNote) == (isWaiting ? nil : [true]))
+    }
+
     @Test("不会把一次回复的几个调用切成两半", arguments: [2, 3, 4, 7])
     func neverSplitsAReply(callsPerReply: Int) async throws {
         let compacted = try #require(await makeCompactor(summaryText: "S").compact(serverID: UUID(), messages: longRun(callsPerReply: callsPerReply), budget: budget))

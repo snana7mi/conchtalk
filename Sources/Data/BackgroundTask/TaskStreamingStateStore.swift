@@ -70,10 +70,9 @@ final class TaskStreamingStateStore {
         streamingStates[serverID] = state
     }
 
-    /// 移除服务器状态及其 observer。
+    /// 移除服务器状态。observer 留着：聊天页面还开着时，下一个任务的进度也要送到。
     func removeState(for serverID: UUID) {
         streamingStates.removeValue(forKey: serverID)
-        stateObservers.removeValue(forKey: serverID)
     }
 
     // MARK: - Observer

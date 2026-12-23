@@ -123,8 +123,7 @@ struct HostKeyFirstConnectionTests {
         let executor = LiveServerBatchExecutor(
             sshManager: fixture.manager,
             keychain: fixture.keychain,
-            coordinator: ChatViewModelTestSupport.makeCoordinator(store: store, sshManager: fixture.manager),
-            messages: ChatMessageRepository(store: store)
+            coordinator: ChatViewModelTestSupport.makeCoordinator(store: store, sshManager: fixture.manager)
         )
         let result = await executor.run(server: fixture.server, prompt: "uptime")
         #expect(!result.succeeded)

@@ -20,6 +20,7 @@ actor ContextCompactor {
     /// 压缩较早的对话。
     /// - Parameters:
     ///   - messages: 当前历史，调用方已去掉上下文断点之前的部分。
+    ///   - includesRequest: 用户正在等的那个要求是否已经在 `messages` 里。为 false 时里面都是之前说过的话，都可以压缩。
     ///   - budget: 上下文预算。
     ///   - mustShrink: 不压缩就无法继续时为 true：写不出交接说明也要删掉较早的对话。
     ///   - writesNote: 刚刚已经写失败过时为 false，不用再等一遍。
@@ -27,14 +28,17 @@ actor ContextCompactor {
     func compact(
         serverID: UUID,
         messages: [Message],
+        includesRequest: Bool = true,
         budget: ContextBudget,
         mustShrink: Bool = false,
         writesNote: Bool = true
     ) async -> [Message]? {
-        let split = splitIndex(in: messages, keepingTokens: budget.reserve)
+        let split = splitIndex(in: messages, keepingTokens: budget.reserve, keepsLast: includesRequest)
         let old = Array(messages[..<split])
-        // 只剩上一份交接说明和用户的要求时，再压缩也腾不出空间
-        guard old.contains(where: { $0.role != .user && $0.systemMessageType != .aiContext }) else { return nil }
+        // 用户正在等的要求必须原样留着，它可能在被压缩的那一段里
+        let request = includesRequest && !messages[split...].contains { $0.role == .user } ? old.last { $0.role == .user } : nil
+        // 只剩上一份交接说明和这个要求时，再压缩也腾不出空间
+        guard old.contains(where: { $0.id != request?.id && $0.systemMessageType != .aiContext }) else { return nil }
 
         let replacement: [Message]
         if writesNote, let summary = await summary(of: old, budget: budget) {
@@ -53,23 +57,19 @@ actor ContextCompactor {
             return nil
         }
 
-        // 用户最近一次的要求必须原样留着，它可能在被压缩的那一段里
-        let request = old.last { $0.role == .user }.flatMap { message in
-            messages[split...].contains { $0.role == .user } ? nil : message
-        }
         return replacement + [request].compactMap { $0 } + messages[split...].map(ToolResultContextPolicy.markingThinkingStale)
     }
 
     // MARK: - 划分
 
     /// 从哪里开始保持原样：最近的消息不超过 `limit` 个 token，且不会把一次模型回复切成两半。
-    private func splitIndex(in messages: [Message], keepingTokens limit: Int) -> Int {
+    /// - Parameter keepsLast: 最近一条本身就超过上限时也留下。它属于当前这一步时，不留下这一步就整个消失了。
+    private func splitIndex(in messages: [Message], keepingTokens limit: Int, keepsLast: Bool) -> Int {
         var index = messages.count
         var tokens = 0
         while index > 0 {
             tokens += tokenEstimator.estimateTokens(for: messages[index - 1])
-            // 最近一条本身就超过上限时也要留下，否则当前这一步会整个消失
-            if tokens > limit, index < messages.count { break }
+            if tokens > limit, index < messages.count || !keepsLast { break }
             index -= 1
         }
         while MessageBuilder.splitsReply(at: index, in: messages) { index -= 1 }

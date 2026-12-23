@@ -74,49 +74,8 @@ extension ChatViewModel {
             isReasoningActive = false
         }
 
-        // AI 任务需要完整对话历史，分页模式下先加载全部
         let capturedAttachments = pendingAttachments
         let userMsgID = userMsg.id
-        // 与 markAsQueued 同一 MainActor turn 内登记「等待入队」，
-        // 防止兜底自愈在入队完成前误摘排队标记（→ 撤回拦截误判 → 消息静默丢失）
-        pendingEnqueueMessageIDs.insert(userMsgID)
-        let previousEnqueue = deferredEnqueueTask
-        deferredEnqueueTask = Task { [weak self] in
-            // 按发送的先后入队
-            await previousEnqueue?.value
-            guard let self else { return }
-            // 所有退出路径（取消/加载失败/撤回拦截/入队完成）统一注销等待标记
-            defer { self.pendingEnqueueMessageIDs.remove(userMsgID) }
-            // 已有任务在运行时只是排队，轮到它时会重新读取历史，不用等界面加载完
-            var loaded = true
-            if !self.hasActiveBackgroundTask { loaded = await self.ensureFullHistoryLoaded() }
-            guard !Task.isCancelled else { return }
-            guard loaded else {
-                self.error = String(localized: "Failed to load complete chat history", bundle: LanguageSettings.currentBundle)
-                // 只在本次发送拥有 UI 控制权时重置（排队模式下 UI 属于活跃任务）
-                if !isQueuing {
-                    self.isProcessing = false
-                    self.removeLoadingMessages()
-                    self.clearTransientStreamingState()
-                    self.detachObserver()
-                } else {
-                    self.queuedMessageIDs.remove(userMsgID)
-                }
-                return
-            }
-            // 排队消息在 enqueue 前已被撤回 → 不再入队（堵住「撤回早于入队」的窗口）。
-            // 条件必须带 isQueuing：非排队的首发消息从不进入 queuedMessageIDs，不能被误拦。
-            if isQueuing && !self.queuedMessageIDs.contains(userMsgID) { return }
-            self.taskCoordinator.enqueueTask(
-                taskID: userMsgID,
-                serverID: self.serverID,
-                text: messageContent,
-                server: self.server,
-                messages: self.messages,
-                attachments: capturedAttachments
-            )
-        }
-
         // 持久化用户消息（句柄入表，撤回时可等待写入完成后再删除）
         let persistTask = Task { [weak self, store, sid = serverID] in
             do {
@@ -128,10 +87,34 @@ extension ChatViewModel {
         }
         messagePersistTasks[userMsgID] = persistTask
 
+        pendingEnqueueMessageIDs.insert(userMsgID)
+        let previousEnqueue = deferredEnqueueTask
+        deferredEnqueueTask = Task { [weak self] in
+            // 按发送的先后入队。任务从数据库读取对话，所以要等这条消息存好
+            await previousEnqueue?.value
+            await persistTask.value
+            // 等待期间可能已经撤回，或者断开了连接
+            guard let self, self.pendingEnqueueMessageIDs.remove(userMsgID) != nil else { return }
+            self.taskCoordinator.enqueueTask(
+                taskID: userMsgID,
+                serverID: self.serverID,
+                text: messageContent,
+                server: self.server,
+                attachments: capturedAttachments
+            )
+        }
+
         if !isQueuing {
             // 注册 observer 以接收实时状态推送
             attachObserver()
         }
+    }
+
+    /// 显示分组任务发到这台服务器的消息，前面还有任务时标记为排队。
+    func showGroupPrompt(_ message: Message) {
+        // 正好在重新加载时，可能已经从数据库读到了
+        if !messages.contains(where: { $0.id == message.id }) { messages.append(message) }
+        if isProcessing || hasActiveBackgroundTask { markAsQueued(message.id) }
     }
 
     /// 注册 TaskExecutionCoordinator 状态观察者，实时接收流式状态推送。
@@ -198,19 +181,7 @@ extension ChatViewModel {
 
             // 任务完成通知：isStreaming 变为 false 且无活跃任务
             if !state.isStreaming && !self.taskCoordinator.hasActiveTask(for: self.serverID) {
-                Task { [weak self] in
-                    await self?.syncAfterTaskCompletion()
-                    guard let self else { return }
-                    // cleanupTask 的 removeState 会连 observer 一并移除。
-                    // 若还有后续任务（运行中 / 排队 / 等待入队），需要重挂 observer，
-                    // 否则 drained 任务执行期间 UI 收不到推送、完成后也无人触发兜底同步。
-                    // 本分支只在完成推送到达 observer（用户在页面）时进入，离页后不会误挂。
-                    if self.taskCoordinator.hasActiveTask(for: self.serverID)
-                        || !self.taskCoordinator.taskQueue.isEmpty(for: self.serverID)
-                        || !self.pendingEnqueueMessageIDs.isEmpty {
-                        self.attachObserver()
-                    }
-                }
+                Task { [weak self] in await self?.syncAfterTaskCompletion() }
             }
         }
     }
@@ -222,27 +193,17 @@ extension ChatViewModel {
 
     /// 当观察者收到任务完成信号（流式状态被清理）后，重新加载消息以同步最终状态。
     func syncAfterTaskCompletion() async {
-        guard !isSyncingAfterCompletion else { return }
-        guard !taskCoordinator.hasActiveTask(for: serverID) else { return }
-        isSyncingAfterCompletion = true
-        defer { isSyncingAfterCompletion = false }
-
         // 从 SwiftData 重新加载完整消息
         await reloadMessagesFromStore()
 
-        // 1. 清状态
+        removeStaleQueueMarks()
+        // 下一条排队的消息已经开始执行，界面继续显示它的进度
+        guard !hasActiveBackgroundTask else { return arrangeMessages(isReplying: true) }
+
         removeLoadingMessages()
         isProcessing = false
         clearTransientStreamingState()
         pendingAttachments.removeAll()
-
-        // 2. 兜底自愈：排队标记与「coordinator 队列 ∪ 等待入队集合」求交集，
-        //    修剪错过 currentTaskID 推送的残留标记（本方法只经 observer 回调触发；
-        //    observer 不在线的残留由 loadMessages 的重进自愈兜底）。
-        //    等待入队中的消息尚未进入 coordinator 队列，但并非用户撤回，
-        //    绝不能在此被摘——否则入队前拦截会误判撤回、静默丢消息。
-        let stillQueuedIDs = Set(taskCoordinator.taskQueue.tasks(for: serverID).map(\.id))
-        queuedMessageIDs.formIntersection(stillQueuedIDs.union(pendingEnqueueMessageIDs))
     }
 
     /// 解析当前待审批工具调用（四态：拒绝 / 仅此一次 / 本会话信任 / 始终允许）。

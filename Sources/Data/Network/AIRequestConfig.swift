@@ -45,9 +45,7 @@ nonisolated struct AIRequest {
 
     /// 端点拒绝了请求的写法时换一种，每种只换一次。与写法无关的错误返回 false。
     mutating func adjust(after error: any Error) -> Bool {
-        guard let error = error as? AIServiceError,
-              case .apiError(let status, let message) = error,
-              [400, 404, 422].contains(status), !error.isContextOverflow else { return false }
+        guard let error = error as? AIServiceError, error.isRejection, case .apiError(_, let message) = error else { return false }
         if let strategy = config.strategy.adjusted(after: error) {
             config.strategy = strategy
             return true

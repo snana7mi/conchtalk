@@ -1,12 +1,11 @@
-/// 文件说明：MemoryModel，定义记忆在 SwiftData 中的持久化结构。
+/// 文件说明：MemoryModel，1.1.0 及更早版本的整段记忆，已经不用。
 import Foundation
 import SwiftData
 
 /// MemoryModel：
-/// 记忆持久化模型，以 serverID 为唯一键，存储服务器级别的对话记忆文本。
+/// 不再读写，记忆改由 `MemoryEntryModel` 保存。留着是为了不改动数据库的结构：打不开的数据库会被删掉重建。
 @Model
 final class MemoryModel {
-    /// 唯一键：serverID，一个服务器对应一条记忆记录（upsert 语义）。
     @Attribute(.unique) var serverID: UUID
     var id: UUID
     var content: String
@@ -20,20 +19,5 @@ final class MemoryModel {
         self.serverID = serverID
         self.content = content
         self.updatedAt = updatedAt
-    }
-
-    /// 转换为领域层 `Memory` 实体。
-    func toDomain() -> Memory {
-        Memory(id: id, serverID: serverID, content: content, updatedAt: updatedAt)
-    }
-
-    /// 从领域层 `Memory` 构建持久化模型。
-    static func fromDomain(_ memory: Memory) -> MemoryModel {
-        MemoryModel(
-            id: memory.id,
-            serverID: memory.serverID,
-            content: memory.content,
-            updatedAt: memory.updatedAt
-        )
     }
 }

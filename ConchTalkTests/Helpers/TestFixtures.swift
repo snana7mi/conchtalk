@@ -104,22 +104,6 @@ enum TestFixtures {
         )
     }
 
-    // MARK: - Memory
-
-    static func makeMemory(
-        id: UUID = UUID(),
-        serverID: UUID = UUID(),
-        content: String = "Test memory content",
-        updatedAt: Date = Date()
-    ) -> Memory {
-        Memory(
-            id: id,
-            serverID: serverID,
-            content: content,
-            updatedAt: updatedAt
-        )
-    }
-
     // MARK: - FileAttachment
 
     static func makeFileAttachment(

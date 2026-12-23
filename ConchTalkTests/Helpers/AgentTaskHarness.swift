@@ -75,7 +75,7 @@ final class AgentTaskHarness {
         await harness.tearDown()
     }
 
-    /// 自动回答审批。任务结束时观察者会被移除，所以和聊天页面一样，每条指令都重新登记。
+    /// 自动回答审批。
     private func answerApprovals() {
         let serverID = server.id
         coordinator.setObserver(for: serverID, emitCurrent: false) { [unowned self] state in
@@ -90,7 +90,7 @@ final class AgentTaskHarness {
     func run(_ prompt: String, title: String = #function) async throws -> (outcome: ServerPromptOutcome, steps: [Message], all: [Message]) {
         let earlier = try await store.fetchMessages(forServer: server.id)
         answerApprovals()
-        let outcome = await coordinator.runPrompt(server: server, prompt: prompt, history: earlier)
+        let outcome = await coordinator.runPrompt(server: server, prompt: prompt)
         let known = Set(earlier.map(\.id))
         let messages = try await store.fetchMessages(forServer: server.id).filter { !known.contains($0.id) }
         Attachment.record(Self.transcript(messages, outcome: outcome), named: "\(title).txt")
