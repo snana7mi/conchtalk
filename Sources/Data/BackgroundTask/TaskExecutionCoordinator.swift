@@ -345,11 +345,11 @@ final class TaskExecutionCoordinator {
 
     // MARK: - Internal: Task Execution
 
-    /// 截取当前任务之前的对话历史。
+    /// 执行一条用户消息时要带上的历史。
     ///
-    /// `messages` 可能已经包含当前用户消息以及之后排队的用户消息。仅按任务消息 ID
-    /// 截取前缀，既避免当前消息被 AIService 再次追加，也避免未来消息提前泄漏给当前任务。
-    /// 找不到任务消息时返回空历史，避免把边界不明的消息误当作上下文。
+    /// 它前面的全部内容，加上它排队期间上一个任务做完的步骤和回答：那些的时间比它晚，但执行它时已经发生了。
+    /// 不含它自己（由 AIService 追加），也不含在它之后发的、还没轮到的消息。
+    /// 找不到这条消息时返回空历史，避免把边界不明的消息误当作上下文。
     nonisolated static func conversationHistory(
         before taskID: UUID,
         in messages: [Message]
@@ -357,7 +357,8 @@ final class TaskExecutionCoordinator {
         guard let taskIndex = messages.firstIndex(where: { $0.id == taskID }) else {
             return []
         }
-        return messages[..<taskIndex].filter { !$0.isLoading }
+        let whileQueued = messages[(taskIndex + 1)...].filter { $0.role != .user }
+        return (messages[..<taskIndex] + whileQueued).filter { !$0.isLoading }
     }
 
     private func executeTask(

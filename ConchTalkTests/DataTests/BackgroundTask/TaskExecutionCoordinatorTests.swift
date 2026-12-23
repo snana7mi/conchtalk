@@ -274,6 +274,19 @@ struct TaskExecutionCoordinatorTests {
         #expect(history.map(\.id) == [pastUser.id, pastAssistant.id])
     }
 
+    @Test("排队期间上一个任务做完的步骤和回答算在历史里，之后才发的消息不算")
+    func conversationHistory_includesWorkDoneWhileQueued() {
+        let first = Message(role: .user, content: "first")
+        let queued = Message(role: .user, content: "queued")
+        let step = Message(role: .command, content: "", toolCall: TestFixtures.makeToolCall(), toolOutput: "42")
+        let later = Message(role: .user, content: "later")
+        let answer = Message(role: .assistant, content: "It is 42.")
+
+        let history = TaskExecutionCoordinator.conversationHistory(before: queued.id, in: [first, queued, step, later, answer])
+
+        #expect(history.map(\.id) == [first.id, step.id, answer.id])
+    }
+
     @Test("找不到当前任务消息时不使用边界不明的历史")
     func conversationHistory_missingTaskMessageFailsClosed() {
         let messages = [
