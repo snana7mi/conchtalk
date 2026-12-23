@@ -331,8 +331,11 @@ nonisolated final class PCCAIService: AIServiceProtocol, ToolScopableAIService, 
 /// PCCStreamDiff：Foundation Models 流产出累计快照，这里换算为增量。
 nonisolated enum PCCStreamDiff {
     /// 返回 `current` 相对 `previous` 的新增部分；无新增或内容被改写（非前缀扩展）时返回 nil。
+    /// 按编码比较，不按字符：快照可能停在一个表情中间，先到「⚠」，再到「⚠️」。这在 Swift 里是两个不同的字符，
+    /// 按字符比较时，后面的内容会全部丢掉。
     static func delta(previous: String, current: String) -> String? {
-        guard current.count > previous.count, current.hasPrefix(previous) else { return nil }
-        return String(current.dropFirst(previous.count))
+        let old = previous.utf8, new = current.utf8
+        guard new.count > old.count, new.starts(with: old) else { return nil }
+        return String(new.dropFirst(old.count))
     }
 }

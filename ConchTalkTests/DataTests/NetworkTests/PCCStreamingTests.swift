@@ -13,6 +13,8 @@ private nonisolated struct ScriptedModel: LanguageModel {
         /// 工具调用的一段参数。`group` 不同的调用分属不同的条目。
         case call(group: String, id: String, arguments: String)
         case failure(any Error)
+        /// 停一下，让前面的内容先形成快照。
+        case pause
     }
 
     struct Executor: LanguageModelExecutor {
@@ -38,6 +40,8 @@ private nonisolated struct ScriptedModel: LanguageModel {
                     )))
                 case .failure(let error):
                     throw error
+                case .pause:
+                    try await Task.sleep(for: .milliseconds(30))
                 }
             }
         }
@@ -141,6 +145,15 @@ struct PCCStreamingTests {
     func reportsText() async throws {
         guard #available(iOS 27.0, macOS 27.0, *) else { return }
         #expect(try await received([.text("Half full.")]) == ["Half full.", "done"])
+    }
+
+    @Test("一个表情分几段到达时，后面的正文也完整")
+    func keepsTextAfterSplitEmoji() async throws {
+        guard #available(iOS 27.0, macOS 27.0, *) else { return }
+        let pieces = ["\u{26A0}", "\u{FE0F} 会删除 1", "\u{FE0F}\u{20E3} \u{1F469}\u{200D}", "\u{1F4BB} \u{1F1EF}", "\u{1F1F5} 的日志"]
+        let texts = try await received(pieces.flatMap { [.text($0), .pause] })
+        #expect(texts.last == "done")
+        #expect(texts.dropLast().joined() == "⚠️ 会删除 1️⃣ 👩‍💻 🇯🇵 的日志")
     }
 
     @Test("中途失败时只交出错误，不执行收到一半的调用")

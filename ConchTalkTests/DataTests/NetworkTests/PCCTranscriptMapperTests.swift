@@ -174,5 +174,8 @@ struct PCCTranscriptMapperTests {
         #expect(PCCStreamDiff.delta(previous: "Hel", current: "Hello") == "lo")
         #expect(PCCStreamDiff.delta(previous: "Hello", current: "Hello") == nil)
         #expect(PCCStreamDiff.delta(previous: "Hello", current: "Help") == nil)
+        // 快照停在一个表情中间
+        #expect(PCCStreamDiff.delta(previous: "\u{26A0}", current: "\u{26A0}\u{FE0F} rm") == "\u{FE0F} rm")
+        #expect(PCCStreamDiff.delta(previous: "磁盘 \u{1F1EF}", current: "磁盘 \u{1F1EF}\u{1F1F5} 已满") == "\u{1F1F5} 已满")
     }
 }
